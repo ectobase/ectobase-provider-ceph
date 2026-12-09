@@ -1,0 +1,61 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package rbdruntime
+
+import (
+	"testing"
+	"time"
+
+	"github.com/ceph/go-ceph/rbd"
+
+	"github.com/ectobase/ectobase/eri/conformance"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
+	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
+	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
+)
+
+// TestConformance runs core's ERI VolumeRuntime suite against the real
+// server on the test cluster (spec §6).
+func TestConformance(t *testing.T) {
+	raw := ocitest.Pattern(1<<20, 41)
+	src, err := registry.PushDisk(t.Context(), "disks/conformance", raw, "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := registry.PushDisk(t.Context(), "disks/conformance", raw, "qcow2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized, err := registry.Push(t.Context(), ocitest.Artifact{
+		Repository: "disks/conformance", Tag: "oversized",
+		LayerMediaType: ocitest.ArtifactType + ".raw", Layer: ocitest.Pattern(4096, 42),
+		VirtualSize: 2 * conformance.DefaultVolumeSize,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rt := newRuntime(t)
+	conformance.VolumeRuntime(t, conformance.VolumeRuntimeFixture{
+		Dial:             eritest.Dialer(eritest.Serve(t, rt.Register)),
+		Source:           ociSourceOf(src.Reference),
+		OtherSource:      ociSourceOf(other.Reference),
+		OversizedSource:  ociSourceOf(oversized.Reference),
+		UnpullableSource: ociSourceOf(registry.Host + "/disks/conformance:missing"),
+		Eventually:       2 * time.Minute,
+		PollInterval:     200 * time.Millisecond,
+	})
+
+	// Every row cleaned up after itself: no volume namespace is left.
+	c := cephtest.Shared(t)
+	ioctx, err := c.Admin(t).OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	if names, err := rbd.NamespaceList(ioctx); err != nil || len(names) != 0 {
+		t.Fatalf("namespaces left after the suite: %v (%v)", names, err)
+	}
+}
