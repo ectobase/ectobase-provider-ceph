@@ -273,3 +273,51 @@ func (c *cluster) removeUser(attachmentID, ns string) error {
 	_, err = c.mon(map[string]any{"prefix": "auth rm", "entity": entity})
 	return err
 }
+
+// sessions maps the global id of every monitor session to its entity name,
+// across all monitors: a watcher carries only its global id (Decision 7).
+func (c *cluster) sessions() (map[int64]string, error) {
+	out, err := c.mon(map[string]any{"prefix": "mon dump", "format": "json"})
+	if err != nil {
+		return nil, err
+	}
+	var dump struct {
+		Mons []struct {
+			Name string `json:"name"`
+		} `json:"mons"`
+	}
+	if err := json.Unmarshal(out, &dump); err != nil {
+		return nil, fmt.Errorf("decoding mon dump: %w", err)
+	}
+	cmd, err := json.Marshal(map[string]any{"prefix": "sessions", "format": "json"})
+	if err != nil {
+		return nil, err
+	}
+	names := map[int64]string{}
+	for _, m := range dump.Mons {
+		out, info, err := c.conn.MonCommandTarget(m.Name, [][]byte{cmd})
+		if err != nil {
+			return nil, fmt.Errorf("sessions of mon.%s: %w (%s)", m.Name, err, strings.TrimSpace(info))
+		}
+		var sessions []struct {
+			EntityName string `json:"entity_name"`
+			GlobalID   int64  `json:"global_id"`
+		}
+		if err := json.Unmarshal(out, &sessions); err != nil {
+			return nil, fmt.Errorf("decoding the sessions of mon.%s: %w", m.Name, err)
+		}
+		for _, s := range sessions {
+			if s.GlobalID != 0 && s.EntityName != "" {
+				names[s.GlobalID] = s.EntityName
+			}
+		}
+	}
+	return names, nil
+}
+
+// blocklist adds a client address to the OSD blocklist for Ceph's default
+// time (1 h). The `expire` field is left out: Ceph rejects it as sent.
+func (c *cluster) blocklist(addr string) error {
+	_, err := c.mon(map[string]any{"prefix": "osd blocklist", "blocklistop": "add", "addr": addr})
+	return err
+}

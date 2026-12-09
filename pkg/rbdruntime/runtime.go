@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 )
 
@@ -59,8 +60,9 @@ func New(cfg Config) (*Runtime, error) {
 	}, nil
 }
 
-// Register installs the VolumeRuntime service on s.
+// Register installs the VolumeRuntime and Identity services on s.
 func (r *Runtime) Register(s *grpc.Server) {
+	identityv1alpha1.RegisterIdentityServer(s, r.identity())
 	volumeruntimev1alpha1.RegisterVolumeRuntimeServer(s, r)
 }
 
