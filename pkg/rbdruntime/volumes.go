@@ -184,6 +184,15 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		if err := removeImage(l.ioctx); err != nil {
 			return err
 		}
+		// Users that outlived their Unpublish (spec §3: "deletes leftover
+		// per-attachment users").
+		if l.rec != nil {
+			for att := range l.rec.Attachments {
+				if err := r.cluster.removeUser(att, id); err != nil {
+					return err
+				}
+			}
+		}
 		return l.drop()
 	})
 	if err != nil && !errors.Is(err, errNoVolume) {

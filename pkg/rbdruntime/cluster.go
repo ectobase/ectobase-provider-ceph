@@ -4,11 +4,16 @@
 package rbdruntime
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"syscall"
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 const (
@@ -180,4 +185,91 @@ func (c *cluster) watchers(ioctx *rados.IOContext) ([]rbd.ImageWatcher, error) {
 		}
 	}
 	return out, nil
+}
+
+// errno returns the positive Ceph errno err carries, or 0.
+func errno(err error) int {
+	var ce interface{ ErrorCode() int }
+	if !errors.As(err, &ce) {
+		return 0
+	}
+	if c := ce.ErrorCode(); c < 0 {
+		return -c
+	} else {
+		return c
+	}
+}
+
+// errCapsConflict: an attachment's user exists with other caps, i.e. for
+// another volume or another read_only.
+var errCapsConflict = errors.New("the user exists with other caps")
+
+// mon runs a monitor command given as a JSON object.
+func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
+	b, err := json.Marshal(cmd)
+	if err != nil {
+		return nil, err
+	}
+	out, info, err := c.conn.MonCommand(b)
+	if err != nil {
+		return nil, fmt.Errorf("mon command %v: %w (%s)", cmd["prefix"], err, strings.TrimSpace(info))
+	}
+	return out, nil
+}
+
+// ensureUser creates attachment id's cephx user with caps on namespace ns,
+// or returns the key of the one that exists with the same caps (spec §3).
+// Its errors never contain the key.
+func (c *cluster) ensureUser(attachmentID, ns string, readOnly bool) (string, error) {
+	profile := "profile rbd"
+	if readOnly {
+		profile = "profile rbd-read-only"
+	}
+	entity := "client." + rbdconn.User(attachmentID)
+	out, err := c.mon(map[string]any{
+		"prefix": "auth get-or-create",
+		"entity": entity,
+		"caps":   []string{"mon", "profile rbd", "osd", fmt.Sprintf("%s pool=%s namespace=%s", profile, c.pool, ns)},
+		"format": "json",
+	})
+	if errno(err) == int(syscall.EINVAL) {
+		return "", fmt.Errorf("%s: %w", entity, errCapsConflict)
+	}
+	if err != nil {
+		return "", err
+	}
+	var users []struct {
+		Key string `json:"key"`
+	}
+	if err := json.Unmarshal(out, &users); err != nil || len(users) != 1 || users[0].Key == "" {
+		return "", fmt.Errorf("auth get-or-create %s: an answer without exactly one key", entity)
+	}
+	return users[0].Key, nil
+}
+
+// removeUser deletes attachment id's cephx user if its caps are on
+// namespace ns: an attachment id released here may since have been
+// published on another volume, whose user this volume must leave alone. A
+// missing user is fine.
+func (c *cluster) removeUser(attachmentID, ns string) error {
+	entity := "client." + rbdconn.User(attachmentID)
+	out, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
+	if errno(err) == int(syscall.ENOENT) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// The answer holds the key: it is decoded, never logged or returned.
+	var users []struct {
+		Caps map[string]string `json:"caps"`
+	}
+	if err := json.Unmarshal(out, &users); err != nil || len(users) != 1 {
+		return fmt.Errorf("auth get %s: an answer without exactly one user", entity)
+	}
+	if !strings.HasSuffix(users[0].Caps["osd"], fmt.Sprintf(" pool=%s namespace=%s", c.pool, ns)) {
+		return nil
+	}
+	_, err = c.mon(map[string]any{"prefix": "auth rm", "entity": entity})
+	return err
 }

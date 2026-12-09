@@ -1,0 +1,165 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package rbdruntime
+
+import (
+	"context"
+	"errors"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/grant"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+func (r *Runtime) connection(id, key string) *rbdconn.Connection {
+	return &rbdconn.Connection{Pool: r.cfg.Pool, Namespace: id, Image: ImageName, MonHost: r.cluster.monHost, FSID: r.cluster.fsid, Key: key}
+}
+
+// Publish admits an attachment and returns its connection (spec §3).
+func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.PublishRequest) (*volumeruntimev1alpha1.PublishResponse, error) {
+	att, id := req.GetAttachmentId(), req.GetVolumeId()
+	if err := validID("attachment_id", att); err != nil {
+		return nil, err
+	}
+	if err := validID("volume_id", id); err != nil {
+		return nil, err
+	}
+	mode, err := grant.Mode(req.GetMode())
+	if err != nil {
+		return nil, err
+	}
+	var resp *volumeruntimev1alpha1.PublishResponse
+	err = r.store.withLock(ctx, id, func(l *locked) error {
+		rec := l.rec
+		if rec == nil {
+			return errNoVolume
+		}
+		if rec.Phase != phaseReady {
+			return status.Errorf(codes.FailedPrecondition, "volume %s is %s; only a READY volume can be published", id, rec.Phase)
+		}
+		t, err := rec.tracker(id)
+		if err != nil {
+			return err
+		}
+		if err := t.Acquire(id, att, req.GetEpoch(), mode); err != nil {
+			return err
+		}
+		stored := rec.Attachments[att]
+		if stored != nil && stored.ReadOnly != req.GetReadOnly() {
+			return eristatus.Conflict("attachment %s is already published with read_only=%v", att, stored.ReadOnly)
+		}
+		key, err := r.cluster.ensureUser(att, id, req.GetReadOnly())
+		if errors.Is(err, errCapsConflict) {
+			return eristatus.Conflict("attachment %s is already published elsewhere: %v", att, err)
+		}
+		if err != nil {
+			return err
+		}
+		if stored == nil {
+			if rec.Attachments == nil {
+				rec.Attachments = map[string]*attachment{}
+			}
+			rec.Attachments[att] = &attachment{Epoch: req.GetEpoch(), Mode: mode, ReadOnly: req.GetReadOnly()}
+		}
+		rec.setTracker(t, id)
+		if err := l.save(rec); err != nil {
+			return err
+		}
+		resp = &volumeruntimev1alpha1.PublishResponse{Connection: r.connection(id, key).Proto()}
+		return nil
+	})
+	if errors.Is(err, errNoVolume) {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
+	}
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	return resp, nil
+}
+
+// Unpublish releases an attachment and deletes its user. Like every cleanup
+// verb it succeeds for unknown volumes and attachments.
+func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
+	att, id := req.GetAttachmentId(), req.GetVolumeId()
+	if err := validID("attachment_id", att); err != nil {
+		return nil, err
+	}
+	if id == "" {
+		return nil, status.Error(codes.InvalidArgument, "Unpublish needs the volume_id: a volume's attachments live in its record")
+	}
+	if err := validID("volume_id", id); err != nil {
+		return nil, err
+	}
+	err := r.store.withLock(ctx, id, func(l *locked) error {
+		rec := l.rec
+		if rec == nil {
+			return nil
+		}
+		t, err := rec.tracker(id)
+		if err != nil {
+			return err
+		}
+		t.Release(id, att)
+		// Only this volume's attachment owns the user: an attachment id
+		// unknown here may hold a user for another volume.
+		if a := rec.Attachments[att]; a != nil {
+			a.Released = true
+			if err := r.cluster.removeUser(att, id); err != nil {
+				return err
+			}
+		}
+		rec.setTracker(t, id)
+		return l.save(rec)
+	})
+	if err != nil && !errors.Is(err, errNoVolume) {
+		return nil, grpcError(err)
+	}
+	return &volumeruntimev1alpha1.UnpublishResponse{}, nil
+}
+
+// Promote makes a migration target the active holder; Ceph-side nothing
+// changes (spec §3).
+func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.PromoteRequest) (*volumeruntimev1alpha1.PromoteResponse, error) {
+	att, id := req.GetAttachmentId(), req.GetVolumeId()
+	if err := validID("attachment_id", att); err != nil {
+		return nil, err
+	}
+	if err := validID("volume_id", id); err != nil {
+		return nil, err
+	}
+	err := r.store.withLock(ctx, id, func(l *locked) error {
+		rec := l.rec
+		if rec == nil {
+			return errNoVolume
+		}
+		a := rec.Attachments[att]
+		if a == nil {
+			return status.Errorf(codes.NotFound, "attachment %s of volume %s not found", att, id)
+		}
+		if a.Epoch != req.GetEpoch() {
+			return eristatus.Conflict("attachment %s is published for volume %s at epoch %d", att, id, a.Epoch)
+		}
+		t, err := rec.tracker(id)
+		if err != nil {
+			return err
+		}
+		if err := t.Promote(id, req.GetEpoch()); err != nil {
+			return err
+		}
+		rec.setTracker(t, id)
+		return l.save(rec)
+	})
+	if errors.Is(err, errNoVolume) {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
+	}
+	if err != nil {
+		return nil, grpcError(err)
+	}
+	return &volumeruntimev1alpha1.PromoteResponse{}, nil
+}
