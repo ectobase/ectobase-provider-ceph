@@ -1,0 +1,6 @@
+/bin/
+*.coverprofile
+result
+result-*
+/ectobase-ceph-volumepoollet
+/ectobase-ceph-volumenode

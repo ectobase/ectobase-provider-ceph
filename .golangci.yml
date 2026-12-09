@@ -1,0 +1,27 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# golangci-lint v2, as in core: the standard linters, gofmt and goimports.
+version: "2"
+
+run:
+  # go-ceph's build tag for Ceph 20 (Makefile GOTAGS).
+  build-tags:
+    - tentacle
+
+linters:
+  default: standard
+  exclusions:
+    generated: lax
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      # Core and this repository: the last import group.
+      local-prefixes:
+        - github.com/ectobase
+  exclusions:
+    generated: lax
