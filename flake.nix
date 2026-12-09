@@ -18,8 +18,35 @@
         # default qemu and qemu-utils are built with cephSupport = false;
         # qemu_full has it and is in the binary cache.
         qemu = pkgs.qemu_full;
+        cephTestBootstrap = pkgs.writeShellApplication {
+          name = "ceph-test-bootstrap";
+          runtimeInputs = with pkgs; [ ceph coreutils gnugrep ];
+          text = builtins.readFile ./hack/ceph-test/ceph-test-bootstrap.sh;
+        };
       in
       {
+        # The single-node Ceph cluster the tests run against (spec §6). Load
+        # it with `make image`. /var/lib/ceph is a volume: BlueStore needs
+        # O_DIRECT, which tmpfs lacks, and `docker run --rm` removes it.
+        packages.ceph-test-image = pkgs.dockerTools.streamLayeredImage {
+          name = "localhost/ectobase/ceph-test";
+          tag = ceph.version;
+          contents = with pkgs; [
+            cephTestBootstrap
+            ceph
+            bashInteractive
+            coreutils
+            gnugrep
+            dockerTools.fakeNss
+          ];
+          extraCommands = "mkdir -p tmp var/lib/ceph out && chmod 1777 tmp";
+          config = {
+            Entrypoint = [ "${cephTestBootstrap}/bin/ceph-test-bootstrap" ];
+            Env = [ "PATH=/bin" "HOME=/tmp" "TMPDIR=/tmp" ];
+            Volumes = { "/var/lib/ceph" = { }; };
+          };
+        };
+
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
             go

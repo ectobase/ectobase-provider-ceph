@@ -1,0 +1,282 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package cephtest runs a single-node Ceph cluster for tests: the
+// ceph-test-image the flake builds (`make image`), started with Docker on the
+// host network. A test package starts one cluster for all its tests:
+//
+//	func TestMain(m *testing.M) { os.Exit(cephtest.Run(m)) }
+//
+// and its tests reach it through Shared.
+package cephtest
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ceph/go-ceph/rados"
+)
+
+const (
+	// DefaultImage is the image `make image` loads. Its tag is nixpkgs'
+	// ceph version; keep it equal to the Makefile's CEPH_TEST_IMAGE.
+	DefaultImage = "localhost/ectobase/ceph-test:20.2.4"
+	// ImageEnv overrides DefaultImage, e.g. with an image CI publishes.
+	ImageEnv = "ECTOBASE_CEPH_TEST_IMAGE"
+	// Pool is the pool the container creates, with the rbd application.
+	Pool = "rbd"
+
+	startTimeout  = 3 * time.Minute
+	readyTimeout  = 90 * time.Second
+	healthTimeout = 60 * time.Second
+)
+
+// Cluster is a running test cluster.
+type Cluster struct {
+	// Dir holds ConfPath and KeyringPath, written by the container.
+	Dir string
+	// ConfPath is a client ceph.conf: fsid, mon_host, cephx.
+	ConfPath string
+	// KeyringPath is client.admin's keyring.
+	KeyringPath string
+	// Pool is the RBD pool.
+	Pool string
+	// FSID is the cluster's fsid.
+	FSID string
+	// MonHost is the conf's mon_host, e.g. "[v2:127.0.0.1:33300]".
+	MonHost string
+
+	container string
+}
+
+var shared *Cluster
+
+// Run starts a cluster, runs the package's tests against it, stops it, and
+// returns m's exit code. Call it from TestMain.
+func Run(m *testing.M) int {
+	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
+	c, err := Start(ctx)
+	cancel()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	shared = c
+	defer c.Stop()
+	return m.Run()
+}
+
+// Shared returns the cluster Run started.
+func Shared(t testing.TB) *Cluster {
+	t.Helper()
+	if shared == nil {
+		t.Fatal("cephtest: no cluster: call cephtest.Run from TestMain")
+	}
+	return shared
+}
+
+// Start starts a cluster and waits until it is healthy.
+func Start(ctx context.Context) (*Cluster, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return nil, fmt.Errorf("cephtest: docker is required: %w", err)
+	}
+	image := os.Getenv(ImageEnv)
+	if image == "" {
+		image = DefaultImage
+	}
+	if out, err := exec.CommandContext(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", image).CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("cephtest: image %s is not loaded; run `nix develop -c make image`: %s", image, bytes.TrimSpace(out))
+	}
+	port, err := freePort()
+	if err != nil {
+		return nil, err
+	}
+	dir, err := os.MkdirTemp("", "cephtest-")
+	if err != nil {
+		return nil, err
+	}
+	c := &Cluster{
+		Dir:         dir,
+		ConfPath:    filepath.Join(dir, "ceph.conf"),
+		KeyringPath: filepath.Join(dir, "ceph.client.admin.keyring"),
+		Pool:        Pool,
+		container:   fmt.Sprintf("ectobase-cephtest-%d-%d", os.Getpid(), port),
+	}
+	args := []string{"run", "-d", "--rm", "--name", c.container, "--network", "host",
+		"-e", "MON_PORT=" + strconv.Itoa(port), "-e", "CEPH_POOL=" + Pool,
+		"-v", dir + ":/out", image}
+	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("cephtest: docker run: %w: %s", err, bytes.TrimSpace(out))
+	}
+	if err := c.waitHealthy(ctx); err != nil {
+		logs := c.logs()
+		c.Stop()
+		return nil, fmt.Errorf("cephtest: %w\ncontainer log:\n%s", err, logs)
+	}
+	return c, nil
+}
+
+// waitHealthy waits for the container's ready file, reads the conf, and
+// waits until the monitors report HEALTH_OK or HEALTH_WARN.
+func (c *Cluster) waitHealthy(ctx context.Context) error {
+	deadline := time.Now().Add(readyTimeout)
+	for {
+		if _, err := os.Stat(filepath.Join(c.Dir, "ready")); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the cluster was not ready within %v", readyTimeout)
+		}
+		if err := sleep(ctx, 250*time.Millisecond); err != nil {
+			return err
+		}
+	}
+	if err := c.readConf(); err != nil {
+		return err
+	}
+	conn, err := c.Connect()
+	if err != nil {
+		return err
+	}
+	defer conn.Shutdown()
+	deadline = time.Now().Add(healthTimeout)
+	var last string
+	for {
+		out, _, err := conn.MonCommand([]byte(`{"prefix":"health","format":"json"}`))
+		if err == nil {
+			var h struct {
+				Status string `json:"status"`
+			}
+			if json.Unmarshal(out, &h) == nil {
+				if h.Status == "HEALTH_OK" || h.Status == "HEALTH_WARN" {
+					return nil
+				}
+				last = h.Status
+			}
+		} else {
+			last = err.Error()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the cluster was not healthy within %v (last: %s)", healthTimeout, last)
+		}
+		if err := sleep(ctx, 500*time.Millisecond); err != nil {
+			return err
+		}
+	}
+}
+
+// readConf fills FSID and MonHost from the conf.
+func (c *Cluster) readConf() error {
+	f, err := os.Open(c.ConfPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	s := bufio.NewScanner(f)
+	for s.Scan() {
+		key, value, ok := strings.Cut(s.Text(), "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "fsid":
+			c.FSID = strings.TrimSpace(value)
+		case "mon_host":
+			c.MonHost = strings.TrimSpace(value)
+		}
+	}
+	if c.FSID == "" || c.MonHost == "" {
+		return fmt.Errorf("%s names no fsid or mon_host", c.ConfPath)
+	}
+	return s.Err()
+}
+
+// Connect returns a connection as client.admin. Shut it down.
+func (c *Cluster) Connect() (*rados.Conn, error) {
+	return c.ConnectAs("admin", "")
+}
+
+// ConnectAs returns a connection as client.<user> with key, or with the
+// admin keyring when key is empty. Shut it down.
+func (c *Cluster) ConnectAs(user, key string) (*rados.Conn, error) {
+	conn, err := rados.NewConnWithUser(user)
+	if err != nil {
+		return nil, err
+	}
+	opts := [][2]string{{"rados_mon_op_timeout", "30"}, {"rados_osd_op_timeout", "30"}}
+	if key == "" {
+		opts = append(opts, [2]string{"keyring", c.KeyringPath})
+	} else {
+		opts = append(opts, [2]string{"key", key})
+	}
+	err = conn.ReadConfigFile(c.ConfPath)
+	for _, o := range opts {
+		if err == nil {
+			err = conn.SetConfigOption(o[0], o[1])
+		}
+	}
+	if err == nil {
+		err = conn.Connect()
+	}
+	if err != nil {
+		conn.Shutdown()
+		return nil, fmt.Errorf("connecting as client.%s: %w", user, err)
+	}
+	return conn, nil
+}
+
+// Admin returns a connection as client.admin, shut down when the test ends.
+func (c *Cluster) Admin(t testing.TB) *rados.Conn {
+	t.Helper()
+	conn, err := c.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Shutdown)
+	return conn
+}
+
+// Stop removes the container and its files.
+func (c *Cluster) Stop() {
+	// -v: `docker rm -f` does not remove the anonymous /var/lib/ceph volume
+	// the way `--rm` does on a normal exit.
+	_ = exec.Command("docker", "rm", "-f", "-v", c.container).Run()
+	_ = os.RemoveAll(c.Dir)
+}
+
+func (c *Cluster) logs() string {
+	out, _ := exec.Command("docker", "logs", "--tail", "60", c.container).CombinedOutput()
+	return string(out)
+}
+
+// freePort returns a TCP port that was free on 127.0.0.1 a moment ago.
+func freePort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = l.Close() }()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return errors.Join(errors.New("cephtest: gave up waiting"), ctx.Err())
+	case <-time.After(d):
+		return nil
+	}
+}

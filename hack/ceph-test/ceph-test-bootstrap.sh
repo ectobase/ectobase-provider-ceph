@@ -1,0 +1,147 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# ceph-test-bootstrap: a single-node Ceph cluster for tests. One mon, one mgr
+# and one OSD on a file-backed BlueStore device, and one replicated pool of
+# size 1 with the rbd application. It writes ceph.conf and the admin keyring
+# to $CEPH_OUT, then $CEPH_OUT/ready, and runs until a daemon exits.
+# Wrapped by writeShellApplication (flake.nix): bash, errexit, nounset,
+# pipefail.
+
+: "${CEPH_OUT:=/out}"              # bind mount the harness reads
+: "${CEPH_DATA:=/var/lib/ceph}"    # must support O_DIRECT: not tmpfs
+: "${MON_IP:=127.0.0.1}"
+: "${MON_PORT:=3300}"              # msgr2 only
+: "${CEPH_POOL:=rbd}"
+: "${OSD_SIZE_BYTES:=8589934592}"  # 8 GiB, a sparse file
+
+CONF="$CEPH_DATA/ceph.conf"
+FSID="$(cat /proc/sys/kernel/random/uuid)"
+MON_ADDR="[v2:$MON_IP:$MON_PORT]"
+
+rm -rf "$CEPH_DATA"/{mon,mgr,osd,run,log,tmp}
+mkdir -p "$CEPH_DATA"/{mon/ceph-a,mgr/ceph-x,osd/ceph-0,run,log,tmp} "$CEPH_OUT"
+rm -f "$CEPH_OUT/ready"
+
+# bluestore_block_path stays unset: mkfs symlinks $osd_data/block to it, so
+# pointing it at $osd_data/block loops (ELOOP). Unset, mkfs creates the sparse
+# file $osd_data/block of bluestore_block_size.
+cat >"$CONF" <<CONF
+[global]
+fsid = $FSID
+mon_host = $MON_ADDR
+mon_initial_members = a
+auth_cluster_required = cephx
+auth_service_required = cephx
+auth_client_required = cephx
+auth_allow_insecure_global_id_reclaim = false
+ms_bind_msgr1 = false
+ms_bind_msgr2 = true
+public_addr = $MON_IP
+run_dir = $CEPH_DATA/run
+admin_socket = $CEPH_DATA/run/\$cluster-\$name.asok
+log_file = $CEPH_DATA/log/\$cluster-\$name.log
+keyring = $CEPH_OUT/ceph.client.admin.keyring
+osd_pool_default_size = 1
+osd_pool_default_min_size = 1
+osd_pool_default_pg_autoscale_mode = off
+osd_crush_chooseleaf_type = 0
+mon_allow_pool_size_one = true
+mon_allow_pool_delete = true
+mon_warn_on_pool_no_redundancy = false
+mon_data_avail_warn = 1
+mon_data_avail_crit = 0
+mon_max_pg_per_osd = 1000
+
+[mon]
+mon_data = $CEPH_DATA/mon/ceph-\$id
+keyring = $CEPH_DATA/mon/ceph-\$id/keyring
+
+[mgr]
+mgr_data = $CEPH_DATA/mgr/ceph-\$id
+keyring = $CEPH_DATA/mgr/ceph-\$id/keyring
+
+[osd]
+osd_data = $CEPH_DATA/osd/ceph-\$id
+keyring = $CEPH_DATA/osd/ceph-\$id/keyring
+osd_objectstore = bluestore
+bluestore_block_create = true
+bluestore_block_size = $OSD_SIZE_BYTES
+bluestore_block_db_create = false
+bluestore_block_wal_create = false
+osd_memory_target = 939524096
+bluestore_cache_autotune = false
+bluestore_cache_size = 134217728
+osd_op_num_shards = 1
+osd_op_num_threads_per_shard = 2
+CONF
+
+ceph=(ceph -c "$CONF" -n client.admin -k "$CEPH_OUT/ceph.client.admin.keyring")
+
+# Keys: mon., client.admin (also in the mon's keyring so the mon knows it).
+ceph-authtool --create-keyring "$CEPH_DATA/tmp/mon.keyring" --gen-key -n mon. --cap mon 'allow *' >/dev/null
+ceph-authtool --create-keyring "$CEPH_OUT/ceph.client.admin.keyring" --gen-key -n client.admin \
+  --cap mon 'allow *' --cap osd 'allow *' --cap mgr 'allow *' --cap mds 'allow *' >/dev/null
+ceph-authtool "$CEPH_DATA/tmp/mon.keyring" --import-keyring "$CEPH_OUT/ceph.client.admin.keyring" >/dev/null
+
+# mon.a
+monmaptool --create --fsid "$FSID" --addv a "$MON_ADDR" "$CEPH_DATA/tmp/monmap" >/dev/null
+ceph-mon -c "$CONF" --mkfs -i a --monmap "$CEPH_DATA/tmp/monmap" --keyring "$CEPH_DATA/tmp/mon.keyring"
+cp "$CEPH_DATA/tmp/mon.keyring" "$CEPH_DATA/mon/ceph-a/keyring"
+ceph-mon -c "$CONF" -i a -f &
+pids=($!)
+
+# Wait for the mon to answer.
+for _ in $(seq 60); do
+  "${ceph[@]}" --connect-timeout 2 mon stat >/dev/null 2>&1 && break
+  sleep 1
+done
+"${ceph[@]}" --connect-timeout 5 mon stat >/dev/null
+
+# mgr.x
+"${ceph[@]}" auth get-or-create mgr.x mon 'allow profile mgr' osd 'allow *' mds 'allow *' \
+  -o "$CEPH_DATA/mgr/ceph-x/keyring"
+ceph-mgr -c "$CONF" -i x -f &
+pids+=($!)
+
+# osd.0 on a file-backed BlueStore device ($osd_data/block, created by --mkfs).
+OSD_UUID="$(cat /proc/sys/kernel/random/uuid)"
+OSD_SECRET="$(ceph-authtool --gen-print-key)"
+OSD_ID="$(echo "{\"cephx_secret\": \"$OSD_SECRET\"}" | "${ceph[@]}" osd new "$OSD_UUID" -i -)"
+OSD_DIR="$CEPH_DATA/osd/ceph-$OSD_ID"
+mkdir -p "$OSD_DIR"
+ceph-authtool --create-keyring "$OSD_DIR/keyring" --name "osd.$OSD_ID" --add-key "$OSD_SECRET" >/dev/null
+ceph-osd -c "$CONF" -i "$OSD_ID" --mkfs --osd-uuid "$OSD_UUID"
+ceph-osd -c "$CONF" -i "$OSD_ID" -f &
+pids+=($!)
+
+# Wait for the OSD to be up and in.
+for _ in $(seq 120); do
+  [ "$("${ceph[@]}" osd stat -f json | grep -o '"num_up_osds":[0-9]*' | cut -d: -f2)" = 1 ] && break
+  sleep 1
+done
+
+# The test pool: size 1, the rbd application.
+"${ceph[@]}" osd pool create "$CEPH_POOL" 32 32 replicated
+"${ceph[@]}" osd pool set "$CEPH_POOL" size 1 --yes-i-really-mean-it
+"${ceph[@]}" osd pool application enable "$CEPH_POOL" rbd
+rbd -c "$CONF" -n client.admin -k "$CEPH_OUT/ceph.client.admin.keyring" pool init "$CEPH_POOL"
+
+# What a client needs: fsid, mon_host, cephx, and the admin keyring.
+cat >"$CEPH_OUT/ceph.conf" <<CONF
+[global]
+fsid = $FSID
+mon_host = $MON_ADDR
+auth_cluster_required = cephx
+auth_service_required = cephx
+auth_client_required = cephx
+CONF
+chmod 0644 "$CEPH_OUT/ceph.conf" "$CEPH_OUT/ceph.client.admin.keyring"
+echo "$CEPH_POOL" >"$CEPH_OUT/pool"
+touch "$CEPH_OUT/ready"
+echo "ceph-test: ready (fsid $FSID, mon $MON_ADDR, pool $CEPH_POOL)"
+
+trap 'kill "${pids[@]}" 2>/dev/null; wait' TERM INT
+wait -n "${pids[@]}"
+echo "ceph-test: a daemon exited" >&2
+exit 1

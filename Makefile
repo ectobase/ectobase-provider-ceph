@@ -47,5 +47,5 @@ image: ## Build the Ceph test image with Nix and load it into Docker
 	"$$(nix build --no-link --print-out-paths .#ceph-test-image)" | docker load
 
 .PHONY: test
-test: ## Run every test (needs Docker; the Ceph tests start the test image)
+test: image ## Run every test (needs Docker; the Ceph tests start the test image)
 	ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) $(GO) test -tags $(GOTAGS) -timeout $(TEST_TIMEOUT) ./... $(testargs)

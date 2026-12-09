@@ -9,3 +9,7 @@ replace (
 	github.com/ectobase/ectobase/eri => ../ectobase/eri
 	go.opendefense.cloud/kit => ../apiserver-kit
 )
+
+require github.com/ceph/go-ceph v0.42.1
+
+require golang.org/x/sys v0.48.0 // indirect
