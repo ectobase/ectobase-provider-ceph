@@ -156,3 +156,28 @@ func removeImage(ioctx *rados.IOContext) error {
 	}
 	return nil
 }
+
+// watchers returns the watchers of the volume image in ioctx's namespace,
+// other than the provider itself; none without an image. A read-only open
+// registers no watch of its own (Decision 7).
+func (c *cluster) watchers(ioctx *rados.IOContext) ([]rbd.ImageWatcher, error) {
+	img, err := rbd.OpenImageReadOnly(ioctx, ImageName, rbd.NoSnapshot)
+	if errors.Is(err, rbd.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("opening the image: %w", err)
+	}
+	defer func() { _ = img.Close() }()
+	all, err := img.ListWatchers()
+	if err != nil {
+		return nil, fmt.Errorf("listing the image's watchers: %w", err)
+	}
+	var out []rbd.ImageWatcher
+	for _, w := range all {
+		if uint64(w.Id) != c.self {
+			out = append(out, w)
+		}
+	}
+	return out, nil
+}

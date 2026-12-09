@@ -72,6 +72,13 @@ type sourceID struct {
 	Digest    string `json:"digest,omitempty"`
 }
 
+func (a *sourceID) equal(b *sourceID) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 // attachment is one Publish: what a repeat must match, and whether it was
 // released.
 type attachment struct {

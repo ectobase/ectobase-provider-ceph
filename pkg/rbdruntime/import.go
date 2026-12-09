@@ -1,0 +1,281 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package rbdruntime
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/ceph/go-ceph/rados"
+	"github.com/ceph/go-ceph/rbd"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/ocidisk"
+)
+
+// writeChunk is how much of a raw disk is written at once: one RBD object.
+const writeChunk = 4 << 20
+
+// sourceError is an import failure caused by the source: the volume FAILS
+// (Decision 14). reason is its ERI reason, if any.
+type sourceError struct {
+	reason string
+	err    error
+}
+
+func (e *sourceError) Error() string { return e.err.Error() }
+func (e *sourceError) Unwrap() error { return e.err }
+
+func sourceErr(err error) error { return &sourceError{err: err} }
+
+func tooLarge(format string, args ...any) error {
+	return &sourceError{reason: eristatus.ReasonSourceTooLarge, err: fmt.Errorf(format, args...)}
+}
+
+// sourceReader marks its read errors as the source's.
+type sourceReader struct{ r io.Reader }
+
+func (s sourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = sourceErr(err)
+	}
+	return n, err
+}
+
+// childEnv is the environment of qemu-img: PATH only, so CEPH_* variables
+// cannot override its conf (Decision 5).
+func childEnv() []string { return []string{"PATH=" + os.Getenv("PATH")} }
+
+func (r *Runtime) startImport(id string, src *volumeruntimev1alpha1.OCIImage) {
+	r.imports.start(id, func(ctx context.Context) { r.runImport(ctx, id, src) })
+}
+
+// runImport imports src into volume id once. It never logs src's
+// credentials.
+func (r *Runtime) runImport(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage) {
+	log := r.log.With("volume", id, "reference", src.GetReference())
+	size, attempt, ok, err := r.claimImport(ctx, id, src.GetReference())
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Error("claiming the import", "error", err)
+		}
+		return
+	}
+	if !ok {
+		return
+	}
+	log.Info("importing", "attempt", attempt)
+	err = r.importOnce(ctx, id, src, size)
+	if ctx.Err() != nil {
+		log.Info("import cancelled", "attempt", attempt)
+		return
+	}
+	r.finishImport(id, src.GetReference(), attempt, err, log)
+}
+
+// claimImport starts an attempt: it returns false when the volume is no
+// longer PROVISIONING.
+func (r *Runtime) claimImport(ctx context.Context, id, reference string) (size int64, attempt int, ok bool, err error) {
+	err = r.store.withLock(ctx, id, func(l *locked) error {
+		rec := l.rec
+		if rec == nil || rec.Phase != phaseProvisioning {
+			return nil
+		}
+		rec.ImportAttempts++
+		if rec.ImportAttempts > 1 {
+			rec.Message = fmt.Sprintf("importing %s (attempt %d)", reference, rec.ImportAttempts)
+		}
+		size, attempt, ok = rec.Requested, rec.ImportAttempts, true
+		return l.save(rec)
+	})
+	return size, attempt, ok, err
+}
+
+// finishImport records the attempt's outcome, unless a later attempt or a
+// delete superseded it.
+func (r *Runtime) finishImport(id, reference string, attempt int, ierr error, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.LockTimeout+10*time.Second)
+	defer cancel()
+	var se *sourceError
+	err := r.store.withLock(ctx, id, func(l *locked) error {
+		rec := l.rec
+		if rec == nil || rec.Phase != phaseProvisioning || rec.ImportAttempts != attempt {
+			return nil
+		}
+		switch {
+		case ierr == nil:
+			rec.Phase, rec.Message, rec.Reason = phaseReady, "", ""
+		case errors.As(ierr, &se):
+			rec.Phase, rec.Message, rec.Reason = phaseFailed, fmt.Sprintf("importing %s: %v", reference, ierr), se.reason
+		default:
+			rec.Message = fmt.Sprintf("import attempt %d of %s failed: %v; the next CreateVolume retries it", attempt, reference, ierr)
+		}
+		return l.save(rec)
+	})
+	switch {
+	case err != nil:
+		log.Error("recording the import's outcome", "attempt", attempt, "error", err)
+	case ierr == nil:
+		log.Info("imported", "attempt", attempt)
+	default:
+		log.Warn("import failed", "attempt", attempt, "permanent", se != nil, "error", ierr)
+	}
+}
+
+// importOnce resolves the source, recreates the image and writes the disk.
+func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage, size int64) error {
+	opts := ocidisk.Options{PlainHTTP: r.cfg.PlainHTTPRegistries}
+	if a := src.GetRegistryAuth(); a != nil {
+		opts.Auth = &ocidisk.Auth{Username: a.GetUsername(), Password: a.GetPassword(), IdentityToken: a.GetIdentityToken()}
+	}
+	art, err := ocidisk.Resolve(ctx, src.GetReference(), src.GetDigest(), opts)
+	if err != nil {
+		return sourceErr(err)
+	}
+	if art.VirtualSize > size {
+		return tooLarge("the disk is %d bytes, larger than the volume's %d", art.VirtualSize, size)
+	}
+	ioctx, err := r.cluster.ioctx(id)
+	if err != nil {
+		return err
+	}
+	defer ioctx.Destroy()
+	if err := createImage(ioctx, size); err != nil {
+		return fmt.Errorf("recreating the image: %w", err)
+	}
+	disk, err := art.Open(ctx)
+	if err != nil {
+		return sourceErr(err)
+	}
+	defer func() { _ = disk.Close() }()
+	switch art.Format {
+	case ocidisk.FormatQCOW2:
+		return r.convertQCOW2(ctx, id, sourceReader{disk}, art.VirtualSize, size)
+	default:
+		return writeRaw(ioctx, sourceReader{disk}, art.VirtualSize)
+	}
+}
+
+// writeRaw streams a raw disk into the fresh image, skipping zero chunks.
+func writeRaw(ioctx *rados.IOContext, disk io.Reader, virtualSize int64) error {
+	img, err := rbd.OpenImage(ioctx, ImageName, rbd.NoSnapshot)
+	if err != nil {
+		return fmt.Errorf("opening the image: %w", err)
+	}
+	defer func() { _ = img.Close() }()
+	buf := make([]byte, writeChunk)
+	var off int64
+	for {
+		n, rerr := io.ReadFull(disk, buf)
+		if n > 0 {
+			if off+int64(n) > virtualSize {
+				return sourceErr(fmt.Errorf("the raw disk is longer than its annotated %d bytes", virtualSize))
+			}
+			if !allZero(buf[:n]) {
+				if _, err := img.WriteAt(buf[:n], off); err != nil {
+					return fmt.Errorf("writing the image at %d: %w", off, err)
+				}
+			}
+			off += int64(n)
+		}
+		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if off != virtualSize {
+		return sourceErr(fmt.Errorf("the raw disk is %d bytes, its annotation says %d", off, virtualSize))
+	}
+	if err := img.Flush(); err != nil {
+		return fmt.Errorf("flushing the image: %w", err)
+	}
+	return nil
+}
+
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// convertQCOW2 writes the qcow2 disk to a scratch file, checks its virtual
+// size, and converts it into the image with qemu-img (Decision 9).
+func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, virtualSize, size int64) error {
+	f, err := os.CreateTemp(r.cfg.StateDir, "import-"+id+"-*.qcow2")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	_, err = io.Copy(f, disk)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	got, err := qcow2VirtualSize(ctx, r.cfg.QemuImg, f.Name())
+	if err != nil {
+		return sourceErr(err)
+	}
+	if got > size {
+		return tooLarge("the qcow2 disk is %d bytes, larger than the volume's %d", got, size)
+	}
+	if got != virtualSize {
+		return sourceErr(fmt.Errorf("the qcow2 disk is %d bytes, its annotation says %d", got, virtualSize))
+	}
+	target := strings.Join([]string{
+		"driver=rbd",
+		"pool=" + qemuOpt(r.cfg.Pool),
+		"namespace=" + qemuOpt(id),
+		"image=" + ImageName,
+		"user=" + qemuOpt(r.cfg.User),
+		"conf=" + qemuOpt(r.importConf),
+	}, ",")
+	cmd := exec.CommandContext(ctx, r.cfg.QemuImg, "convert", "-n", "--target-is-zero", "-f", "qcow2", "--target-image-opts", f.Name(), target)
+	cmd.Env = childEnv()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return sourceErr(fmt.Errorf("qemu-img convert: %w: %s", err, bytes.TrimSpace(out)))
+	}
+	return nil
+}
+
+// qemuOpt escapes a qemu option value: a comma is doubled.
+func qemuOpt(v string) string { return strings.ReplaceAll(v, ",", ",,") }
+
+// qcow2VirtualSize asks qemu-img for a qcow2 file's virtual size; a file
+// that is not qcow2 is an error.
+func qcow2VirtualSize(ctx context.Context, qemuImg, path string) (int64, error) {
+	cmd := exec.CommandContext(ctx, qemuImg, "info", "--output=json", "-f", "qcow2", path)
+	cmd.Env = childEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, fmt.Errorf("qemu-img info: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+	}
+	var info struct {
+		VirtualSize int64 `json:"virtual-size"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return 0, fmt.Errorf("qemu-img info: %w", err)
+	}
+	return info.VirtualSize, nil
+}
