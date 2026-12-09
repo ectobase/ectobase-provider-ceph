@@ -1,0 +1,76 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package rbdruntime
+
+import (
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// DefaultLockTimeout bounds how long a call waits for a volume's record lock.
+const DefaultLockTimeout = 30 * time.Second
+
+// Config configures a Runtime.
+type Config struct {
+	// ConfPath is the ceph.conf the provider connects with. Required.
+	ConfPath string
+	// KeyringPath is User's keyring. Required.
+	KeyringPath string
+	// User is the cephx user the provider acts as, without "client.".
+	// Default "admin". Its caps: see the README.
+	User string
+	// Pool is the RADOS pool of the VolumePool's volumes; it must exist and
+	// have the rbd application. Required.
+	Pool string
+	// StateDir holds scratch files: qcow2 layers being imported, and the
+	// conf qemu-img uses. Required; created with mode 0700.
+	StateDir string
+	// QemuImg is the qemu-img binary, built with the rbd driver. Default
+	// "qemu-img" from PATH.
+	QemuImg string
+	// PlainHTTPRegistries are registries (host:port) reached over plain
+	// HTTP, e.g. a test registry. Every other registry is reached over HTTPS.
+	PlainHTTPRegistries []string
+	// LockTimeout: see DefaultLockTimeout.
+	LockTimeout time.Duration
+	// Log receives import and fence events. Default slog.Default().
+	Log *slog.Logger
+}
+
+// complete validates c, fills in its defaults and makes its paths absolute.
+func (c *Config) complete() error {
+	var missing []string
+	for name, v := range map[string]string{"ConfPath": c.ConfPath, "KeyringPath": c.KeyringPath, "Pool": c.Pool, "StateDir": c.StateDir} {
+		if v == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("rbdruntime config: %s required", strings.Join(slices.Sorted(slices.Values(missing)), ", "))
+	}
+	for _, p := range []*string{&c.ConfPath, &c.KeyringPath, &c.StateDir} {
+		abs, err := filepath.Abs(*p)
+		if err != nil {
+			return err
+		}
+		*p = abs
+	}
+	if c.User == "" {
+		c.User = "admin"
+	}
+	if c.QemuImg == "" {
+		c.QemuImg = "qemu-img"
+	}
+	if c.LockTimeout <= 0 {
+		c.LockTimeout = DefaultLockTimeout
+	}
+	if c.Log == nil {
+		c.Log = slog.Default()
+	}
+	return nil
+}

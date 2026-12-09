@@ -1,0 +1,19 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package rbdruntime is ectobase's ERI VolumeRuntime on Ceph RBD (spec §3).
+//
+// Each volume is an RBD namespace, named by the volume id, in the pool of
+// its VolumePool, holding the image "disk". The namespace also holds the
+// RADOS object "ectobase.state": the volume's record (its first size, its
+// source, its import state, its attachments and its ERI subject tracker)
+// as JSON. Every call that reads or changes a record holds the record's
+// advisory exclusive cls_lock, so updates are serialized per volume and
+// survive restarts. The RBD image's own exclusive lock is never touched:
+// qemu-storage-daemon holds it while the volume is in use.
+//
+// A sourced volume is imported asynchronously from an OCI disk artifact
+// (package ocidisk). Each attachment gets its own cephx user
+// client.ecto-<attachment> whose caps cover only the volume's namespace;
+// Fence deletes the fenced holders' users and blocklists their sessions.
+package rbdruntime

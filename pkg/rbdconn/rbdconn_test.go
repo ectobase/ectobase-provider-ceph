@@ -1,0 +1,89 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package rbdconn_test
+
+import (
+	"strings"
+	"testing"
+
+	"google.golang.org/protobuf/proto"
+
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+func TestConnectionRoundTrip(t *testing.T) {
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "vol-1", Image: "disk", MonHost: "[v2:10.0.0.1:3300]", FSID: "f5c9", Key: "AQBk"}
+	want := &corev1alpha1.VolumeConnection{
+		Driver:     "ceph-rbd",
+		Handle:     "rbd/vol-1/disk",
+		Attributes: map[string]string{"mon_host": "[v2:10.0.0.1:3300]", "cluster_fsid": "f5c9"},
+		Credential: []byte("AQBk"),
+	}
+	if got := c.Proto(); !proto.Equal(got, want) {
+		t.Fatalf("Proto() = %v, want %v", got, want)
+	}
+	back, err := rbdconn.Parse(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back != c {
+		t.Fatalf("Parse = %+v, want %+v", back, c)
+	}
+}
+
+func TestParseRejects(t *testing.T) {
+	good := func() *corev1alpha1.VolumeConnection {
+		return rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", Key: "SECRETKEY"}.Proto()
+	}
+	cases := map[string]func(*corev1alpha1.VolumeConnection){
+		"another driver":          func(c *corev1alpha1.VolumeConnection) { c.Driver = "nvme-of" },
+		"a handle of two parts":   func(c *corev1alpha1.VolumeConnection) { c.Handle = "rbd/disk" },
+		"an empty handle part":    func(c *corev1alpha1.VolumeConnection) { c.Handle = "rbd//disk" },
+		"no mon_host":             func(c *corev1alpha1.VolumeConnection) { delete(c.Attributes, "mon_host") },
+		"no credential":           func(c *corev1alpha1.VolumeConnection) { c.Credential = nil },
+		"a line break in a value": func(c *corev1alpha1.VolumeConnection) { c.Attributes["mon_host"] = "m\nkeyring = /etc/shadow" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			c := good()
+			mutate(c)
+			_, err := rbdconn.Parse(c)
+			if err == nil {
+				t.Fatal("Parse accepted it")
+			}
+			if strings.Contains(err.Error(), "SECRETKEY") {
+				t.Fatalf("the error echoes the credential: %v", err)
+			}
+		})
+	}
+	if _, err := rbdconn.Parse(nil); err == nil {
+		t.Fatal("Parse(nil) succeeded")
+	}
+}
+
+func TestIDsAndUsers(t *testing.T) {
+	for _, id := range []string{"vol-0a1b2c3d4e5f", "5f1e8a6c-4d7b-4f6e-9a3c-2b1d0e9f8a7c", "a", "A.b_c-d"} {
+		if !rbdconn.ValidID(id) {
+			t.Errorf("ValidID(%q) = false", id)
+		}
+	}
+	for _, id := range []string{"", "-a", ".a", "a/b", "a b", "a,b", "a:b", strings.Repeat("a", 64)} {
+		if rbdconn.ValidID(id) {
+			t.Errorf("ValidID(%q) = true", id)
+		}
+	}
+	if got := rbdconn.User("att-1"); got != "ecto-att-1" {
+		t.Fatalf("User = %q, want ecto-att-1", got)
+	}
+	if id, ok := rbdconn.AttachmentOf("client.ecto-att-1"); !ok || id != "att-1" {
+		t.Fatalf("AttachmentOf(client.ecto-att-1) = %q, %v", id, ok)
+	}
+	for _, e := range []string{"client.admin", "client.ecto-", "mgr.x", "ecto-att-1"} {
+		if _, ok := rbdconn.AttachmentOf(e); ok {
+			t.Errorf("AttachmentOf(%q) matched", e)
+		}
+	}
+}
