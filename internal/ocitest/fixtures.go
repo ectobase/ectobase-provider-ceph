@@ -1,0 +1,247 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package ocitest
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+
+	"github.com/klauspost/compress/zstd"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/registry/remote"
+)
+
+const (
+	// ArtifactType is the ectobase disk artifact type.
+	ArtifactType = "application/vnd.ectobase.disk.v1"
+	// AnnotationVirtualSize is the manifest annotation with the disk's size.
+	AnnotationVirtualSize = "dev.ectobase.disk.virtual-size"
+	// created fixes org.opencontainers.image.created, so pushes are
+	// reproducible.
+	created = "2026-01-01T00:00:00Z"
+)
+
+// Pattern returns n bytes of a deterministic pseudo-random pattern for seed:
+// every 512-byte sector differs, so a misplaced sector changes a checksum.
+func Pattern(n int, seed uint64) []byte {
+	b := make([]byte, n)
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+	for i := 0; i < n; i += 8 {
+		v := rng.Uint64()
+		for j := 0; j < 8 && i+j < n; j++ {
+			b[i+j] = byte(v >> (8 * j))
+		}
+	}
+	return b
+}
+
+// QCOW2 converts a raw disk image to qcow2 with qemu-img.
+func QCOW2(ctx context.Context, raw []byte) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "ocitest-qcow2-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	in, out := filepath.Join(dir, "disk.raw"), filepath.Join(dir, "disk.qcow2")
+	if err := os.WriteFile(in, raw, 0o600); err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", in, out)
+	if b, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("qemu-img convert: %w: %s", err, b)
+	}
+	return os.ReadFile(out)
+}
+
+// Compress compresses b with "gzip" or "zstd"; "" returns b.
+func Compress(b []byte, compression string) ([]byte, error) {
+	var buf bytes.Buffer
+	switch compression {
+	case "":
+		return b, nil
+	case "gzip":
+		w := gzip.NewWriter(&buf)
+		if _, err := w.Write(b); err != nil {
+			return nil, err
+		}
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
+	case "zstd":
+		w, err := zstd.NewWriter(&buf)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.Write(b); err != nil {
+			return nil, err
+		}
+		if err := w.Close(); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("unknown compression %q", compression)
+	}
+	return buf.Bytes(), nil
+}
+
+// Artifact is an artifact to push. The zero ArtifactType is ArtifactType; a
+// zero VirtualSize leaves the annotation out; ExtraLayer adds a second layer.
+type Artifact struct {
+	Repository     string
+	Tag            string
+	ArtifactType   string
+	LayerMediaType string
+	Layer          []byte
+	VirtualSize    int64
+	ExtraLayer     bool
+}
+
+// Pushed is a pushed manifest.
+type Pushed struct {
+	// Reference is host/repository:tag.
+	Reference string
+	// Descriptor is the manifest's descriptor (digest, size, artifactType).
+	Descriptor ocispec.Descriptor
+}
+
+func (r *Registry) repository(name string) (*remote.Repository, error) {
+	repo, err := remote.NewRepository(r.Host + "/" + name)
+	if err != nil {
+		return nil, err
+	}
+	repo.PlainHTTP = true
+	return repo, nil
+}
+
+// Push pushes a: its layer, an OCI 1.1 manifest with the empty config, and
+// the tag.
+func (r *Registry) Push(ctx context.Context, a Artifact) (Pushed, error) {
+	repo, err := r.repository(a.Repository)
+	if err != nil {
+		return Pushed{}, err
+	}
+	artifactType := a.ArtifactType
+	if artifactType == "" {
+		artifactType = ArtifactType
+	}
+	layer := content.NewDescriptorFromBytes(a.LayerMediaType, a.Layer)
+	layer.Annotations = map[string]string{ocispec.AnnotationTitle: "disk"}
+	if err := repo.Push(ctx, layer, bytes.NewReader(a.Layer)); err != nil {
+		return Pushed{}, fmt.Errorf("pushing the layer: %w", err)
+	}
+	layers := []ocispec.Descriptor{layer}
+	if a.ExtraLayer {
+		extra := []byte("an extra layer")
+		d := content.NewDescriptorFromBytes(a.LayerMediaType, extra)
+		if err := repo.Push(ctx, d, bytes.NewReader(extra)); err != nil {
+			return Pushed{}, err
+		}
+		layers = append(layers, d)
+	}
+	annotations := map[string]string{ocispec.AnnotationCreated: created}
+	if a.VirtualSize > 0 {
+		annotations[AnnotationVirtualSize] = strconv.FormatInt(a.VirtualSize, 10)
+	}
+	desc, err := oras.PackManifest(ctx, repo, oras.PackManifestVersion1_1, artifactType,
+		oras.PackManifestOptions{Layers: layers, ManifestAnnotations: annotations})
+	if err != nil {
+		return Pushed{}, fmt.Errorf("pushing the manifest: %w", err)
+	}
+	// An index entry carries the artifact type, so a reader can pick it.
+	desc.ArtifactType = artifactType
+	if err := repo.Tag(ctx, desc, a.Tag); err != nil {
+		return Pushed{}, err
+	}
+	return Pushed{Reference: fmt.Sprintf("%s/%s:%s", r.Host, a.Repository, a.Tag), Descriptor: desc}, nil
+}
+
+// PushIndex pushes an OCI image index of manifests (all in repository) under
+// tag.
+func (r *Registry) PushIndex(ctx context.Context, repository, tag string, manifests ...Pushed) (Pushed, error) {
+	repo, err := r.repository(repository)
+	if err != nil {
+		return Pushed{}, err
+	}
+	idx := ocispec.Index{MediaType: ocispec.MediaTypeImageIndex}
+	idx.SchemaVersion = 2
+	for _, m := range manifests {
+		idx.Manifests = append(idx.Manifests, m.Descriptor)
+	}
+	b, err := json.Marshal(idx)
+	if err != nil {
+		return Pushed{}, err
+	}
+	desc, err := oras.TagBytes(ctx, repo, ocispec.MediaTypeImageIndex, b, tag)
+	if err != nil {
+		return Pushed{}, err
+	}
+	return Pushed{Reference: fmt.Sprintf("%s/%s:%s", r.Host, repository, tag), Descriptor: desc}, nil
+}
+
+// Fixture is a disk pushed in one format and compression.
+type Fixture struct {
+	// Name is "<format>" or "<format>+<compression>".
+	Name string
+	// Reference is host/repository:tag; Digest the manifest's digest.
+	Reference, Digest string
+	// MediaType is the layer's media type.
+	MediaType string
+	// Raw is the disk's raw content.
+	Raw []byte
+}
+
+// PushDisk pushes raw as format ("raw" or "qcow2") with compression ("",
+// "gzip" or "zstd"), tagged <format>[-<compression>] in repository.
+func (r *Registry) PushDisk(ctx context.Context, repository string, raw []byte, format, compression string) (Fixture, error) {
+	layer := raw
+	if format == "qcow2" {
+		var err error
+		if layer, err = QCOW2(ctx, raw); err != nil {
+			return Fixture{}, err
+		}
+	} else if format != "raw" {
+		return Fixture{}, fmt.Errorf("unknown disk format %q", format)
+	}
+	layer, err := Compress(layer, compression)
+	if err != nil {
+		return Fixture{}, err
+	}
+	name, tag := format, format
+	mediaType := ArtifactType + "." + format
+	if compression != "" {
+		name, tag = format+"+"+compression, format+"-"+compression
+		mediaType += "+" + compression
+	}
+	p, err := r.Push(ctx, Artifact{Repository: repository, Tag: tag, LayerMediaType: mediaType, Layer: layer, VirtualSize: int64(len(raw))})
+	if err != nil {
+		return Fixture{}, err
+	}
+	return Fixture{Name: name, Reference: p.Reference, Digest: p.Descriptor.Digest.String(), MediaType: mediaType, Raw: raw}, nil
+}
+
+// PushAll pushes raw in the six variants spec §6 names: raw and qcow2, each
+// plain, gzip and zstd.
+func (r *Registry) PushAll(ctx context.Context, repository string, raw []byte) ([]Fixture, error) {
+	var out []Fixture
+	for _, format := range []string{"raw", "qcow2"} {
+		for _, compression := range []string{"", "gzip", "zstd"} {
+			f, err := r.PushDisk(ctx, repository, raw, format, compression)
+			if err != nil {
+				return nil, fmt.Errorf("pushing %s %s: %w", format, compression, err)
+			}
+			out = append(out, f)
+		}
+	}
+	return out, nil
+}
