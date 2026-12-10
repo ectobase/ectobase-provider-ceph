@@ -30,7 +30,8 @@ func providerCaps(pool string) []string {
 
 // TestTheDocumentedProviderCapsSuffice runs the provider as a user with
 // the documented caps, not client.admin: an import through qemu-img (its
-// own user), Publish, Fence (sessions, blocklist, lock), Unpublish, and a
+// own user), Publish, Fence (sessions, blocklist, lock, a lost host's
+// range and the monitors' addresses), Unpublish, and a
 // DeleteVolume that purges a snapshot.
 func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 	c := cephtest.Shared(t)
@@ -80,7 +81,8 @@ func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 	if _, err := img.CreateSnapshot("s1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+	removeRangesLater(t, "192.0.2.20/32")
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, HostAddresses: []string{"192.0.2.20"}}); err != nil {
 		t.Fatalf("Fence: %v", err)
 	}
 	_ = img.Close()

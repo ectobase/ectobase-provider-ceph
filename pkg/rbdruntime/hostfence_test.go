@@ -1,0 +1,392 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package rbdruntime
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+func TestHostRanges(t *testing.T) {
+	protected := []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("fd00::1")}
+	ranges, refused := hostRanges([]string{
+		"10.0.0.7", "10.0.0.7", // twice: one range
+		"10.0.1.0/24",
+		"fd00::7",
+		"2001:db8::/64",
+		"::ffff:10.0.0.8", // IPv4-mapped: as IPv4
+		"10.0.0.1",        // the provider's or a monitor's own
+		"10.0.0.0/8",      // contains it
+		"fd00::/64",       // contains fd00::1
+		"0.0.0.0/0",
+		"not-an-address",
+		"10.0.0.9/33",
+	}, protected)
+	want := []string{"10.0.0.7/32", "10.0.1.0/24", "fd00::7/128", "2001:db8::/64", "10.0.0.8/32"}
+	if !slices.Equal(ranges, want) {
+		t.Errorf("ranges = %v, want %v", ranges, want)
+	}
+	wantRefused := []string{"10.0.0.1", "10.0.0.0/8", "fd00::/64", "0.0.0.0/0", "not-an-address", "10.0.0.9/33"}
+	var got []string
+	for _, r := range refused {
+		got = append(got, r.addr)
+		if r.why == "" {
+			t.Errorf("refusal of %s gives no reason", r.addr)
+		}
+	}
+	if !slices.Equal(got, wantRefused) {
+		t.Errorf("refused = %v, want %v", got, wantRefused)
+	}
+	// A CIDR with host bits set is taken as its network.
+	if ranges, _ := hostRanges([]string{"192.0.2.77/24"}, protected); !slices.Equal(ranges, []string{"192.0.2.0/24"}) {
+		t.Errorf("ranges of 192.0.2.77/24 = %v, want [192.0.2.0/24]", ranges)
+	}
+}
+
+// blocklistedRanges returns the ranges on the OSD blocklist, as Ceph
+// prints them (ip:0/bits).
+func blocklistedRanges(t testing.TB) []string {
+	t.Helper()
+	out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"osd blocklist ls","format":"json"}`))
+	if err != nil {
+		t.Fatalf("osd blocklist ls: %v (%s)", err, info)
+	}
+	// Ceph 20 prints two JSON arrays: the addresses, then the ranges.
+	dec := json.NewDecoder(bytes.NewReader(out))
+	var addrs []json.RawMessage
+	if err := dec.Decode(&addrs); err != nil {
+		t.Fatal(err)
+	}
+	var entries []struct {
+		Range string `json:"range"`
+	}
+	if err := dec.Decode(&entries); err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	var ranges []string
+	for _, e := range entries {
+		ranges = append(ranges, e.Range)
+	}
+	return ranges
+}
+
+// removeRangesLater removes the blocklist ranges of cidrs when the test
+// ends: Fence leaves them to expire.
+func removeRangesLater(t testing.TB, cidrs ...string) {
+	t.Helper()
+	c := cephtest.Shared(t)
+	t.Cleanup(func() {
+		conn, err := c.Connect()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Shutdown()
+		for _, cidr := range cidrs {
+			cmd, _ := json.Marshal(map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": cidr})
+			if _, info, err := conn.MonCommand(cmd); err != nil {
+				t.Errorf("osd blocklist range rm %s: %v (%s)", cidr, err, info)
+			}
+		}
+	})
+}
+
+// TestFenceNeverBlocklistsTheProviderOrTheMonitors: the provider and the
+// monitors of the test cluster are on 127.0.0.1. A lost host's addresses
+// that are, or contain, theirs are refused; the others are blocklisted,
+// again on a repeated Fence; and the provider still works.
+func TestFenceNeverBlocklistsTheProviderOrTheMonitors(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	publishKey(t, rt, id, 1)
+	removeRangesLater(t, "192.0.2.10/32", "2001:db8::/64")
+	for range 2 {
+		_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{
+			VolumeId: id, UpToEpoch: 1, Reason: "HostLost",
+			HostAddresses: []string{"127.0.0.1", "127.0.0.0/8", "0.0.0.0/0", "192.0.2.10", "2001:db8::/64"},
+		})
+		if err != nil {
+			t.Fatalf("Fence: %v", err)
+		}
+		ranges := blocklistedRanges(t)
+		for _, want := range []string{"192.0.2.10:0/32", "[2001:db8::]:0/64"} {
+			if !slices.Contains(ranges, want) {
+				t.Errorf("range %s is not blocklisted: %v", want, ranges)
+			}
+		}
+		for _, r := range ranges {
+			if strings.HasPrefix(r, "127.") || strings.HasPrefix(r, "0.0.0.0") {
+				t.Fatalf("Fence blocklisted the provider's and the monitors' addresses: %s", r)
+			}
+		}
+	}
+	newReadyVolume(t, rt)
+	if !probe(t, rt) {
+		t.Fatal("the provider is not ready after the Fence")
+	}
+}
+
+// TestFenceCutsOffALostHostsZombie is the re-review's zombie: a client of
+// a lost host read its volume, then froze (SIGSTOP: a partition). Its
+// monitor session timed out and its watch expired, so Fence found nothing
+// of it to blocklist, and deleted its user; but its tickets still worked.
+// After the recovery (a Publish at a higher epoch, the new holder writing)
+// it thawed and wrote. The zombie, a qemu-io, reaches the cluster from a
+// loopback address of its own (testdata/bindaddr.c), as a client of
+// another host would.
+//
+// Without host_addresses (the control: Manual and Migration fences, and
+// this provider before it fenced by address) the zombie's write lands;
+// with the zombie's address in host_addresses it fails.
+func TestFenceCutsOffALostHostsZombie(t *testing.T) {
+	preload := buildBindShim(t)
+	// Sessions of clients that send nothing for 20 s close: every live
+	// client pings its monitor each 10 s (mon_client_ping_interval).
+	setMonConfig(t, "mon_session_timeout", "20")
+	t.Run("without host_addresses the zombie writes", func(t *testing.T) {
+		t.Parallel()
+		if err := zombie(t, preload, "127.0.0.3", false); err != nil {
+			t.Fatalf("the control's zombie did not write (%v): the test no longer reproduces the gap", err)
+		}
+	})
+	t.Run("with host_addresses the zombie is cut off", func(t *testing.T) {
+		t.Parallel()
+		if err := zombie(t, preload, "127.0.0.2", true); err == nil {
+			t.Fatal("the zombie of the lost host wrote after the recovery")
+		} else {
+			t.Logf("the zombie's write: %v", err)
+		}
+	})
+}
+
+// zombie runs the scenario with the zombie on ip, and returns nil if its
+// write after the recovery landed. With fenceHost, Fence has ip in
+// host_addresses.
+func zombie(t *testing.T, preload, ip string, fenceHost bool) error {
+	c := cephtest.Shared(t)
+	cfg := testConfig(t)
+	cfg.FenceSessionGrace = time.Second
+	rt := newRuntimeWith(t, cfg)
+	id := newReadyVolume(t, rt)
+	att, key := publishKey(t, rt, id, 1)
+	entity := "client." + rbdconn.User(att)
+
+	dir := t.TempDir()
+	keyring, conf := filepath.Join(dir, "keyring"), filepath.Join(dir, "ceph.conf")
+	if err := os.WriteFile(keyring, fmt.Appendf(nil, "[%s]\n\tkey = %s\n", entity, key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(conf, fmt.Appendf(nil, "[global]\nfsid = %s\nmon_host = %s\nkeyring = %s\n", c.FSID, c.MonHost, keyring), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := fmt.Sprintf(`json:{"driver":"raw","file":{"driver":"rbd","pool":%q,"namespace":%q,"image":%q,"user":%q,"conf":%q}}`,
+		c.Pool, id, ImageName, rbdconn.User(att), conf)
+	z := startQemuIO(t, src, "PATH="+os.Getenv("PATH"), "LD_PRELOAD="+preload, "ECTOBASE_TEST_BIND_ADDR="+ip)
+	if out := z.do(t, "read -P 0 0 4k", "read 4096/4096", "failed"); !strings.Contains(out, "read 4096/4096") {
+		t.Fatalf("the zombie's first read: %s", out)
+	}
+	// It reaches the cluster from ip.
+	ss, err := rt.cluster.sessions()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i := slices.IndexFunc(ss, func(s monSession) bool { return s.Entity == entity }); i < 0 || len(ss[i].Addrs) == 0 || !strings.HasPrefix(ss[i].Addrs[0], ip+":") {
+		t.Fatalf("the zombie's monitor session is not from %s: %v", ip, ss)
+	}
+
+	// The partition: its session and its watch go.
+	z.signal(t, syscall.SIGSTOP)
+	ioctx, err := rt.cluster.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		ss, err := rt.cluster.sessions()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ws, err := rt.cluster.watchers(ioctx.IOContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(ss, func(s monSession) bool { return s.Entity == entity }) && len(ws) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the frozen zombie kept its session or its watch for 2 min (watchers %v)", ws)
+		}
+		time.Sleep(time.Second)
+	}
+
+	// The recovery.
+	req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}
+	if fenceHost {
+		req.HostAddresses = []string{ip}
+		removeRangesLater(t, ip+"/32")
+	}
+	if _, err := rt.Fence(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	natt, nkey := publishKey(t, rt, id, 2)
+	img, err := openAs(t, natt, nkey, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = img.Close() })
+	holder := bytes.Repeat([]byte{0x11}, 4096)
+	if _, err := img.WriteAt(holder, 0); err != nil {
+		t.Fatalf("the new holder's write: %v", err)
+	}
+
+	// The zombie thaws and writes.
+	z.signal(t, syscall.SIGCONT)
+	out := z.do(t, "write -P 0x66 0 4k", "wrote 4096/4096", "failed")
+	data := readImage(t, id, 4096)
+	switch {
+	case strings.Contains(out, "wrote 4096/4096") && bytes.Equal(data, bytes.Repeat([]byte{0x66}, 4096)):
+		return nil
+	case strings.Contains(out, "wrote 4096/4096"):
+		t.Fatalf("the zombie reports its write, but the image does not hold it")
+	case !bytes.Equal(data, holder):
+		t.Fatalf("the zombie's write failed (%s), but the new holder's data is gone", strings.TrimSpace(out))
+	}
+	return fmt.Errorf("%s", strings.TrimSpace(out))
+}
+
+// buildBindShim compiles testdata/bindaddr.c into an LD_PRELOAD library.
+func buildBindShim(t *testing.T) string {
+	t.Helper()
+	cc := os.Getenv("CC")
+	if cc == "" {
+		cc = "cc"
+	}
+	src, err := filepath.Abs("testdata/bindaddr.c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	so := filepath.Join(t.TempDir(), "bindaddr.so")
+	if out, err := exec.Command(cc, "-shared", "-fPIC", "-o", so, src, "-ldl").CombinedOutput(); err != nil {
+		t.Fatalf("building the bind shim: %v: %s", err, out)
+	}
+	return so
+}
+
+// setMonConfig sets the monitors' option name to value until the test
+// ends.
+func setMonConfig(t *testing.T, name, value string) {
+	t.Helper()
+	conn := cephtest.Shared(t).Admin(t)
+	run := func(cmd map[string]any) {
+		b, _ := json.Marshal(cmd)
+		if _, info, err := conn.MonCommand(b); err != nil {
+			t.Fatalf("%v: %v (%s)", cmd, err, info)
+		}
+	}
+	run(map[string]any{"prefix": "config set", "who": "mon", "name": name, "value": value})
+	t.Cleanup(func() { run(map[string]any{"prefix": "config rm", "who": "mon", "name": name}) })
+}
+
+// qemuIO is an interactive qemu-io.
+type qemuIO struct {
+	cmd   *exec.Cmd
+	stdin io.Writer
+	mu    sync.Mutex
+	out   strings.Builder
+}
+
+func startQemuIO(t *testing.T, src string, env ...string) *qemuIO {
+	t.Helper()
+	q := &qemuIO{cmd: exec.Command("qemu-io", src)}
+	q.cmd.Env = env
+	stdin, err := q.cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.stdin = stdin
+	stdout, err := q.cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.cmd.Stderr = q.cmd.Stdout
+	if err := q.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	// It quits, closing the image: a killed client's watch would linger
+	// for 30 s, and the volume's deletion find it IN_USE.
+	t.Cleanup(func() {
+		_ = q.cmd.Process.Signal(syscall.SIGCONT)
+		_, _ = io.WriteString(stdin, "quit\n")
+		done := make(chan struct{})
+		go func() { _ = q.cmd.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			_ = q.cmd.Process.Kill()
+			<-done
+		}
+	})
+	go func() {
+		r := bufio.NewReader(stdout)
+		buf := make([]byte, 4096)
+		for {
+			n, err := r.Read(buf)
+			q.mu.Lock()
+			q.out.Write(buf[:n])
+			q.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return q
+}
+
+// do sends command, and returns qemu-io's output after it once it holds
+// one of until, or after a minute.
+func (q *qemuIO) do(t *testing.T, command string, until ...string) string {
+	t.Helper()
+	q.mu.Lock()
+	from := q.out.Len()
+	q.mu.Unlock()
+	if _, err := io.WriteString(q.stdin, command+"\n"); err != nil {
+		t.Fatalf("qemu-io %q: %v", command, err)
+	}
+	deadline := time.Now().Add(time.Minute)
+	for {
+		q.mu.Lock()
+		out := q.out.String()[from:]
+		q.mu.Unlock()
+		if slices.ContainsFunc(until, func(s string) bool { return strings.Contains(out, s) }) || time.Now().After(deadline) {
+			return out
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func (q *qemuIO) signal(t *testing.T, sig syscall.Signal) {
+	t.Helper()
+	if err := q.cmd.Process.Signal(sig); err != nil {
+		t.Fatal(err)
+	}
+}

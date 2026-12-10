@@ -28,7 +28,9 @@ import (
 // Fence revokes every holder at an epoch ≤ up_to: the tracker refuses
 // them, their users are deleted and every session they have is
 // blocklisted, and the image's exclusive lock is broken if one of them
-// owns it (spec §3).
+// owns it (spec §3). A lost host's addresses (host_addresses) are
+// blocklisted first, as ranges: every client there is cut off
+// (fenceHosts).
 func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceRequest) (*volumeruntimev1alpha1.FenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -39,7 +41,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
 	}
-	var fenced, blocked []string
+	var fenced, blocked, ranges []string
 	err := r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
@@ -50,6 +52,11 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 			return err
 		}
 		if err := t.Fence(id, upTo); err != nil {
+			return err
+		}
+		// A lost host first: every client at its addresses, whatever it
+		// holds (fenceHosts).
+		if ranges, err = r.fenceHosts(id, req.GetHostAddresses()); err != nil {
 			return err
 		}
 		set := map[string]bool{}
@@ -86,7 +93,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 	if err != nil {
 		return nil, r.grpcError(err)
 	}
-	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "blocklisted", blocked, "reason", req.GetReason())
+	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "blocklisted", blocked, "hostRanges", ranges, "reason", req.GetReason())
 	return &volumeruntimev1alpha1.FenceResponse{}, nil
 }
 

@@ -34,8 +34,9 @@ const (
 )
 
 // DefaultBlocklistDuration: see Config.BlocklistDuration. Twice Ceph's
-// default service ticket lifetime (auth_service_ticket_ttl, 1 h).
-const DefaultBlocklistDuration = 2 * time.Hour
+// default service ticket lifetime (auth_service_ticket_ttl, 1 h), plus a
+// margin of 30 min.
+const DefaultBlocklistDuration = 2*time.Hour + 30*time.Minute
 
 // DefaultFenceSessionGrace: see Config.FenceSessionGrace.
 const DefaultFenceSessionGrace = 10 * time.Second
@@ -82,17 +83,21 @@ type Config struct {
 	// CreateVolume retries it). Default DefaultRegistryIdleTimeout.
 	RegistryIdleTimeout time.Duration
 	// BlocklistDuration is how long Fence and Unpublish keep a revoked
-	// client's addresses on the OSD blocklist. It must exceed the cluster's
-	// auth_service_ticket_ttl: a revoked client keeps the service tickets it
-	// holds, and their caps, until they expire. Default
-	// DefaultBlocklistDuration.
+	// client's addresses, and Fence a lost host's address ranges, on the
+	// OSD blocklist. It must be at least twice the cluster's
+	// auth_service_ticket_ttl, plus a margin: a revoked client keeps the
+	// service tickets it holds, and their caps, and an OSD accepts a
+	// ticket as long as the rotating service secret that sealed it is
+	// current or previous, up to twice the ttl after its issue (it does
+	// not check the ticket's own expiry). Default DefaultBlocklistDuration.
 	BlocklistDuration time.Duration
 	// FenceBlocklistsHosts makes Fence also blocklist the whole IP address
-	// (ip:0/0) of every client it blocklists, for the recovery of a lost
-	// host: that cuts off any other client of the host too, such as one
-	// without a monitor session left, which Fence cannot see. It also cuts
-	// off every other volume's daemons on that host, so it is off by
-	// default; the provider's own IP is never blocklisted.
+	// (ip:0/0) of every client it blocklists, whatever the fence's reason.
+	// That cuts off any other client of the host too, and every other
+	// volume's daemons on it, so it is off by default; the provider's own
+	// IP is never blocklisted. Core's host_addresses (a lost host's,
+	// blocklisted as ranges: fenceHosts) covers the recovery of a lost host
+	// without it.
 	FenceBlocklistsHosts bool
 	// ImportMinThroughput, in bytes per second, is the least a layer
 	// download must average over every ImportThroughputWindow after

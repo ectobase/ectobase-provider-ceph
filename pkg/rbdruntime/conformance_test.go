@@ -4,6 +4,7 @@
 package rbdruntime
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -49,6 +50,10 @@ func TestConformance(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The Fence row with host_addresses blocklists these (documentation
+	// addresses); they are removed when the test ends.
+	ranges := []string{"192.0.2.10/32", "2001:db8::10/128", "198.51.100.0/24"}
+	removeRangesLater(t, ranges...)
 	rt := newRuntime(t)
 	conformance.VolumeRuntime(t, conformance.VolumeRuntimeFixture{
 		Dial:             eritest.Dialer(eritest.Serve(t, rt.Register)),
@@ -60,6 +65,12 @@ func TestConformance(t *testing.T) {
 		Eventually:       2 * time.Minute,
 		PollInterval:     200 * time.Millisecond,
 	})
+
+	for _, want := range []string{"192.0.2.10:0/32", "[2001:db8::10]:0/128", "198.51.100.0:0/24"} {
+		if !slices.Contains(blocklistedRanges(t), want) {
+			t.Errorf("the host_addresses row did not blocklist %s: %v", want, blocklistedRanges(t))
+		}
+	}
 
 	// Every row cleaned up after itself: no volume namespace is left.
 	c := cephtest.Shared(t)
