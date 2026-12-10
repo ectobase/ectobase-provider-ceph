@@ -21,7 +21,12 @@ func (r *Runtime) identity() *identity.Server {
 			identity.CapabilityVolumeDrivers: rbdconn.Driver,
 			identity.CapabilityVolumeSources: identity.SourceOCIDisk,
 		},
-		Ready: func(context.Context) error {
+		Ready: func(ctx context.Context) error {
+			_, end, ok := r.calls.enter(ctx)
+			if !ok {
+				return errClosed
+			}
+			defer end()
 			_, err := r.cluster.mon(map[string]any{"prefix": "health", "format": "json"})
 			return err
 		},

@@ -12,6 +12,8 @@ import (
 	"sync"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -29,6 +31,7 @@ type Runtime struct {
 	// the provider's keyring.
 	importConf string
 	log        *slog.Logger
+	calls      calls
 	closeOnce  sync.Once
 }
 
@@ -57,6 +60,7 @@ func New(cfg Config) (*Runtime, error) {
 		imports:    newImports(),
 		importConf: conf,
 		log:        cfg.Log,
+		calls:      calls{closing: make(chan struct{})},
 	}, nil
 }
 
@@ -66,14 +70,57 @@ func (r *Runtime) Register(s *grpc.Server) {
 	volumeruntimev1alpha1.RegisterVolumeRuntimeServer(s, r)
 }
 
-// Close cancels the running imports, waits for them and disconnects. An
-// import cancelled this way restarts on the volume's next CreateVolume
-// (Decision 13). It is idempotent.
+// Close cancels the calls in flight and the running imports, waits for
+// them, and disconnects; later calls are Unavailable. An import cancelled
+// this way restarts on the volume's next CreateVolume (Decision 13). It is
+// idempotent.
 func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
+		r.calls.close()
 		r.imports.close()
 		r.cluster.close()
 	})
+}
+
+// calls are the RPCs in flight. Close fences them off before it shuts
+// down the cluster connection they use.
+type calls struct {
+	mu      sync.Mutex
+	closed  bool
+	closing chan struct{}
+	wg      sync.WaitGroup
+}
+
+// enter admits a call, unless the Runtime is closing, and returns its
+// context, cancelled when Close starts, and the func that ends the call.
+func (c *calls) enter(ctx context.Context) (context.Context, func(), bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, nil, false
+	}
+	c.wg.Add(1)
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-c.closing:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() { cancel(); c.wg.Done() }, true
+}
+
+// errClosed answers a call after Close.
+var errClosed = status.Error(codes.Unavailable, "the volume runtime is shut down")
+
+// close refuses new calls, cancels those in flight and waits for them.
+func (c *calls) close() {
+	c.mu.Lock()
+	c.closed = true
+	close(c.closing)
+	c.mu.Unlock()
+	c.wg.Wait()
 }
 
 // imports are the imports running in this process, by volume id.
@@ -140,8 +187,12 @@ func (im *imports) active(id string) bool {
 	return ok
 }
 
-// close cancels every import and waits for them.
+// close cancels every import and waits for them. Cancelling under mu
+// orders it with start: an import either saw the set open and was added to
+// wg before the cancel, or never starts.
 func (im *imports) close() {
+	im.mu.Lock()
 	im.cancel()
+	im.mu.Unlock()
 	im.wg.Wait()
 }

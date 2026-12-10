@@ -65,6 +65,11 @@ func volumeInfo(id string, rec *record) *volumeruntimev1alpha1.VolumeInfo {
 
 // CreateVolume is asynchronous and idempotent (core spec §4).
 func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.CreateVolumeRequest) (*volumeruntimev1alpha1.CreateVolumeResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	id, size := req.GetVolumeId(), req.GetSizeBytes()
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
@@ -125,6 +130,11 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 
 // ExpandVolume grows a READY volume.
 func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.ExpandVolumeRequest) (*volumeruntimev1alpha1.ExpandVolumeResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	id, size := req.GetVolumeId(), req.GetSizeBytes()
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
@@ -165,6 +175,11 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 // DeleteVolume removes a volume nobody holds or has open. It cancels a
 // running import first: an import is not a holder (core spec §4).
 func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.DeleteVolumeRequest) (*volumeruntimev1alpha1.DeleteVolumeResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	id := req.GetVolumeId()
 	if err := validID("volume_id", id); err != nil {
 		return nil, err

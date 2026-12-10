@@ -21,6 +21,11 @@ import (
 // Fence revokes every holder at an epoch ≤ up_to: the tracker refuses
 // them, their users are deleted and their live sessions blocklisted.
 func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceRequest) (*volumeruntimev1alpha1.FenceResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	id, upTo := req.GetVolumeId(), req.GetUpToEpoch()
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
@@ -106,6 +111,11 @@ func (r *Runtime) fencedWatchers(ioctx *rados.IOContext, fenced map[string]bool)
 // Unfence lifts the watermark. Deleted users stay deleted; blocklist
 // entries expire on Ceph's timer.
 func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	id := req.GetVolumeId()
 	if err := validID("volume_id", id); err != nil {
 		return nil, err

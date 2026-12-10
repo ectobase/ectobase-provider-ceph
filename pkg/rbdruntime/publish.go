@@ -23,6 +23,11 @@ func (r *Runtime) connection(id, key string) *rbdconn.Connection {
 
 // Publish admits an attachment and returns its connection (spec §3).
 func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.PublishRequest) (*volumeruntimev1alpha1.PublishResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	att, id := req.GetAttachmentId(), req.GetVolumeId()
 	if err := validID("attachment_id", att); err != nil {
 		return nil, err
@@ -86,6 +91,11 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 // Unpublish releases an attachment and deletes its user. Like every cleanup
 // verb it succeeds for unknown volumes and attachments.
 func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	att, id := req.GetAttachmentId(), req.GetVolumeId()
 	if err := validID("attachment_id", att); err != nil {
 		return nil, err
@@ -126,6 +136,11 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 // Promote makes a migration target the active holder; Ceph-side nothing
 // changes (spec §3).
 func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.PromoteRequest) (*volumeruntimev1alpha1.PromoteResponse, error) {
+	ctx, end, ok := r.calls.enter(ctx)
+	if !ok {
+		return nil, errClosed
+	}
+	defer end()
 	att, id := req.GetAttachmentId(), req.GetVolumeId()
 	if err := validID("attachment_id", att); err != nil {
 		return nil, err
