@@ -9,6 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math/bits"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -106,6 +108,8 @@ type Artifact struct {
 	Layer          []byte
 	VirtualSize    int64
 	ExtraLayer     bool
+	// Annotations are more manifest annotations; they override the others.
+	Annotations map[string]string
 }
 
 // Pushed is a pushed manifest.
@@ -154,6 +158,7 @@ func (r *Registry) Push(ctx context.Context, a Artifact) (Pushed, error) {
 	if a.VirtualSize > 0 {
 		annotations[AnnotationVirtualSize] = strconv.FormatInt(a.VirtualSize, 10)
 	}
+	maps.Copy(annotations, a.Annotations)
 	desc, err := oras.PackManifest(ctx, repo, oras.PackManifestVersion1_1, artifactType,
 		oras.PackManifestOptions{Layers: layers, ManifestAnnotations: annotations})
 	if err != nil {
@@ -298,20 +303,31 @@ func qcow2Of(ctx context.Context, steps func(dir, out string) [][]string) ([]byt
 	return os.ReadFile(out)
 }
 
-// ZstdWindow compresses b with zstd in a frame that declares a window of
-// window bytes (a power of two, at most 512 MiB): a decoder needs that much
-// memory whatever b's size.
+// ZstdWindow wraps b in a zstd frame that declares a window of window bytes
+// (a power of two from 1 KiB to 2 GiB), in raw (stored) blocks: a decoder
+// must reserve that window whatever b's size. Encoders shrink the window to
+// the content, so the frame is written by hand (RFC 8878 §3.1.1).
 func ZstdWindow(b []byte, window int) ([]byte, error) {
-	var buf bytes.Buffer
-	w, err := zstd.NewWriter(&buf, zstd.WithWindowSize(window), zstd.WithSingleSegment(false))
-	if err != nil {
-		return nil, err
+	exp := bits.Len(uint(window)) - 1 - 10
+	if window&(window-1) != 0 || exp < 0 || exp > 21 {
+		return nil, fmt.Errorf("window %d is not a power of two from 1 KiB to 2 GiB", window)
 	}
-	if _, err := w.Write(b); err != nil {
-		return nil, err
+	const maxBlock = 128 << 10
+	// Magic; Frame_Header_Descriptor 0 (no single segment, content size,
+	// checksum or dictionary); Window_Descriptor with mantissa 0.
+	out := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, byte(exp << 3)}
+	for {
+		n := min(len(b), maxBlock)
+		last := 0
+		if n == len(b) {
+			last = 1
+		}
+		// Block_Header: Last_Block, Block_Type 0 (raw), Block_Size.
+		h := n<<3 | last
+		out = append(out, byte(h), byte(h>>8), byte(h>>16))
+		out = append(out, b[:n]...)
+		if b = b[n:]; last == 1 {
+			return out, nil
+		}
 	}
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
 }

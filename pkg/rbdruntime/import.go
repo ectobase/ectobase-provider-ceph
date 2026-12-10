@@ -254,12 +254,16 @@ func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, v
 		return err
 	}
 	defer func() { _ = os.Remove(f.Name()) }()
-	_, err = io.Copy(f, disk)
+	limit := maxQCOW2Layer(size)
+	n, err := io.Copy(f, io.LimitReader(disk, limit+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
 		return err
+	}
+	if n > limit {
+		return tooLarge("the qcow2 layer is more than %d bytes, more than a %d-byte volume's disk and its metadata can need", limit, size)
 	}
 	src := qcow2Source(f.Name())
 	got, err := r.inspectQCOW2(ctx, src)
@@ -420,3 +424,12 @@ func firstLine(b []byte) string {
 	}
 	return string(b)
 }
+
+// maxQCOW2Layer bounds the qcow2 layer of a volume of size bytes. A qcow2
+// holds at most the disk's data plus its metadata. The metadata is at most
+// an L2 entry (16 bytes with extended L2) and a refcount entry (up to 8
+// bytes) per cluster, that is 24 bytes per cluster: with the smallest
+// cluster, 512 bytes, under size/21. Allowed: size + size/16 + 64 MiB, the
+// constant covering the header, the L1 and refcount tables, and small
+// images. A layer beyond it is SOURCE_TOO_LARGE.
+func maxQCOW2Layer(size int64) int64 { return size + size/16 + 64<<20 }

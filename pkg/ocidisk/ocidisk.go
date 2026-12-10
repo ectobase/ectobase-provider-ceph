@@ -44,6 +44,10 @@ const (
 
 	// maxManifestSize bounds a manifest or index read, as registries do.
 	maxManifestSize = 4 << 20
+	// maxZstdWindow caps the window a zstd layer may declare: the decoder
+	// allocates it whatever the layer's size. 128 MiB admits `zstd --long`
+	// (2^27). gzip's window is fixed at 32 KiB.
+	maxZstdWindow = 128 << 20
 )
 
 // Format is a disk image format.
@@ -250,7 +254,7 @@ func (a *Artifact) Open(ctx context.Context) (io.ReadCloser, error) {
 		}
 		d.r, d.closeDec = gz, func() { _ = gz.Close() }
 	case CompressionZstd:
-		zr, err := zstd.NewReader(vr)
+		zr, err := zstd.NewReader(vr, zstd.WithDecoderMaxWindow(maxZstdWindow), zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			_ = body.Close()
 			return nil, fmt.Errorf("layer %s: %w", a.Layer.Digest, err)

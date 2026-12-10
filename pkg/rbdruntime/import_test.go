@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
@@ -315,4 +316,39 @@ func TestQemuImgEnvironment(t *testing.T) {
 			t.Fatalf("qemu-img %s ran with the environment %q, want PATH only", step, env)
 		}
 	}
+}
+
+// TestQCOW2ScratchIsBounded: a qcow2 layer padded far past what its volume
+// can need (zeros compress to nothing) FAILS as too large instead of
+// filling the state dir.
+func TestQCOW2ScratchIsBounded(t *testing.T) {
+	qcow2, err := ocitest.QCOW2(t.Context(), ocitest.Pattern(1<<20, 56))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 16 << 20
+	padded := append(qcow2, make([]byte, maxQCOW2Layer(size)+1-int64(len(qcow2)))...)
+	layer, err := ocitest.Compress(padded, "zstd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := newRuntime(t)
+	ref := pushLayer(t, "padded", "qcow2", "zstd", layer, 1<<20)
+	expectFailed(t, importOutcome(t, rt, newVolumeID(t), size, ref), eristatus.ReasonSourceTooLarge, "qcow2 layer")
+	expectNoScratch(t, rt)
+
+	// Exactly at the bound it imports.
+	atBound := pushLayer(t, "at-bound", "qcow2", "zstd", mustCompress(t, padded[:len(padded)-1]), 1<<20)
+	if info := importOutcome(t, rt, newVolumeID(t), size, atBound); info.GetState() != ready {
+		t.Fatalf("a qcow2 layer at the bound ended %v %q", info.GetState(), info.GetMessage())
+	}
+}
+
+func mustCompress(t testing.TB, b []byte) []byte {
+	t.Helper()
+	out, err := ocitest.Compress(b, "zstd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

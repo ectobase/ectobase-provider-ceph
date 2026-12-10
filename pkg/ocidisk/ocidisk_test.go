@@ -215,3 +215,88 @@ func TestOpenRejectsACorruptLayer(t *testing.T) {
 		t.Fatal("a layer that is not gzip read without an error")
 	}
 }
+
+func TestResolveRejectsABadVirtualSize(t *testing.T) {
+	for i, vs := range []string{"0", "-4096", "4k", ""} {
+		t.Run(fmt.Sprintf("%q", vs), func(t *testing.T) {
+			p, err := registry.Push(t.Context(), ocitest.Artifact{
+				Repository: "disks/rejects", Tag: fmt.Sprintf("size%d", i),
+				LayerMediaType: ocitest.ArtifactType + ".raw", Layer: ocitest.Pattern(4096, 5),
+				Annotations: map[string]string{ocitest.AnnotationVirtualSize: vs},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = ocidisk.Resolve(t.Context(), p.Reference, "", opts())
+			if err == nil || !strings.Contains(err.Error(), "not a positive byte count") {
+				t.Fatalf("Resolve with virtual size %q = %v, want it refused", vs, err)
+			}
+		})
+	}
+}
+
+// TestResolveRejectsAnOversizedManifest: a manifest is read whole into
+// memory, so one whose descriptor says it is over 4 MiB is refused before
+// it is fetched. (Registries and oras-go refuse to store one, so the index
+// entry says so.)
+func TestResolveRejectsAnOversizedManifest(t *testing.T) {
+	p, err := registry.Push(t.Context(), ocitest.Artifact{
+		Repository: "disks/rejects", Tag: "huge-entry",
+		LayerMediaType: ocitest.ArtifactType + ".raw", Layer: ocitest.Pattern(4096, 6), VirtualSize: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Descriptor.Size = 4<<20 + 1
+	idx, err := registry.PushIndex(t.Context(), "disks/rejects", "huge", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ocidisk.Resolve(t.Context(), idx.Reference, "", opts())
+	if err == nil || !strings.Contains(err.Error(), "4194305 bytes, more than 4194304") {
+		t.Fatalf("Resolve of an index naming a manifest over 4 MiB = %v, want it refused for its size", err)
+	}
+}
+
+// TestOpenRejectsALargeZstdWindow: a zstd frame declaring a window over the
+// decoder's 128 MiB cap is refused, not allocated.
+func TestOpenRejectsALargeZstdWindow(t *testing.T) {
+	disk := ocitest.Pattern(4096, 7)
+	for window, ok := range map[int]bool{128 << 20: true, 256 << 20: false} {
+		t.Run(fmt.Sprint(window>>20, "MiB"), func(t *testing.T) {
+			layer, err := ocitest.ZstdWindow(disk, window)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := registry.Push(t.Context(), ocitest.Artifact{
+				Repository: "disks/window", Tag: fmt.Sprint(window >> 20),
+				LayerMediaType: ocitest.ArtifactType + ".raw+zstd", Layer: layer, VirtualSize: 4096,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := readDisk(t, p.Reference)
+			if ok && (err != nil || !bytes.Equal(got, disk)) {
+				t.Fatalf("a %d-byte window: %v", window, err)
+			}
+			if !ok && (err == nil || !strings.Contains(err.Error(), "window")) {
+				t.Fatalf("a %d-byte window read with error %v, want it refused", window, err)
+			}
+		})
+	}
+}
+
+// readDisk resolves reference and reads its disk to the end.
+func readDisk(t *testing.T, reference string) ([]byte, error) {
+	t.Helper()
+	art, err := ocidisk.Resolve(t.Context(), reference, "", opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc, err := art.Open(t.Context())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+	return io.ReadAll(rc)
+}
