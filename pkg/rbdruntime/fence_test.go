@@ -183,7 +183,9 @@ func TestFenceBreaksTheFencedOwnersLock(t *testing.T) {
 // to a live holder, and Fence blocklists its watch too.
 func TestFenceBlocklistsAWatcherWithoutASession(t *testing.T) {
 	c := cephtest.Shared(t)
-	rt := newRuntime(t)
+	cfg := testConfig(t)
+	cfg.FenceSessionGrace = time.Second
+	rt := newRuntimeWith(t, cfg)
 	id := newReadyVolume(t, rt)
 	att, key := publishKey(t, rt, id, 1)
 	dir := t.TempDir()
@@ -329,4 +331,59 @@ func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
 		t.Fatalf("the new key does not open the image: %v", err)
 	}
 	_ = img.Close()
+}
+
+// TestFenceSparesALiveHolderBetweenMonitors: a live holder hunting for a
+// monitor (a failover) has no monitor session for a moment, and Fence,
+// seeing only its watch, blocklisted it as it would a dead client. Fence
+// judges a session-less watcher again after FenceSessionGrace: the
+// unfenced migration target, whose session the monitors hide from the
+// first reads (as during its hunt), keeps writing.
+func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.FenceSessionGrace = time.Second
+	rt := newRuntimeWith(t, cfg)
+	id := newReadyVolume(t, rt)
+	publishKey(t, rt, id, 1)
+	live, key := newAttachmentID(), ""
+	resp, err := publish(t, rt, publishReq(live, id, 2, target))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err := rbdconn.Parse(resp.GetConnection()); err != nil {
+		t.Fatal(err)
+	} else {
+		key = c.Key
+	}
+	img, err := openAs(t, live, key, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = img.Close() })
+	if _, err := img.WriteAt([]byte("target"), 0); err != nil {
+		t.Fatal(err)
+	}
+	// The fenced user's revocation reads the sessions twice, Fence once
+	// more: the target's session is hidden from those three reads, and
+	// shown from the fourth on (after the grace).
+	reads := 0
+	entity := "client." + rbdconn.User(live)
+	rt.cluster.monSessionsHook = func(_ string, ss []monSession) []monSession {
+		if reads++; reads > 3 {
+			return ss
+		}
+		return slices.DeleteFunc(ss, func(s monSession) bool { return s.Entity == entity })
+	}
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		if _, err := img.WriteAt([]byte("target"), 0); err != nil {
+			t.Fatalf("the unfenced target's write %d after the fence: %v", i, err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if reads < 4 {
+		t.Fatalf("Fence read the sessions %d times; the test hides the target from the first 3", reads)
+	}
 }

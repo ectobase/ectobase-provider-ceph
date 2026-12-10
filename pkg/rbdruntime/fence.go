@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
@@ -94,12 +95,17 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 //   - each attachment's user is revoked: every monitor session of it is
 //     blocklisted, then the user deleted (revokeUser);
 //   - every watcher of the image that is a fenced attachment's client, or
-//     that has no monitor session left (a client cut off from the
-//     monitors, or dead: it cannot be attributed to a live holder), is
-//     blocklisted;
+//     that has no monitor session (a client cut off from the monitors, or
+//     dead: it cannot be attributed to a live holder), is blocklisted;
 //   - so is the owner of the image's exclusive lock, under the same rule,
 //     and its lock is broken: the next holder takes it at once instead of
 //     waiting for the owner's watch to time out.
+//
+// A watcher or lock owner without a session may also be a live holder
+// between monitors (a monitor failover: it hunts for a new one), whose
+// entity cannot be known without its session. So it is judged again after
+// Config.FenceSessionGrace, from the sessions read anew: one that has a
+// session by then is blocklisted only if it is a fenced attachment's.
 //
 // With Config.FenceBlocklistsHosts, every IP blocklisted is also
 // blocklisted as a whole (ip:0/0), except the provider's own.
@@ -131,43 +137,71 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 		return nil
 	}
 
-	ss, err := r.cluster.sessions()
-	if err != nil {
-		return nil, err
-	}
-	entities := map[int64]string{}
-	for _, s := range ss {
-		entities[s.GID] = s.Entity
-	}
-	// cutOff reports whether the client of global id gid is to be
-	// blocklisted, and why.
-	cutOff := func(gid int64) (bool, string) {
-		if uint64(gid) == r.cluster.self() {
-			return false, ""
-		}
-		entity, ok := entities[gid]
-		if !ok {
-			return true, "no monitor session"
-		}
-		if att, ok := rbdconn.AttachmentOf(entity); ok && fenced[att] {
-			return true, "fenced attachment " + att
-		}
-		return false, ""
-	}
-
+	// The image's watchers and lock owners, by global id.
+	var clients []imageClient
 	ws, err := r.cluster.watchers(ioctx)
 	if err != nil {
 		return nil, err
 	}
 	for _, w := range ws {
-		if cut, why := cutOff(w.Id); cut {
-			if err := block(w.Addr, "watcher: "+why); err != nil {
-				return nil, err
+		clients = append(clients, imageClient{gid: w.Id, addr: w.Addr, what: "watcher"})
+	}
+	header, lockers, err := imageLockers(ioctx)
+	if err != nil {
+		return nil, err
+	}
+	clients = append(clients, lockers...)
+
+	self := r.cluster.self()
+	var cut []imageClient
+	var unknown []imageClient
+	judge := func(entities map[int64]string, cs []imageClient, last bool) {
+		for _, c := range cs {
+			if uint64(c.gid) == self {
+				continue
+			}
+			entity, ok := entities[c.gid]
+			switch {
+			case !ok && last:
+				c.why = "no monitor session"
+				cut = append(cut, c)
+			case !ok:
+				unknown = append(unknown, c)
+			default:
+				if att, ok := rbdconn.AttachmentOf(entity); ok && fenced[att] {
+					c.why = "fenced attachment " + att
+					cut = append(cut, c)
+				}
 			}
 		}
 	}
-	if err := r.breakFencedLock(ioctx, cutOff, block); err != nil {
+	entities, err := r.sessionEntities()
+	if err != nil {
 		return nil, err
+	}
+	judge(entities, clients, false)
+	if len(unknown) > 0 {
+		r.log.Info("a client of the image has no monitor session; judging it again after the grace", "volume", id, "clients", len(unknown), "grace", r.cfg.FenceSessionGrace)
+		time.Sleep(r.cfg.FenceSessionGrace)
+		if entities, err = r.sessionEntities(); err != nil {
+			return nil, err
+		}
+		again := unknown
+		unknown = nil
+		judge(entities, again, true)
+	}
+	for _, c := range cut {
+		if err := block(c.addr, c.what+": "+c.why); err != nil {
+			return nil, err
+		}
+		if c.cookie == "" {
+			continue
+		}
+		if ret, err := ioctx.BreakLock(header, imageLock, c.locker, c.cookie); err != nil {
+			return nil, fmt.Errorf("breaking the image's lock: %w", err)
+		} else if ret < 0 && ret != -int(syscall.ENOENT) {
+			return nil, fmt.Errorf("breaking the image's lock: errno %d", -ret)
+		}
 	}
 
 	if r.cfg.FenceBlocklistsHosts {
@@ -188,43 +222,57 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 	return slices.Sorted(maps.Keys(done)), nil
 }
 
+// imageClient is a watcher or a lock owner of the image.
+type imageClient struct {
+	gid  int64
+	addr string
+	what string
+	why  string
+	// locker and cookie name a lock owner's lock.
+	locker, cookie string
+}
+
+// sessionEntities maps the global id of every monitor session's client to
+// its entity.
+func (r *Runtime) sessionEntities() (map[int64]string, error) {
+	ss, err := r.cluster.sessions()
+	if err != nil {
+		return nil, err
+	}
+	entities := map[int64]string{}
+	for _, s := range ss {
+		entities[s.GID] = s.Entity
+	}
+	return entities, nil
+}
+
 // imageLock is librbd's exclusive lock on an image's header.
 const imageLock = "rbd_lock"
 
-// breakFencedLock blocklists the owner of the image's exclusive lock and
-// breaks its lock, when cutOff says so of its global id.
-func (r *Runtime) breakFencedLock(ioctx *rados.IOContext, cutOff func(int64) (bool, string), block func(addr, why string) error) error {
+// imageLockers returns the image's header object and the owners of its
+// exclusive lock; none without an image.
+func imageLockers(ioctx *rados.IOContext) (string, []imageClient, error) {
 	imageID, err := imageID(ioctx)
 	if errors.Is(err, rbd.ErrNotFound) {
-		return nil
+		return "", nil, nil
 	}
 	if err != nil {
-		return err
+		return "", nil, err
 	}
 	header := "rbd_header." + imageID
 	info, err := ioctx.ListLockers(header, imageLock)
 	if err != nil {
-		return fmt.Errorf("listing the image's lockers: %w", err)
+		return "", nil, fmt.Errorf("listing the image's lockers: %w", err)
 	}
+	var out []imageClient
 	for i := range info.Clients {
 		gid, err := strconv.ParseInt(strings.TrimPrefix(info.Clients[i], "client."), 10, 64)
 		if err != nil {
 			continue
 		}
-		cut, why := cutOff(gid)
-		if !cut {
-			continue
-		}
-		if err := block(info.Addrs[i], "lock owner: "+why); err != nil {
-			return err
-		}
-		if ret, err := ioctx.BreakLock(header, imageLock, info.Clients[i], info.Cookies[i]); err != nil {
-			return fmt.Errorf("breaking the image's lock: %w", err)
-		} else if ret < 0 && ret != -int(syscall.ENOENT) {
-			return fmt.Errorf("breaking the image's lock: errno %d", -ret)
-		}
+		out = append(out, imageClient{gid: gid, addr: info.Addrs[i], what: "lock owner", locker: info.Clients[i], cookie: info.Cookies[i]})
 	}
-	return nil
+	return header, out, nil
 }
 
 // hostEntry returns the blocklist entry of every client of addr's IP

@@ -37,6 +37,9 @@ const (
 // default service ticket lifetime (auth_service_ticket_ttl, 1 h).
 const DefaultBlocklistDuration = 2 * time.Hour
 
+// DefaultFenceSessionGrace: see Config.FenceSessionGrace.
+const DefaultFenceSessionGrace = 10 * time.Second
+
 // DefaultPurgeBudget: see Config.PurgeBudget.
 const DefaultPurgeBudget = 20 * time.Second
 
@@ -101,6 +104,12 @@ type Config struct {
 	ImportMinThroughput    int64
 	ImportThroughputWindow time.Duration
 	ImportThroughputGrace  time.Duration
+	// FenceSessionGrace is how long Fence waits before it judges again a
+	// watcher or lock owner of the image without a monitor session: a live
+	// holder hunting for a monitor during a failover has none for a moment,
+	// and is spared if it has one by then, unless it is fenced. Default
+	// DefaultFenceSessionGrace.
+	FenceSessionGrace time.Duration
 	// ImportTimeout bounds one import attempt, from the source's
 	// resolution to the end of its conversion. Default DefaultImportTimeout.
 	ImportTimeout time.Duration
@@ -187,6 +196,9 @@ func (c *Config) complete() error {
 	}
 	if c.SnapshotReapInterval == 0 {
 		c.SnapshotReapInterval = DefaultSnapshotReapInterval
+	}
+	if c.FenceSessionGrace <= 0 {
+		c.FenceSessionGrace = DefaultFenceSessionGrace
 	}
 	if c.PurgeBudget <= 0 {
 		c.PurgeBudget = DefaultPurgeBudget

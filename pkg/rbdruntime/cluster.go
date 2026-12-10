@@ -377,9 +377,6 @@ func (c *cluster) quorum() ([]string, error) {
 
 // monSessions returns the client sessions of monitor name.
 func (c *cluster) monSessions(name string) ([]monSession, error) {
-	if c.monSessionsHook != nil {
-		return c.monSessionsHook(name)
-	}
 	cmd, err := json.Marshal(map[string]any{"prefix": "sessions", "format": "json"})
 	if err != nil {
 		return nil, err
@@ -417,6 +414,9 @@ func (c *cluster) monSessions(name string) ([]monSession, error) {
 			ms.Addrs = append(ms.Addrs, fmt.Sprintf("%s/%d", a.Addr, a.Nonce))
 		}
 		all = append(all, ms)
+	}
+	if c.monSessionsHook != nil {
+		all = c.monSessionsHook(name, all)
 	}
 	return all, nil
 }
