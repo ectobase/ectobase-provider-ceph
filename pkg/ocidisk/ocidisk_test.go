@@ -283,7 +283,7 @@ func TestResolveRejectsAnOversizedManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = ocidisk.Resolve(t.Context(), idx.Reference, "", opts())
-	if err == nil || !strings.Contains(err.Error(), "4194305 bytes, more than 4194304") {
+	if !errors.Is(err, ocidisk.ErrNotDisk) || !strings.Contains(err.Error(), "is more than 4194304 bytes") {
 		t.Fatalf("Resolve of an index naming a manifest over 4 MiB = %v, want it refused for its size", err)
 	}
 }
