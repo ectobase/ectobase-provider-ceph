@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/pinned"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
@@ -49,6 +50,12 @@ type daemon struct {
 // writeFiles creates the staging's directory dir, of o's directory mode,
 // and writes its ceph.conf and keyring, mode 0600.
 func writeFiles(o *Options, dir, attachmentID string, c rbdconn.Connection) error {
+	return writeFilesAs(o, dir, "", attachmentID, c)
+}
+
+// writeFilesAs is writeFiles with prefix before the files' names (a
+// probe's: probePrefix).
+func writeFilesAs(o *Options, dir, prefix, attachmentID string, c rbdconn.Connection) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -60,15 +67,21 @@ func writeFiles(o *Options, dir, attachmentID string, c rbdconn.Connection) erro
 	// a dead owner's exclusive lock without blocklisting it, and the
 	// provider's Fence blocklists a fenced one.
 	conf := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nauth_client_required = cephx\nkeyring = %s\nrbd_blocklist_on_break_lock = false\n",
-		c.FSID, c.MonHost, filepath.Join(dir, keyringFile))
-	if err := writeFileAtomic(filepath.Join(dir, keyringFile), []byte(keyring), 0o600); err != nil {
+		c.FSID, c.MonHost, filepath.Join(dir, prefix+keyringFile))
+	if err := writeFileAtomic(filepath.Join(dir, prefix+keyringFile), []byte(keyring), 0o600); err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(dir, confFile), []byte(conf), 0o600)
+	return writeFileAtomic(filepath.Join(dir, prefix+confFile), []byte(conf), 0o600)
 }
 
 // daemonArgs are qemu-storage-daemon's arguments for a staging (spec §4).
 func daemonArgs(dir, attachmentID string, c rbdconn.Connection) []string {
+	return daemonArgsAt(filepath.Join(dir, confFile), filepath.Join(dir, socketFile), attachmentID, c)
+}
+
+// daemonArgsAt is daemonArgs with the conf and the socket at the paths
+// given.
+func daemonArgsAt(conf, sock, attachmentID string, c rbdconn.Connection) []string {
 	blockdev := strings.Join([]string{
 		"driver=rbd",
 		"node-name=disk",
@@ -76,7 +89,7 @@ func daemonArgs(dir, attachmentID string, c rbdconn.Connection) []string {
 		"namespace=" + qemuOpt(c.Namespace),
 		"image=" + qemuOpt(c.Image),
 		"user=" + qemuOpt(rbdconn.User(attachmentID)),
-		"conf=" + qemuOpt(filepath.Join(dir, confFile)),
+		"conf=" + qemuOpt(conf),
 		"cache.direct=on",
 	}, ",")
 	export := strings.Join([]string{
@@ -84,7 +97,7 @@ func daemonArgs(dir, attachmentID string, c rbdconn.Connection) []string {
 		"id=export0",
 		"node-name=disk",
 		"addr.type=unix",
-		"addr.path=" + qemuOpt(filepath.Join(dir, socketFile)),
+		"addr.path=" + qemuOpt(sock),
 		"writable=on",
 	}, ",")
 	return []string{"--blockdev", blockdev, "--export", export}
@@ -295,4 +308,84 @@ func findDaemon(dir, exe string) (*daemon, bool) {
 		}
 	}
 	return nil, false
+}
+
+// A probe's files, in its staging's directory: probePrefix before the
+// conf, keyring and log names, and a socket of its own, as long as the
+// staging's.
+const (
+	probePrefix = "probe."
+	probeSocket = "probe.sock"
+)
+
+// probe checks that c's key opens the volume before a running daemon is
+// replaced by one with it: it starts a qemu-storage-daemon with the key on
+// a socket of its own, waits until it serves (it opened the image), and
+// stops it. The probe dies with the node (Pdeathsig, from a pinned
+// thread). Its error never contains the key.
+func probe(ctx context.Context, o *Options, dir, attachmentID string, c rbdconn.Connection, timeout time.Duration) error {
+	defer func() {
+		for _, f := range []string{keyringFile, confFile, logFile} {
+			_ = os.Remove(filepath.Join(dir, probePrefix+f))
+		}
+		_ = os.Remove(filepath.Join(dir, probeSocket))
+	}()
+	if err := writeFilesAs(o, dir, probePrefix, attachmentID, c); err != nil {
+		return err
+	}
+	sock := filepath.Join(dir, probeSocket)
+	if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	logPath := filepath.Join(dir, probePrefix+logFile)
+	logf, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(o.QemuStorageDaemon, daemonArgsAt(filepath.Join(dir, probePrefix+confFile), sock, attachmentID, c)...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	wait, err := pinned.Start(cmd)
+	_ = logf.Close()
+	if err != nil {
+		return fmt.Errorf("starting the probe: %w", err)
+	}
+	exited := make(chan struct{})
+	go func() { _ = wait(); close(exited) }()
+	// SIGTERM: the probe closes the image, and its watch and lock go with
+	// it; a killed one's would hold the image for the watch's timeout.
+	defer func() {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		select {
+		case <-exited:
+		case <-time.After(killWait):
+			_ = cmd.Process.Kill()
+			<-exited
+		}
+	}()
+	tail := func() string {
+		b, _ := os.ReadFile(logPath)
+		b = bytes.TrimSpace(b)
+		if len(b) > 2048 {
+			b = b[len(b)-2048:]
+		}
+		return string(b)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if fi, err := os.Stat(sock); err == nil && fi.Mode()&fs.ModeSocket != 0 {
+			return nil
+		}
+		select {
+		case <-exited:
+			return fmt.Errorf("the key does not open the volume: %s", tail())
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the probe did not open the volume within %v: %s", timeout, tail())
+		}
+	}
 }

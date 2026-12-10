@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/pinned"
 )
 
 // qemuImgHelperEnv makes the test binary a stand-in provider: it starts
@@ -24,7 +26,7 @@ const qemuImgHelperEnv = "ECTOBASE_TEST_QEMU_IMG_HELPER"
 
 func qemuImgHelperMain(script string) {
 	cmd := qemuImgCmd(context.Background(), "prlimit", script, time.Minute, 1<<30, "info")
-	if _, err := startPinned(cmd); err != nil {
+	if _, err := pinned.Start(cmd); err != nil {
 		os.Exit(2)
 	}
 	select {}
@@ -80,7 +82,7 @@ func TestQemuImgDiesWithTheProvider(t *testing.T) {
 // TestQemuImgOutlivesItsStartersThread: the parent-death signal fires when
 // the thread that forked the child exits, and Go ends a thread whenever a
 // goroutine exits locked to it: a qemu-img forked on such a thread died
-// with it, mid-import. startPinned forks it on a thread of its own, kept
+// with it, mid-import. pinned.Start forks it on a thread of its own, kept
 // until it exits. Here the caller's thread ends right after the start.
 func TestQemuImgOutlivesItsStartersThread(t *testing.T) {
 	dir := t.TempDir()
@@ -104,7 +106,7 @@ func TestQemuImgOutlivesItsStartersThread(t *testing.T) {
 				errs <- errAgain
 				return
 			}
-			_, err := startPinned(cmd)
+			_, err := pinned.Start(cmd)
 			errs <- err
 		}()
 		err := <-errs

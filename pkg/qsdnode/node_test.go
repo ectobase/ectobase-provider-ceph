@@ -391,3 +391,43 @@ func TestStageTakesAReissuedKey(t *testing.T) {
 		t.Fatalf("Stage with another epoch = %v, want CONFLICT", err)
 	}
 }
+
+// TestStageKeepsTheDaemonForAKeyThatFails: a repeated Stage with another
+// key restarted the daemon with it whatever the key; one that does not
+// work left the attachment without a daemon. The new key is probed first:
+// one that does not open the volume is CONFLICT, and the daemon keeps
+// serving with the key it has.
+func TestStageKeepsTheDaemonForAKeyThatFails(t *testing.T) {
+	c := cephtest.Shared(t)
+	data := ocitest.Pattern(1<<20, 53)
+	vol, att := newVolume(t, data), newID("att")
+	dir := shortDir(t)
+	n := newNodeIn(t, dir)
+	req := stageReq(t, vol, att, 1, active)
+	unstageLater(t, n, req)
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := n.daemonPID(att)
+	// Another user's key: the attachment's user does not accept it.
+	wrong := proto.CloneOf(req)
+	wrong.Connection = connFor(c, vol, c.NewUser(t, rbdconn.User(newID("other")), vol)).Proto()
+	_, err = n.Stage(t.Context(), wrong)
+	if eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Stage with a key that does not work = %v, want CONFLICT", err)
+	}
+	if strings.Contains(err.Error(), string(wrong.GetConnection().GetCredential())) {
+		t.Fatal("the error shows the key")
+	}
+	if got := n.daemonPID(att); got != pid {
+		t.Fatalf("the daemon is %d, want the old one, %d", got, pid)
+	}
+	if got := readSocket(t, resp.GetDevice().GetVhostUserBlkSocket(), len(data)); !bytes.Equal(got, data) {
+		t.Fatal("the kept daemon serves other bytes")
+	}
+	waitServing(t, filepath.Join(dir, stagingsDir, att, probeSocket), 0)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatalf("the Stage with the working key, again: %v", err)
+	}
+}

@@ -208,6 +208,13 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 			// (a re-Publish after Fence and Unfence makes a new user). The
 			// old key is dead, and so, likely, the daemon: restart it with
 			// the new one.
+			if d := n.daemon(att); d != nil && d.alive() {
+				// The running daemon is replaced only by one whose key
+				// works: a key that does not keeps the old daemon.
+				if err := probe(ctx, &n.opts, n.dir(att), att, conn, n.opts.StartTimeout); err != nil {
+					return nil, eristatus.Conflict("attachment %s is staged, and its new key does not open its volume; the daemon keeps the key it has: %v", att, err)
+				}
+			}
 			if err := n.update(func() { stored.keySHA256, stored.pending = digest, true }); err != nil {
 				return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 			}

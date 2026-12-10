@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -28,6 +27,7 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/pinned"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/ocidisk"
 )
 
@@ -556,7 +556,7 @@ func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, onCa
 	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	wait, err := startPinned(cmd)
+	wait, err := pinned.Start(cmd)
 	if err == nil {
 		err = wait()
 	}
@@ -674,7 +674,7 @@ func publicError(err error) string {
 // the CPU-time and address-space limits, without core dumps, with the
 // minimal environment, killed when ctx ends, and when the provider dies
 // (SIGKILL as its parent-death signal, which survives prlimit's exec;
-// start it with startPinned): an orphan would go on parsing an untrusted
+// start it with pinned.Start): an orphan would go on parsing an untrusted
 // image, with the volume open.
 func qemuImgCmd(ctx context.Context, prlimit, qemuImg string, cpu time.Duration, as int64, args ...string) *exec.Cmd {
 	argv := append([]string{
@@ -687,29 +687,4 @@ func qemuImgCmd(ctx context.Context, prlimit, qemuImg string, cpu time.Duration,
 	cmd.Env = childEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	return cmd
-}
-
-// startPinned starts cmd from a goroutine locked to its OS thread, and
-// keeps it locked until cmd exits; wait returns cmd.Wait's error. The
-// parent-death signal (Pdeathsig) fires when the thread that forked the
-// child exits, not the process: Go ends a thread whenever a goroutine
-// exits while locked to it, so a child forked on a thread any goroutine
-// may get would die at random. The pinned thread exits only with the
-// process.
-func startPinned(cmd *exec.Cmd) (wait func() error, err error) {
-	started, done := make(chan error, 1), make(chan error, 1)
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		if err := cmd.Start(); err != nil {
-			started <- err
-			return
-		}
-		started <- nil
-		done <- cmd.Wait()
-	}()
-	if err := <-started; err != nil {
-		return nil, err
-	}
-	return func() error { return <-done }, nil
 }
