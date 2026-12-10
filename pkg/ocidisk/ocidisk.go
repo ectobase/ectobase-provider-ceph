@@ -109,6 +109,10 @@ type Options struct {
 type Artifact struct {
 	// Reference is the reference it was resolved from.
 	Reference string
+	// Resolved is what the reference, or the digest, resolved to: the
+	// manifest, or the index Manifest was picked from. Its digest pins the
+	// same artifact in a later Resolve.
+	Resolved ocispec.Descriptor
 	// Manifest is the image manifest's descriptor.
 	Manifest ocispec.Descriptor
 	// Layer is the disk layer's descriptor.
@@ -153,6 +157,7 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 	if err != nil {
 		return nil, fmt.Errorf("resolving %s: %w", reference, err)
 	}
+	resolved := desc
 	if desc.MediaType == ocispec.MediaTypeImageIndex {
 		if desc, err = pickManifest(ctx, repo, desc); err != nil {
 			return nil, fmt.Errorf("%s: %w", reference, err)
@@ -184,7 +189,7 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 		return nil, fmt.Errorf("%s: annotation %s=%q is not a positive byte count", reference, AnnotationVirtualSize, vs)
 	}
 	return &Artifact{
-		Reference: reference, Manifest: desc, Layer: m.Layers[0],
+		Reference: reference, Resolved: resolved, Manifest: desc, Layer: m.Layers[0],
 		Format: format, Compression: compression, VirtualSize: size, repo: repo,
 	}, nil
 }

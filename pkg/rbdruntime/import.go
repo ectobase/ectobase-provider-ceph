@@ -67,7 +67,7 @@ func (r *Runtime) startImport(id string, src *volumeruntimev1alpha1.OCIImage) {
 // credentials.
 func (r *Runtime) runImport(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage) {
 	log := r.log.With("volume", id, "reference", src.GetReference())
-	size, attempt, ok, err := r.claimImport(ctx, id, src.GetReference())
+	c, ok, err := r.claimImport(ctx, id, src.GetReference())
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Error("claiming the import", "error", err)
@@ -77,18 +77,26 @@ func (r *Runtime) runImport(ctx context.Context, id string, src *volumeruntimev1
 	if !ok {
 		return
 	}
-	log.Info("importing", "attempt", attempt)
-	err = r.importOnce(ctx, id, src, size)
+	log.Info("importing", "attempt", c.attempt)
+	err = r.importOnce(ctx, id, src, c)
 	if ctx.Err() != nil {
-		log.Info("import cancelled", "attempt", attempt)
+		log.Info("import cancelled", "attempt", c.attempt)
 		return
 	}
-	r.finishImport(id, src.GetReference(), attempt, err, log)
+	r.finishImport(id, src.GetReference(), c.attempt, err, log)
+}
+
+// claim is an import attempt: the volume's size, the attempt's number, and
+// the digest an earlier attempt resolved the source to, if any.
+type claim struct {
+	size     int64
+	attempt  int
+	resolved string
 }
 
 // claimImport starts an attempt: it returns false when the volume is no
 // longer PROVISIONING.
-func (r *Runtime) claimImport(ctx context.Context, id, reference string) (size int64, attempt int, ok bool, err error) {
+func (r *Runtime) claimImport(ctx context.Context, id, reference string) (c claim, ok bool, err error) {
 	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil || rec.Phase != phaseProvisioning {
@@ -98,10 +106,10 @@ func (r *Runtime) claimImport(ctx context.Context, id, reference string) (size i
 		if rec.ImportAttempts > 1 {
 			rec.Message = fmt.Sprintf("importing %s (attempt %d)", reference, rec.ImportAttempts)
 		}
-		size, attempt, ok = rec.Requested, rec.ImportAttempts, true
+		c, ok = claim{size: rec.Requested, attempt: rec.ImportAttempts, resolved: rec.Resolved}, true
 		return l.save(rec)
 	})
-	return size, attempt, ok, err
+	return c, ok, err
 }
 
 // finishImport records the attempt's outcome, unless a later attempt or a
@@ -135,15 +143,44 @@ func (r *Runtime) finishImport(id, reference string, attempt int, ierr error, lo
 	}
 }
 
+// errSuperseded: a later attempt or a delete took the volume over; the
+// attempt stops, and finishImport records nothing for it.
+var errSuperseded = errors.New("a later import attempt or a delete superseded this one")
+
+// pinResolved records the digest the source resolved to, while attempt is
+// still the volume's latest.
+func (r *Runtime) pinResolved(ctx context.Context, id string, attempt int, digest string) error {
+	return r.store.withLock(ctx, id, func(l *locked) error {
+		rec := l.rec
+		if rec == nil || rec.Phase != phaseProvisioning || rec.ImportAttempts != attempt {
+			return errSuperseded
+		}
+		rec.Resolved = digest
+		return l.save(rec)
+	})
+}
+
 // importOnce resolves the source, recreates the image and writes the disk.
-func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage, size int64) error {
+func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage, c claim) error {
+	size := c.size
 	opts := ocidisk.Options{PlainHTTP: r.cfg.PlainHTTPRegistries}
 	if a := src.GetRegistryAuth(); a != nil {
 		opts.Auth = &ocidisk.Auth{Username: a.GetUsername(), Password: a.GetPassword(), IdentityToken: a.GetIdentityToken()}
 	}
-	art, err := ocidisk.Resolve(ctx, src.GetReference(), src.GetDigest(), opts)
+	// A source without a digest is pinned to what its first attempt
+	// resolved, so a moved tag cannot change a volume half-way.
+	digest := src.GetDigest()
+	if digest == "" {
+		digest = c.resolved
+	}
+	art, err := ocidisk.Resolve(ctx, src.GetReference(), digest, opts)
 	if err != nil {
 		return sourceErr(err)
+	}
+	if digest == "" {
+		if err := r.pinResolved(ctx, id, c.attempt, art.Resolved.Digest.String()); err != nil {
+			return err
+		}
 	}
 	if art.VirtualSize > size {
 		return tooLarge("the disk is %d bytes, larger than the volume's %d", art.VirtualSize, size)

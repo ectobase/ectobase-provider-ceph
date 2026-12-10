@@ -61,6 +61,10 @@ type record struct {
 	// ImportAttempts counts the imports started; an import writes its
 	// outcome only while it is the latest attempt.
 	ImportAttempts int `json:"importAttempts,omitempty"`
+	// Resolved is the manifest (or index) digest the source's reference
+	// resolved to in the first attempt, when the source pins none: a later
+	// attempt imports it, not what the tag names by then.
+	Resolved string `json:"resolved,omitempty"`
 	// Tracker is the ERI subject state of the volume (backend tier).
 	Tracker *subject.SubjectState `json:"tracker,omitempty"`
 	// Attachments are the attachments ever published, by id.

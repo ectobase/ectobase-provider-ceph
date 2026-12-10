@@ -135,6 +135,9 @@ func TestResolveIndex(t *testing.T) {
 	if art.Manifest.Digest != disk.Descriptor.Digest {
 		t.Fatalf("picked manifest %s, want %s", art.Manifest.Digest, disk.Descriptor.Digest)
 	}
+	if art.Resolved.Digest != one.Descriptor.Digest {
+		t.Fatalf("resolved %s, want the index %s", art.Resolved.Digest, one.Descriptor.Digest)
+	}
 	// An index entry without an artifactType: the manifest's own decides
 	// (core docs/oci-disk-artifact.md).
 	bare, bareOther := disk, other

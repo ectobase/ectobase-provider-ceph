@@ -404,3 +404,43 @@ func TestDeleteVolumeDuringAQCOW2Convert(t *testing.T) {
 	}
 	expectNoScratch(t, rt)
 }
+
+// TestRestartedImportKeepsTheResolvedManifest: the first attempt records
+// the digest the tag resolved to, so an attempt restarted after the tag
+// moved still imports the disk the volume started with.
+func TestRestartedImportKeepsTheResolvedManifest(t *testing.T) {
+	first, second := ocitest.Pattern(1<<20, 58), ocitest.Pattern(1<<20, 59)
+	push := func(disk []byte) ocitest.Pushed {
+		p, err := registry.Push(t.Context(), ocitest.Artifact{
+			Repository: "disks/retag", Tag: "v1", LayerMediaType: ocitest.ArtifactType + ".raw", Layer: disk, VirtualSize: 1 << 20,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	a := push(first)
+	id := newVolumeID(t)
+	req := createReq(id, 16<<20, ociSourceOf(a.Reference))
+	rt := newRuntime(t)
+	holdBlobs(t)
+	if _, err := rt.CreateVolume(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	waitHeld(t)
+	if got := readRecordOf(t, rt, id).Resolved; got != a.Descriptor.Digest.String() {
+		t.Fatalf("the record pins %q, want the resolved manifest %s", got, a.Descriptor.Digest)
+	}
+	rt.Close() // the import is cancelled before it downloads the disk
+	push(second)
+	registry.ReleaseBlobs()
+
+	restarted := newRuntime(t)
+	deleteLater(t, restarted, id)
+	if info := settle(t, restarted, req); info.GetState() != ready {
+		t.Fatalf("the restarted import ended %v %q", info.GetState(), info.GetMessage())
+	}
+	if got := readImage(t, id, 1<<20); !bytes.Equal(got, first) {
+		t.Fatal("the restarted import followed the moved tag")
+	}
+}
