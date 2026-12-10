@@ -1,0 +1,200 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package qsdnode
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// shortDir returns a fresh directory under /tmp, short enough for unix
+// socket paths (Decision 6).
+func shortDir(t testing.TB) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "qsd-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+// fileArgs exports a raw file read-only, the way daemonArgs exports an RBD
+// image.
+func fileArgs(dir, img string) []string {
+	return []string{
+		"--blockdev", "driver=file,node-name=disk,filename=" + qemuOpt(img) + ",read-only=on",
+		"--export", "type=vhost-user-blk,id=export0,node-name=disk,addr.type=unix,addr.path=" + qemuOpt(filepath.Join(dir, socketFile)) + ",writable=off",
+	}
+}
+
+func newFileStaging(t *testing.T) (dir string, args []string) {
+	t.Helper()
+	root := shortDir(t)
+	dir = filepath.Join(root, "att-1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	img := filepath.Join(root, "disk.raw")
+	if err := os.WriteFile(img, make([]byte, 1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir, fileArgs(dir, img)
+}
+
+func TestDaemonLifecycle(t *testing.T) {
+	dir, args := newFileStaging(t)
+	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.stop(time.Second) })
+	if !d.alive() {
+		t.Fatal("the started daemon is not alive")
+	}
+	b, err := os.ReadFile(filepath.Join(dir, pidFile))
+	if err != nil || strings.TrimSpace(string(b)) != strconv.Itoa(d.pid) {
+		t.Fatalf("pidfile %q (%v), want %d", b, err, d.pid)
+	}
+	if pgid, err := syscall.Getpgid(d.pid); err != nil || pgid != d.pid {
+		t.Fatalf("the daemon's process group is %d (%v), want its own (%d)", pgid, err, d.pid)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, socketFile)); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("no socket: %v", err)
+	}
+	// PATH is the daemon's only environment (Decision 5).
+	env, err := os.ReadFile("/proc/" + strconv.Itoa(d.pid) + "/environ")
+	if want := "PATH=" + os.Getenv("PATH") + "\x00"; err != nil || string(env) != want {
+		t.Fatalf("the daemon's environment is %q (%v), want %q", env, err, want)
+	}
+
+	adopted, ok := adopt(dir)
+	if !ok || adopted.pid != d.pid || !adopted.alive() {
+		t.Fatalf("adopt = %+v, %v; want the running daemon", adopted, ok)
+	}
+	if err := d.stop(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if d.alive() || adopted.alive() {
+		t.Fatal("the stopped daemon is alive")
+	}
+	if _, ok := adopt(dir); ok {
+		t.Fatal("adopt found a stopped daemon")
+	}
+}
+
+func TestStartDaemonFailure(t *testing.T) {
+	dir, _ := newFileStaging(t)
+	args := fileArgs(dir, filepath.Join(dir, "missing.raw"))
+	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second)
+	if err == nil {
+		_ = d.stop(time.Second)
+		t.Fatal("a daemon for a missing file started")
+	}
+	if !strings.Contains(err.Error(), "missing.raw") {
+		t.Fatalf("the error does not carry the daemon's log: %v", err)
+	}
+}
+
+func TestAdoptChecksTheCommandLine(t *testing.T) {
+	dir, _ := newFileStaging(t)
+	// A live pid that is not the staging's daemon: this test process.
+	if err := os.WriteFile(filepath.Join(dir, pidFile), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := adopt(dir); ok {
+		t.Fatal("adopt took a reused pid for the daemon")
+	}
+}
+
+func TestStopEscalatesToSIGKILL(t *testing.T) {
+	// A process that ignores SIGTERM, in its own group like a daemon.
+	cmd := exec.Command("sh", "-c", `trap "" TERM; exec sleep 600`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{pid: cmd.Process.Pid, dir: t.TempDir(), exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(d.exited) }()
+	time.Sleep(100 * time.Millisecond)
+	start := time.Now()
+	if err := d.stop(300 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if d.alive() {
+		t.Fatal("the process survived stop")
+	}
+	if time.Since(start) < 300*time.Millisecond {
+		t.Fatal("stop did not wait for SIGTERM first")
+	}
+}
+
+// helperEnv makes the test binary a stand-in agent (see TestMain): it starts
+// the daemon of the staging in the directory the variable names, and dies.
+const helperEnv = "QSDNODE_TEST_START_DAEMON"
+
+// helperMain is the stand-in agent: it starts the daemon of the staging in
+// dir, exporting dir/../disk.raw, and is SIGKILLed, as a crashed agent.
+func helperMain(dir string) {
+	args := fileArgs(dir, filepath.Join(filepath.Dir(dir), "disk.raw"))
+	if _, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second); err != nil {
+		_, _ = os.Stderr.WriteString(err.Error() + "\n")
+		os.Exit(1)
+	}
+	_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+}
+
+func TestDaemonOutlivesItsAgent(t *testing.T) {
+	dir, _ := newFileStaging(t)
+	agent := exec.Command(os.Args[0], "-test.run=^$")
+	agent.Env = append(os.Environ(), helperEnv+"="+dir)
+	out, err := agent.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatalf("the stand-in agent ended with %v, want SIGKILL: %s", err, out)
+	}
+	d, ok := adopt(dir)
+	if !ok || !d.alive() {
+		t.Fatal("the daemon did not survive its agent")
+	}
+	if err := d.stop(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if d.alive() {
+		t.Fatal("the adopted daemon survived stop")
+	}
+}
+
+func TestStopFitsTheDeadline(t *testing.T) {
+	cmd := exec.Command("sh", "-c", `trap "" TERM; exec sleep 600`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	d := &daemon{pid: cmd.Process.Pid, dir: t.TempDir(), exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(d.exited) }()
+	time.Sleep(100 * time.Millisecond)
+	// A caller's deadline far shorter than the stop timeout: SIGKILL comes
+	// in time for the caller.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := d.stopCtx(ctx, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if d.alive() {
+		t.Fatal("the process survived stop")
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("stop took %v, past the caller's 1s deadline", took)
+	}
+}

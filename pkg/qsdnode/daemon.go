@@ -1,0 +1,228 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package qsdnode
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+// The files of one staging, in <state>/<attachment>/.
+const (
+	confFile    = "ceph.conf"
+	keyringFile = "keyring"
+	socketFile  = "vhost.sock"
+	pidFile     = "qsd.pid"
+	logFile     = "qsd.log"
+)
+
+// daemon is one qemu-storage-daemon.
+type daemon struct {
+	pid int
+	dir string
+	// exited is closed when a daemon this process started has exited; nil
+	// for an adopted one, which is not this process's child.
+	exited chan struct{}
+}
+
+// writeFiles writes the staging's ceph.conf and keyring, mode 0600.
+func writeFiles(dir, attachmentID string, c rbdconn.Connection) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	keyring := fmt.Sprintf("[client.%s]\n\tkey = %s\n", rbdconn.User(attachmentID), c.Key)
+	conf := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nauth_client_required = cephx\nkeyring = %s\n",
+		c.FSID, c.MonHost, filepath.Join(dir, keyringFile))
+	if err := writeFileAtomic(filepath.Join(dir, keyringFile), []byte(keyring), 0o600); err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, confFile), []byte(conf), 0o600)
+}
+
+// daemonArgs are qemu-storage-daemon's arguments for a staging (spec §4).
+func daemonArgs(dir, attachmentID string, c rbdconn.Connection) []string {
+	blockdev := strings.Join([]string{
+		"driver=rbd",
+		"node-name=disk",
+		"pool=" + qemuOpt(c.Pool),
+		"namespace=" + qemuOpt(c.Namespace),
+		"image=" + qemuOpt(c.Image),
+		"user=" + qemuOpt(rbdconn.User(attachmentID)),
+		"conf=" + qemuOpt(filepath.Join(dir, confFile)),
+		"cache.direct=on",
+	}, ",")
+	export := strings.Join([]string{
+		"type=vhost-user-blk",
+		"id=export0",
+		"node-name=disk",
+		"addr.type=unix",
+		"addr.path=" + qemuOpt(filepath.Join(dir, socketFile)),
+		"writable=on",
+	}, ",")
+	return []string{"--blockdev", blockdev, "--export", export}
+}
+
+// qemuOpt escapes a qemu option value: a comma is doubled.
+func qemuOpt(v string) string { return strings.ReplaceAll(v, ",", ",,") }
+
+// startDaemon starts bin with args for the staging in dir, in its own
+// process group with PATH as its only environment (Decision 5), records its
+// pid, and waits until it serves dir's socket.
+func startDaemon(ctx context.Context, bin, dir string, args []string, timeout time.Duration) (*daemon, error) {
+	sock := filepath.Join(dir, socketFile)
+	if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	logf, err := os.OpenFile(filepath.Join(dir, logFile), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	// Not CommandContext: the daemon outlives the request.
+	cmd := exec.Command(bin, args...)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	err = cmd.Start()
+	_ = logf.Close()
+	if err != nil {
+		return nil, fmt.Errorf("starting %s: %w", bin, err)
+	}
+	d := &daemon{pid: cmd.Process.Pid, dir: dir, exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(d.exited) }()
+	if err := writeFileAtomic(filepath.Join(dir, pidFile), []byte(strconv.Itoa(d.pid)+"\n"), 0o600); err != nil {
+		_ = d.stop(time.Second)
+		return nil, err
+	}
+	if err := d.waitSocket(ctx, timeout); err != nil {
+		_ = d.stop(time.Second)
+		return nil, err
+	}
+	return d, nil
+}
+
+func (d *daemon) waitSocket(ctx context.Context, timeout time.Duration) error {
+	sock := filepath.Join(d.dir, socketFile)
+	deadline := time.Now().Add(timeout)
+	for {
+		if fi, err := os.Stat(sock); err == nil && fi.Mode()&fs.ModeSocket != 0 {
+			return nil
+		}
+		if !d.alive() {
+			return fmt.Errorf("qemu-storage-daemon exited: %s", logTail(d.dir))
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("qemu-storage-daemon did not serve %s within %v: %s", sock, timeout, logTail(d.dir))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// logTail is the end of a staging's daemon log, for errors.
+func logTail(dir string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, logFile))
+	b = bytes.TrimSpace(b)
+	if len(b) > 2048 {
+		b = b[len(b)-2048:]
+	}
+	return string(b)
+}
+
+// alive reports whether the daemon runs.
+func (d *daemon) alive() bool {
+	if d.exited != nil {
+		select {
+		case <-d.exited:
+			return false
+		default:
+			return true
+		}
+	}
+	return processMatches(d.pid, filepath.Join(d.dir, socketFile))
+}
+
+// processMatches reports whether pid is alive and is the daemon serving
+// sock: its command line names the socket. A reused pid, or a zombie (empty
+// command line), does not match.
+func processMatches(pid int, sock string) bool {
+	if pid <= 0 || syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(b, []byte("addr.path="+qemuOpt(sock)))
+}
+
+// killWait is how long stop waits for the daemon to exit after SIGKILL.
+const killWait = 5 * time.Second
+
+// stop sends SIGTERM to the daemon's process group, and SIGKILL when it
+// has not exited after timeout.
+func (d *daemon) stop(timeout time.Duration) error {
+	return d.stopCtx(context.Background(), timeout)
+}
+
+// stopCtx is stop within ctx's deadline: SIGKILL follows SIGTERM after
+// timeout or half the time left, whichever is shorter, so a caller with a
+// deadline (an Unstage, a cleanup) gets its answer in time.
+func (d *daemon) stopCtx(ctx context.Context, timeout time.Duration) error {
+	if !d.alive() {
+		return nil
+	}
+	kill := killWait
+	if dl, ok := ctx.Deadline(); ok {
+		left := time.Until(dl)
+		timeout = min(timeout, left/2)
+		kill = min(kill, left/2)
+	}
+	_ = syscall.Kill(-d.pid, syscall.SIGTERM)
+	if d.waitGone(timeout) {
+		return nil
+	}
+	_ = syscall.Kill(-d.pid, syscall.SIGKILL)
+	if d.waitGone(kill) {
+		return nil
+	}
+	return fmt.Errorf("qemu-storage-daemon %d did not exit", d.pid)
+}
+
+func (d *daemon) waitGone(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for d.alive() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return true
+}
+
+// adopt returns the running daemon of the staging in dir, from its pidfile.
+func adopt(dir string) (*daemon, bool) {
+	b, err := os.ReadFile(filepath.Join(dir, pidFile))
+	if err != nil {
+		return nil, false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || !processMatches(pid, filepath.Join(dir, socketFile)) {
+		return nil, false
+	}
+	return &daemon{pid: pid, dir: dir}, true
+}

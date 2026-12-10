@@ -1,0 +1,95 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package qsdnode
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/ectobase/ectobase/eri/subject"
+)
+
+const (
+	// stateFile is the node's state, in the state directory.
+	stateFile    = "node.json"
+	stateVersion = 1
+)
+
+// nodeState is what the node persists (Decision 20).
+type nodeState struct {
+	Version int `json:"version"`
+	// Subjects are the node-tier tracker's subjects.
+	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
+	// Stagings are the StageRequests of the live stagings, by attachment
+	// id, as deterministic protobuf bytes. They hold the cephx key: the
+	// file is 0600 in a 0700 directory, like the keyrings.
+	Stagings map[string][]byte `json:"stagings,omitempty"`
+	// Released are the unstaged attachments, for a repeated Promote.
+	Released map[string]released `json:"released,omitempty"`
+}
+
+type released struct {
+	VolumeID string `json:"volumeID"`
+	Epoch    int64  `json:"epoch"`
+}
+
+// loadState reads the node's state; a missing file is an empty state.
+func loadState(dir string) (*nodeState, error) {
+	b, err := os.ReadFile(filepath.Join(dir, stateFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return &nodeState{Version: stateVersion}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var st nodeState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, fmt.Errorf("decoding %s: %w", stateFile, err)
+	}
+	if st.Version != stateVersion {
+		return nil, fmt.Errorf("%s version %d, want %d", stateFile, st.Version, stateVersion)
+	}
+	return &st, nil
+}
+
+// saveState writes the node's state atomically.
+func saveState(dir string, st *nodeState) error {
+	b, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(dir, stateFile), b, 0o600)
+}
+
+// writeFileAtomic writes path through a temporary file and a rename. The
+// file has mode perm exactly: a leftover temporary file of another mode is
+// replaced, not reused.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	if err := os.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(perm)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
