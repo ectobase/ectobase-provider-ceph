@@ -6,8 +6,16 @@ package rbdruntime
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/ceph/go-ceph/rados"
 
 	"google.golang.org/grpc/codes"
 
@@ -134,5 +142,159 @@ func TestIdentity(t *testing.T) {
 	}
 	if p, err := s.Probe(t.Context(), &identityv1alpha1.ProbeRequest{}); err != nil || !p.GetReady() {
 		t.Fatalf("Probe = %v, %v; want ready", p, err)
+	}
+}
+
+// TestFenceBreaksTheFencedOwnersLock: a fenced holder that owned the
+// image's exclusive lock loses it at once, so the next holder need not
+// wait for its watch to time out, nor break the lock itself, which its key
+// may not do with a blocklist.
+func TestFenceBreaksTheFencedOwnersLock(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	att, key := publishKey(t, rt, id, 1)
+	img, err := openAs(t, att, key, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = img.Close() })
+	if _, err := img.WriteAt(bytes.Repeat([]byte{1}, 4096), 0); err != nil {
+		t.Fatal(err)
+	}
+	header := "rbd_header." + imageIDOf(t, id)
+	ioctx, err := rt.cluster.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	if info, err := ioctx.ListLockers(header, imageLock); err != nil || len(info.Clients) != 1 {
+		t.Fatalf("the image's lockers before the fence: %+v, %v; want the holder", info, err)
+	}
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := ioctx.ListLockers(header, imageLock); err != nil || len(info.Clients) != 0 {
+		t.Fatalf("the image's lockers after the fence: %+v, %v; want none", info, err)
+	}
+}
+
+// TestFenceBlocklistsAWatcherWithoutASession: a client that lost its
+// monitor session (here: killed, its watch lingering) cannot be attributed
+// to a live holder, and Fence blocklists its watch too.
+func TestFenceBlocklistsAWatcherWithoutASession(t *testing.T) {
+	c := cephtest.Shared(t)
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	att, key := publishKey(t, rt, id, 1)
+	dir := t.TempDir()
+	keyring, conf := filepath.Join(dir, "keyring"), filepath.Join(dir, "ceph.conf")
+	if err := os.WriteFile(keyring, []byte(fmt.Sprintf("[client.%s]\n\tkey = %s\n", rbdconn.User(att), key)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nkeyring = %s\n", c.FSID, c.MonHost, keyring)
+	if err := os.WriteFile(conf, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := fmt.Sprintf(`json:{"driver":"raw","file":{"driver":"rbd","pool":%q,"namespace":%q,"image":%q,"user":%q,"conf":%q}}`,
+		c.Pool, id, ImageName, rbdconn.User(att), conf)
+	qemuIO := exec.Command("qemu-io", "-c", "sleep 600000", src)
+	qemuIO.Env = []string{"PATH=" + os.Getenv("PATH")}
+	if err := qemuIO.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = qemuIO.Process.Kill(); _ = qemuIO.Wait() })
+	ioctx, err := rt.cluster.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	waitWatchers(t, rt, ioctx, 1)
+	_ = qemuIO.Process.Kill()
+	_ = qemuIO.Wait()
+	// Its session closes with the process; its watch lingers.
+	if ws, _ := rt.cluster.watchers(ioctx); len(ws) != 1 {
+		t.Fatalf("the killed client's watch is gone already (%v)", ws)
+	}
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if ws, err := rt.cluster.watchers(ioctx); err != nil || len(ws) != 0 {
+		t.Fatalf("watchers after the fence: %v, %v; want none", ws, err)
+	}
+}
+
+// waitWatchers waits until the image in ioctx's namespace has n watchers.
+func waitWatchers(t testing.TB, rt *Runtime, ioctx *rados.IOContext, n int) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		ws, err := rt.cluster.watchers(ioctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ws) == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the image has watchers %v, want %d", ws, n)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// publishKey publishes a new active attachment of volume id at epoch and
+// returns it with its key.
+func publishKey(t testing.TB, rt *Runtime, id string, epoch int64) (att, key string) {
+	t.Helper()
+	att = newAttachmentID()
+	resp, err := publish(t, rt, publishReq(att, id, epoch, active))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := rbdconn.Parse(resp.GetConnection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return att, conn.Key
+}
+
+// TestFenceBlocklistsHostsButNotItsOwn: with FenceBlocklistsHosts, Fence
+// blocklists a fenced client's whole IP, except the provider's own: every
+// test client shares the provider's 127.0.0.1, so none is, and the
+// provider still works.
+func TestFenceBlocklistsHostsButNotItsOwn(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.FenceBlocklistsHosts = true
+	rt := newRuntimeWith(t, cfg)
+	id := newReadyVolume(t, rt)
+	_, conn := tenant(t, rt, id)
+	w := newWriter(t, conn, id)
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	w.expectCutOff(t, "Fence")
+	for _, a := range blocklisted(t) {
+		if strings.HasSuffix(a, ":0/0") {
+			t.Fatalf("Fence blocklisted the provider's own host: %s", a)
+		}
+	}
+	newReadyVolume(t, rt)
+}
+
+func TestHostEntry(t *testing.T) {
+	for _, c := range []struct {
+		addr, self, want string
+		ok               bool
+	}{
+		{"10.0.0.7:0/1234", "10.0.0.1:0/99", "10.0.0.7:0/0", true},
+		{"10.0.0.1:0/1234", "10.0.0.1:0/99", "", false},
+		{"[fd00::7]:0/1234", "10.0.0.1:0/99", "[fd00::7]:0/0", true},
+		{"garbage", "10.0.0.1:0/99", "", false},
+		{bareAddr("v1:10.0.0.7:0/1"), "10.0.0.1:0/99", "10.0.0.7:0/0", true},
+	} {
+		got, ok := hostEntry(c.addr, c.self)
+		if got != c.want || ok != c.ok {
+			t.Errorf("hostEntry(%q, %q) = %q, %v; want %q, %v", c.addr, c.self, got, ok, c.want, c.ok)
+		}
 	}
 }

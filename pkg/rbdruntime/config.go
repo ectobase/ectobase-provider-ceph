@@ -18,6 +18,10 @@ const DefaultLockTimeout = 30 * time.Second
 // DefaultRegistryIdleTimeout: see Config.RegistryIdleTimeout.
 const DefaultRegistryIdleTimeout = 2 * time.Minute
 
+// DefaultBlocklistDuration: see Config.BlocklistDuration. Twice Ceph's
+// default service ticket lifetime (auth_service_ticket_ttl, 1 h).
+const DefaultBlocklistDuration = 2 * time.Hour
+
 // Config configures a Runtime.
 type Config struct {
 	// ConfPath is the ceph.conf the provider connects with. Required.
@@ -46,6 +50,19 @@ type Config struct {
 	// before the attempt fails (transiently: the next CreateVolume retries
 	// it). Default DefaultRegistryIdleTimeout.
 	RegistryIdleTimeout time.Duration
+	// BlocklistDuration is how long Fence and Unpublish keep a revoked
+	// client's addresses on the OSD blocklist. It must exceed the cluster's
+	// auth_service_ticket_ttl: a revoked client keeps the service tickets it
+	// holds, and their caps, until they expire. Default
+	// DefaultBlocklistDuration.
+	BlocklistDuration time.Duration
+	// FenceBlocklistsHosts makes Fence also blocklist the whole IP address
+	// (ip:0/0) of every client it blocklists, for the recovery of a lost
+	// host: that cuts off any other client of the host too, such as one
+	// without a monitor session left, which Fence cannot see. It also cuts
+	// off every other volume's daemons on that host, so it is off by
+	// default; the provider's own IP is never blocklisted.
+	FenceBlocklistsHosts bool
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -81,6 +98,9 @@ func (c *Config) complete() error {
 	}
 	if c.RegistryIdleTimeout <= 0 {
 		c.RegistryIdleTimeout = DefaultRegistryIdleTimeout
+	}
+	if c.BlocklistDuration <= 0 {
+		c.BlocklistDuration = DefaultBlocklistDuration
 	}
 	if c.LockTimeout <= 0 {
 		c.LockTimeout = DefaultLockTimeout

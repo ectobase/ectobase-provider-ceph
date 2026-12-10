@@ -214,7 +214,9 @@ func TestDeleteVolumePurgesTheNamespace(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _, _ = rt.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}) })
+	t.Cleanup(func() {
+		_, _ = rt.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id})
+	})
 	att, conn := tenant(t, rt, id)
 	ioctx := tenantIOContext(t, conn, id)
 	img, err := rbd.OpenImage(ioctx, ImageName, rbd.NoSnapshot)
@@ -290,4 +292,69 @@ func TestDeleteVolumePurgesTheNamespace(t *testing.T) {
 	if len(left) > 0 {
 		t.Fatalf("objects left in the deleted volume's namespace: %v", left)
 	}
+}
+
+// writer writes one of the image's data objects as a tenant, without
+// opening the image: no watch, no lock, nothing but a RADOS session.
+type writer struct {
+	ioctx *rados.IOContext
+	oid   string
+}
+
+func newWriter(t *testing.T, conn *rados.Conn, id string) *writer {
+	t.Helper()
+	w := &writer{ioctx: tenantIOContext(t, conn, id), oid: "rbd_data." + imageIDOf(t, id) + ".0000000000000000"}
+	if err := w.write(); err != nil {
+		t.Fatalf("the tenant's write before the revocation: %v", err)
+	}
+	return w
+}
+
+func (w *writer) write() error { return w.ioctx.Write(w.oid, []byte("tenant"), 0) }
+
+// expectCutOff checks that the writer's writes fail, after the moment the
+// OSD needs to learn the blocklist, and keep failing.
+func (w *writer) expectCutOff(t *testing.T, what string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for w.write() == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("the tenant still writes 10s after %s", what)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i := range 20 {
+		if err := w.write(); err == nil {
+			t.Fatalf("the tenant's write %d after %s succeeded", i, what)
+		}
+	}
+}
+
+// TestFenceStopsAWriterWithoutAWatch: deleting a fenced holder's user ends
+// none of its sessions. A client that writes without watching the image
+// must be cut off all the same: Fence blocklists every monitor session of
+// the fenced entity.
+func TestFenceStopsAWriterWithoutAWatch(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	_, conn := tenant(t, rt, id)
+	w := newWriter(t, conn, id)
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	w.expectCutOff(t, "Fence")
+}
+
+// TestUnpublishStopsTheSessions: an Unpublish revokes the attachment's key
+// like Fence: a session it left open is blocklisted, not just its user
+// deleted.
+func TestUnpublishStopsTheSessions(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	att, conn := tenant(t, rt, id)
+	w := newWriter(t, conn, id)
+	if err := unpublish(rt, att, id); err != nil {
+		t.Fatal(err)
+	}
+	w.expectCutOff(t, "Unpublish")
 }

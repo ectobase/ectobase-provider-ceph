@@ -210,7 +210,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// per-attachment users").
 		if l.rec != nil {
 			for att := range l.rec.Attachments {
-				if err := r.cluster.removeUser(att, id); err != nil {
+				if _, err := r.cluster.revokeUser(att, id, r.cfg.BlocklistDuration); err != nil {
 					return err
 				}
 			}
@@ -235,9 +235,13 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 // with no monitor session left (a dead client). Blocklisting removes the
 // watch at once; nothing reconnects from the dead process's address.
 func (r *Runtime) dropImportWatchers(ws []rbd.ImageWatcher) ([]rbd.ImageWatcher, error) {
-	names, err := r.cluster.sessions()
+	ss, err := r.cluster.sessions()
 	if err != nil {
 		return nil, err
+	}
+	names := map[int64]string{}
+	for _, s := range ss {
+		names[s.GID] = s.Entity
 	}
 	var others []rbd.ImageWatcher
 	for _, w := range ws {
@@ -246,7 +250,7 @@ func (r *Runtime) dropImportWatchers(ws []rbd.ImageWatcher) ([]rbd.ImageWatcher,
 			continue
 		}
 		r.log.Info("blocklisting a cancelled import's watcher", "addr", w.Addr, "globalID", w.Id)
-		if err := r.cluster.blocklist(w.Addr); err != nil {
+		if err := r.cluster.blocklist(w.Addr, r.cfg.BlocklistDuration); err != nil {
 			return nil, err
 		}
 	}

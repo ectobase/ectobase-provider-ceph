@@ -8,8 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
@@ -31,6 +35,8 @@ type cluster struct {
 	user    string
 	monHost string
 	fsid    string
+	// addr is the connection's own address (ip:port/nonce).
+	addr string
 	// self is the connection's global id: the provider's own watch on an
 	// image is never a holder's.
 	self uint64
@@ -55,7 +61,10 @@ func dialCluster(cfg Config) (*cluster, error) {
 		return nil, fmt.Errorf("connecting to Ceph as client.%s: %w", cfg.User, err)
 	}
 	c := &cluster{conn: conn, pool: cfg.Pool, user: cfg.User, self: conn.GetInstanceID()}
-	if c.fsid, err = conn.GetFSID(); err == nil {
+	if c.addr, err = conn.GetAddrs(); err == nil {
+		c.fsid, err = conn.GetFSID()
+	}
+	if err == nil {
 		c.monHost, err = conn.GetConfigOption("mon_host")
 	}
 	if err == nil {
@@ -245,36 +254,84 @@ func (c *cluster) ensureUser(attachmentID, ns, imageID string, readOnly bool) (s
 	return users[0].Key, nil
 }
 
-// removeUser deletes attachment id's cephx user if its caps are on
-// namespace ns: an attachment id released here may since have been
-// published on another volume, whose user this volume must leave alone. A
+// revokeUser revokes attachment id's cephx user, if its caps are on
+// namespace ns (an attachment id released here may since have been
+// published on another volume, whose user this volume must leave alone): it
+// blocklists every monitor session of the user, deletes the user, and
+// blocklists any session opened in between. Deleting the user alone ends
+// no session: a client keeps its connections, and the service tickets it
+// holds, which carry its caps. It returns the addresses it blocklisted. A
 // missing user is fine.
-func (c *cluster) removeUser(attachmentID, ns string) error {
+func (c *cluster) revokeUser(attachmentID, ns string, expire time.Duration) ([]string, error) {
 	entity := "client." + rbdconn.User(attachmentID)
 	out, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
 	if errno(err) == int(syscall.ENOENT) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// The answer holds the key: it is decoded, never logged or returned.
 	var users []struct {
 		Caps map[string]string `json:"caps"`
 	}
 	if err := json.Unmarshal(out, &users); err != nil || len(users) != 1 {
-		return fmt.Errorf("auth get %s: an answer without exactly one user", entity)
+		return nil, fmt.Errorf("auth get %s: an answer without exactly one user", entity)
 	}
 	if !rbdconn.CapsOn(users[0].Caps["osd"], c.pool, ns) {
+		return nil, nil
+	}
+	done := map[string]bool{}
+	blocklistSessions := func() error {
+		ss, err := c.sessions()
+		if err != nil {
+			return err
+		}
+		for _, s := range ss {
+			if s.Entity != entity {
+				continue
+			}
+			for _, a := range s.Addrs {
+				if done[a] {
+					continue
+				}
+				if err := c.blocklist(a, expire); err != nil {
+					return err
+				}
+				done[a] = true
+			}
+		}
 		return nil
 	}
-	_, err = c.mon(map[string]any{"prefix": "auth rm", "entity": entity})
-	return err
+	if err := blocklistSessions(); err != nil {
+		return nil, err
+	}
+	if _, err := c.mon(map[string]any{"prefix": "auth rm", "entity": entity}); err != nil {
+		return nil, err
+	}
+	if err := blocklistSessions(); err != nil {
+		return nil, err
+	}
+	if err := c.blocklisted(len(done)); err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(done)), nil
 }
 
-// sessions maps the global id of every monitor session to its entity name,
-// across all monitors: a watcher carries only its global id (Decision 7).
-func (c *cluster) sessions() (map[int64]string, error) {
+// monSession is a client's session with a monitor.
+type monSession struct {
+	// Entity is the client's entity name, e.g. client.ecto-att1.
+	Entity string
+	// GID is its global id: a watcher or a lock owner names a client by
+	// it (client.<gid>), not by its entity name.
+	GID int64
+	// Addrs are its addresses, ip:port/nonce, as the OSD blocklist takes
+	// them.
+	Addrs []string
+}
+
+// sessions returns every client session of every monitor (spec §3 Fence).
+func (c *cluster) sessions() ([]monSession, error) {
 	out, err := c.mon(map[string]any{"prefix": "mon dump", "format": "json"})
 	if err != nil {
 		return nil, err
@@ -291,7 +348,7 @@ func (c *cluster) sessions() (map[int64]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	names := map[int64]string{}
+	var all []monSession
 	for _, m := range dump.Mons {
 		out, info, err := c.conn.MonCommandTarget(m.Name, [][]byte{cmd})
 		if err != nil {
@@ -300,24 +357,50 @@ func (c *cluster) sessions() (map[int64]string, error) {
 		var sessions []struct {
 			EntityName string `json:"entity_name"`
 			GlobalID   int64  `json:"global_id"`
+			Addrs      struct {
+				Vec []struct {
+					Addr  string `json:"addr"`
+					Nonce uint64 `json:"nonce"`
+				} `json:"addrvec"`
+			} `json:"addrs"`
 		}
 		if err := json.Unmarshal(out, &sessions); err != nil {
 			return nil, fmt.Errorf("decoding the sessions of mon.%s: %w", m.Name, err)
 		}
 		for _, s := range sessions {
-			if s.GlobalID != 0 && s.EntityName != "" {
-				names[s.GlobalID] = s.EntityName
+			if s.GlobalID == 0 || s.EntityName == "" {
+				continue
 			}
+			ms := monSession{Entity: s.EntityName, GID: s.GlobalID}
+			for _, a := range s.Addrs.Vec {
+				ms.Addrs = append(ms.Addrs, fmt.Sprintf("%s/%d", a.Addr, a.Nonce))
+			}
+			all = append(all, ms)
 		}
 	}
-	return names, nil
+	return all, nil
 }
 
-// blocklist adds a client address to the OSD blocklist for Ceph's default
-// time (1 h). The `expire` field is left out: Ceph rejects it as sent.
-func (c *cluster) blocklist(addr string) error {
-	_, err := c.mon(map[string]any{"prefix": "osd blocklist", "blocklistop": "add", "addr": addr})
+// blocklist adds a client address (ip:port/nonce; ip:0/0 is every client
+// of that ip) to the OSD blocklist for expire. The monitor takes the
+// expiry only as a JSON number with a fraction.
+func (c *cluster) blocklist(addr string, expire time.Duration) error {
+	_, err := c.mon(map[string]any{
+		"prefix": "osd blocklist", "blocklistop": "add", "addr": addr,
+		"expire": json.Number(strconv.FormatFloat(expire.Seconds(), 'f', 1, 64)),
+	})
 	return err
+}
+
+// blocklisted waits, after n addresses were blocklisted, for the OSD map
+// that lists them, as librbd does when it breaks a lock: the next holder's
+// operations carry that map's epoch, so no OSD serves them before it
+// refuses the blocklisted clients.
+func (c *cluster) blocklisted(n int) error {
+	if n == 0 {
+		return nil
+	}
+	return c.conn.WaitForLatestOSDMap()
 }
 
 // imageID returns the RBD image id of the volume image in ioctx's
