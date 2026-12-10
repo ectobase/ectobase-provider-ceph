@@ -72,6 +72,12 @@ func parseFlags(args []string) (*config, error) {
 	})
 	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "How long a revoked client stays on the OSD blocklist; longer than the cluster's auth_service_ticket_ttl.")
 	fs.BoolVar(&c.ceph.FenceBlocklistsHosts, "fence-blocklists-hosts", false, "Fence also blocklists each fenced client's whole IP (ip:0/0), cutting off every client of that host: for lost-host recovery.")
+	fs.DurationVar(&c.ceph.FenceSessionGrace, "fence-session-grace", rbdruntime.DefaultFenceSessionGrace, "How long Fence waits before it judges again a client of the image without a monitor session (a live holder may be between monitors).")
+	fs.DurationVar(&c.ceph.PurgeBudget, "purge-budget", rbdruntime.DefaultPurgeBudget, "How long one DeleteVolume purges before it answers Unavailable and leaves the rest to the next call.")
+	fs.DurationVar(&c.ceph.SnapshotReapInterval, "snapshot-reap-interval", rbdruntime.DefaultSnapshotReapInterval, "How often every volume's snapshots (a holder's: ectobase makes none) are removed; negative: only at Publish, Unpublish and Fence.")
+	fs.Int64Var(&c.ceph.ImportMinThroughput, "import-min-throughput", rbdruntime.DefaultImportMinThroughput, "Bytes per second a layer download must average over each --import-throughput-window after --import-throughput-grace; negative: no floor.")
+	fs.DurationVar(&c.ceph.ImportThroughputWindow, "import-throughput-window", rbdruntime.DefaultImportThroughputWindow, "The window --import-min-throughput is averaged over.")
+	fs.DurationVar(&c.ceph.ImportThroughputGrace, "import-throughput-grace", rbdruntime.DefaultImportThroughputGrace, "How long after a download's start the throughput floor applies.")
 	fs.Func("plain-http-registry", "A registry (host:port) reached over plain HTTP; repeatable.", func(v string) error {
 		c.ceph.PlainHTTPRegistries = append(c.ceph.PlainHTTPRegistries, v)
 		return nil

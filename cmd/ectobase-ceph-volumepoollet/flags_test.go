@@ -97,14 +97,17 @@ func TestParseFlagsImportsAndFencing(t *testing.T) {
 		"--prlimit=/usr/bin/prlimit", "--registry-idle-timeout=45s", "--import-timeout=3h",
 		"--max-import-attempts=7", "--import-retry-backoff=1m", "--max-concurrent-imports=2",
 		"--allowed-registry=registry.example.com", "--allowed-registry=cdn.example.com:443",
-		"--blocklist-duration=4h", "--fence-blocklists-hosts"))
+		"--blocklist-duration=4h", "--fence-blocklists-hosts", "--fence-session-grace=3s", "--purge-budget=5s",
+		"--snapshot-reap-interval=-1s", "--import-min-throughput=65536", "--import-throughput-window=30s", "--import-throughput-grace=2m"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	ceph := c.ceph
 	if ceph.Prlimit != "/usr/bin/prlimit" || ceph.RegistryIdleTimeout != 45*time.Second || ceph.ImportTimeout != 3*time.Hour ||
 		ceph.MaxImportAttempts != 7 || ceph.ImportRetryBackoff != time.Minute || ceph.MaxConcurrentImports != 2 ||
-		ceph.BlocklistDuration != 4*time.Hour || !ceph.FenceBlocklistsHosts {
+		ceph.BlocklistDuration != 4*time.Hour || !ceph.FenceBlocklistsHosts || ceph.FenceSessionGrace != 3*time.Second ||
+		ceph.PurgeBudget != 5*time.Second || ceph.SnapshotReapInterval != -time.Second || ceph.ImportMinThroughput != 65536 ||
+		ceph.ImportThroughputWindow != 30*time.Second || ceph.ImportThroughputGrace != 2*time.Minute {
 		t.Fatalf("ceph config %+v", ceph)
 	}
 	if !slices.Equal(ceph.AllowedRegistries, []string{"registry.example.com", "cdn.example.com:443"}) {
@@ -118,7 +121,10 @@ func TestParseFlagsImportsAndFencing(t *testing.T) {
 	if d.ceph.Prlimit != "prlimit" || d.ceph.RegistryIdleTimeout != rbdruntime.DefaultRegistryIdleTimeout ||
 		d.ceph.ImportTimeout != rbdruntime.DefaultImportTimeout || d.ceph.MaxImportAttempts != rbdruntime.DefaultMaxImportAttempts ||
 		d.ceph.ImportRetryBackoff != rbdruntime.DefaultImportRetryBackoff || d.ceph.MaxConcurrentImports != rbdruntime.DefaultMaxConcurrentImports ||
-		d.ceph.BlocklistDuration != rbdruntime.DefaultBlocklistDuration || d.ceph.FenceBlocklistsHosts || d.ceph.AllowedRegistries != nil {
+		d.ceph.BlocklistDuration != rbdruntime.DefaultBlocklistDuration || d.ceph.FenceBlocklistsHosts || d.ceph.AllowedRegistries != nil ||
+		d.ceph.FenceSessionGrace != rbdruntime.DefaultFenceSessionGrace || d.ceph.PurgeBudget != rbdruntime.DefaultPurgeBudget ||
+		d.ceph.SnapshotReapInterval != rbdruntime.DefaultSnapshotReapInterval || d.ceph.ImportMinThroughput != rbdruntime.DefaultImportMinThroughput ||
+		d.ceph.ImportThroughputWindow != rbdruntime.DefaultImportThroughputWindow || d.ceph.ImportThroughputGrace != rbdruntime.DefaultImportThroughputGrace {
 		t.Fatalf("ceph defaults %+v", d.ceph)
 	}
 }
