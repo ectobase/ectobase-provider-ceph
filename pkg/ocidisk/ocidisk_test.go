@@ -360,9 +360,11 @@ func TestOpenStalls(t *testing.T) {
 }
 
 // TestOpenReportsACutLayer: a compressed layer whose response ends early
-// with the stream complete except its trailer reads to an error that no
-// consumer can take for the end of the disk: not io.EOF, not
-// io.ErrUnexpectedEOF (what io.ReadFull returns for a short final read).
+// (short of its Content-Length) with the stream complete except its trailer
+// reads to an error that no consumer can take for the end of the disk: not
+// io.EOF, not io.ErrUnexpectedEOF (what io.ReadFull returns for a short
+// final read). The response was cut short: ErrTransport, which a retry may
+// fix, not ErrInvalid.
 func TestOpenReportsACutLayer(t *testing.T) {
 	var buf bytes.Buffer
 	w := gzip.NewWriter(&buf)
@@ -380,8 +382,8 @@ func TestOpenReportsACutLayer(t *testing.T) {
 	registry.ServeBlob(dgst, layer[:len(layer)-8], len(layer))
 	defer registry.ServeBlob(dgst, nil, 0)
 	_, err = readDisk(t, p.Reference)
-	if !errors.Is(err, ocidisk.ErrInvalid) || errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("reading a layer cut before its gzip trailer = %v, want ErrInvalid, not io.ErrUnexpectedEOF", err)
+	if !errors.Is(err, ocidisk.ErrTransport) || errors.Is(err, ocidisk.ErrInvalid) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+		t.Fatalf("reading a layer cut before its gzip trailer = %v, want ErrTransport, not ErrInvalid nor io.(Unexpected)EOF", err)
 	}
 }
 

@@ -42,8 +42,14 @@ func (e *sourceError) Error() string { return e.err.Error() }
 func (e *sourceError) Unwrap() error { return e.err }
 
 // sourceErr is a failure to pull the source, or, when ocidisk found the
-// artifact itself at fault (ocidisk.ErrInvalid), SOURCE_INVALID.
+// artifact itself at fault (ocidisk.ErrInvalid), SOURCE_INVALID. A failure
+// of the network or of the registry's service (ocidisk.ErrTransport) is
+// no answer about the source: it stays a transient error, which the
+// attempt cap bounds.
 func sourceErr(err error) error {
+	if errors.Is(err, ocidisk.ErrTransport) {
+		return err
+	}
 	if errors.Is(err, ocidisk.ErrInvalid) {
 		return invalid(err)
 	}
@@ -64,12 +70,12 @@ func tooLarge(format string, args ...any) error {
 }
 
 // sourceReader marks its read errors as the source's (see sourceErr),
-// except a stalled download, which the next attempt may complete.
+// except a lost or stalled download, which the next attempt may complete.
 type sourceReader struct{ r io.Reader }
 
 func (s sourceReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, ocidisk.ErrStalled) {
+	if err != nil && err != io.EOF {
 		err = sourceErr(err)
 	}
 	return n, err
@@ -251,9 +257,6 @@ func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev
 		return fmt.Errorf("recreating the image: %w", err)
 	}
 	disk, err := art.Open(ctx)
-	if errors.Is(err, ocidisk.ErrStalled) {
-		return err
-	}
 	if err != nil {
 		return sourceErr(err)
 	}

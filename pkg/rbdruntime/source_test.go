@@ -40,13 +40,18 @@ func TestImportRefusesWrongBytes(t *testing.T) {
 		// The wrong stream decompresses to the annotated size, then ends
 		// early (the response is shorter than its Content-Length): the
 		// unexpected EOF must not pass for the end of the disk, which
-		// would skip the digest check and make the wrong disk READY.
+		// would skip the digest check and make the wrong disk READY. A
+		// response cut short is the network's doing, retried until the
+		// attempts run out: the volume FAILS without a reason.
 		layer := gzipOf(t, disk)
 		wrong := gzipOf(t, evil)
 		ref := pushLayer(t, "wrong-gzip", "raw", "gzip", layer, 1<<20)
 		serveWrong(t, layer, wrong[:len(wrong)-8])
 		id := newVolumeID(t)
-		expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), eristatus.ReasonSourceInvalid, "ends early")
+		expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), "", "the download failed")
+		if rec := readRecordOf(t, rt, id); rec.FailedAttempts != rt.cfg.MaxImportAttempts {
+			t.Fatalf("%d failed attempts, want %d", rec.FailedAttempts, rt.cfg.MaxImportAttempts)
+		}
 	})
 }
 
@@ -169,4 +174,42 @@ func TestFinishImportIgnoresAStaleAttempt(t *testing.T) {
 	if rec := readRecordOf(t, rt, id); rec.Phase != phaseReady {
 		t.Fatalf("the latest attempt's outcome was not recorded: %s", rec.Phase)
 	}
+}
+
+// TestImportRetriesALostDownload: a download the network cuts off
+// part-way, by a reset or by a response shorter than its Content-Length,
+// is no fault of the source's: the attempt fails transiently, and the next
+// one imports the disk.
+func TestImportRetriesALostDownload(t *testing.T) {
+	disk := ocitest.Pattern(2<<20, 69)
+	for _, reset := range []bool{true, false} {
+		name := map[bool]string{true: "reset", false: "cut short"}[reset]
+		t.Run(name, func(t *testing.T) {
+			for _, compression := range []string{"", "gzip"} {
+				f, err := registry.PushDisk(t.Context(), "disks/lost", disk, "raw", compression)
+				if err != nil {
+					t.Fatal(err)
+				}
+				registry.Intercept(ocitest.CutBlobsAfter(256<<10, 1, reset))
+				rt := newRuntimeWith(t, retryConfig(t, 3))
+				id := newVolumeID(t)
+				info := importOutcome(t, rt, id, 16<<20, f.Reference)
+				registry.Intercept(nil)
+				if info.GetState() != ready {
+					t.Fatalf("%s: the import ended %v, reason %q: %q; want READY after a retry", f.Name, info.GetState(), info.GetReason(), info.GetMessage())
+				}
+				if rec := readRecordOf(t, rt, id); rec.FailedAttempts != 1 {
+					t.Fatalf("%s: %d failed attempts, want 1", f.Name, rec.FailedAttempts)
+				}
+				if got := readImage(t, id, len(disk)); !bytes.Equal(got, disk) {
+					t.Fatalf("%s: the retried import wrote other bytes", f.Name)
+				}
+			}
+		})
+	}
+	t.Run("a layer that is not gzip is invalid", func(t *testing.T) {
+		ref := pushLayer(t, "not-gzip", "raw", "gzip", disk, int64(len(disk)))
+		rt := newRuntimeWith(t, retryConfig(t, 3))
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "gzip")
+	})
 }

@@ -19,11 +19,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -32,6 +34,7 @@ import (
 	"oras.land/oras-go/v2/registry"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
+	"oras.land/oras-go/v2/registry/remote/errcode"
 	"oras.land/oras-go/v2/registry/remote/retry"
 )
 
@@ -163,7 +166,7 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 
 	desc, err := repo.Resolve(ctx, target)
 	if err != nil {
-		return nil, fmt.Errorf("resolving %s: %w", reference, err)
+		return nil, fmt.Errorf("resolving %s: %w", reference, transport(err))
 	}
 	resolved := desc
 	if desc.MediaType == ocispec.MediaTypeImageIndex {
@@ -244,7 +247,7 @@ func fetchJSON(ctx context.Context, repo *remote.Repository, desc ocispec.Descri
 	}
 	b, err := content.FetchAll(ctx, repo, desc)
 	if err != nil {
-		return fmt.Errorf("fetching %s: %w", desc.Digest, err)
+		return fmt.Errorf("fetching %s: %w", desc.Digest, transport(err))
 	}
 	if err := json.Unmarshal(b, v); err != nil {
 		return fmt.Errorf("decoding %s: %w", desc.Digest, err)
@@ -271,8 +274,50 @@ func invalid(err error) error { return &invalidError{err} }
 func invalidf(format string, args ...any) error { return invalid(fmt.Errorf(format, args...)) }
 
 // ErrStalled: the registry sent no data for Options.IdleTimeout during a
-// layer download. The download is abandoned; a retry may succeed.
-var ErrStalled = errors.New("the registry sent no data for too long")
+// layer download. The download is abandoned; a retry may succeed. It is
+// also ErrTransport.
+var ErrStalled error = &transportError{errors.New("the registry sent no data for too long")}
+
+// ErrTransport is wrapped by the errors of the network or the registry's
+// service rather than of the artifact: a connection refused, reset or cut
+// short (a body shorter than its Content-Length), a timeout, a stalled
+// download, a 5xx or 429 answer. A retry may succeed. Such an error never
+// wraps io.EOF or io.ErrUnexpectedEOF, so that no reader takes it for the
+// end of the disk.
+var ErrTransport = errors.New("the registry could not be reached or stopped answering")
+
+// transportError marks err as ErrTransport, keeping its message but not
+// its chain.
+type transportError struct{ err error }
+
+func (e *transportError) Error() string        { return e.err.Error() }
+func (e *transportError) Is(target error) bool { return target == ErrTransport }
+
+// transport marks err as ErrTransport when the network or the registry's
+// service failed it.
+func transport(err error) error {
+	if err == nil || errors.Is(err, ErrTransport) || !isTransient(err) {
+		return err
+	}
+	return &transportError{err}
+}
+
+// isTransient reports whether err is a failure of the network or of the
+// registry's service.
+func isTransient(err error) bool {
+	var ne net.Error
+	var er *errcode.ErrorResponse
+	switch {
+	case errors.As(err, &ne), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, context.DeadlineExceeded):
+		return true
+	case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE),
+		errors.Is(err, syscall.ETIMEDOUT), errors.Is(err, syscall.EHOSTUNREACH), errors.Is(err, syscall.ENETUNREACH):
+		return true
+	case errors.As(err, &er):
+		return er.StatusCode >= 500 || er.StatusCode == http.StatusTooManyRequests
+	}
+	return false
+}
 
 // Open streams the disk image: the layer, decompressed. Reading it to the
 // end also checks the layer's size and digest; a mismatch is the last read's
@@ -285,7 +330,7 @@ func (a *Artifact) Open(ctx context.Context) (io.ReadCloser, error) {
 	body, err := a.repo.Fetch(ctx, a.Layer)
 	if err != nil {
 		stop()
-		return nil, fmt.Errorf("fetching layer %s: %w", a.Layer.Digest, stalled(ctx, err))
+		return nil, fmt.Errorf("fetching layer %s: %w", a.Layer.Digest, transport(stalled(ctx, err)))
 	}
 	return openLayer(ctx, body, a.Layer, a.Compression, wd, stop)
 }
@@ -351,9 +396,9 @@ func (w *watchdog) stop() {
 }
 
 // watchedReader kicks the watchdog on every read that returns data, and
-// reports the read the watchdog cut short as ErrStalled. It remembers
-// whether the download failed: a body that ends early (io.ErrUnexpectedEOF)
-// is the layer cut short, any other error a lost download.
+// reports the read the watchdog cut short as ErrStalled. Any other error of
+// the body (a reset, a body shorter than its Content-Length) is a lost
+// download, an ErrTransport, which it remembers.
 type watchedReader struct {
 	r      io.Reader
 	wd     *watchdog
@@ -366,10 +411,10 @@ func (w *watchedReader) Read(p []byte) (int, error) {
 	if n > 0 {
 		w.wd.kick()
 	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		err = stalled(w.ctx, err)
-		if !errors.Is(err, io.ErrUnexpectedEOF) {
-			w.failed.Store(true)
+	if err != nil && err != io.EOF {
+		w.failed.Store(true)
+		if err = stalled(w.ctx, err); !errors.Is(err, ErrStalled) {
+			err = &transportError{fmt.Errorf("the download failed: %v", err)}
 		}
 	}
 	return n, err
@@ -390,10 +435,13 @@ type diskReader struct {
 
 // classify marks err, a read error other than io.EOF, as ErrInvalid unless
 // the download failed: then the decompressor, whatever it made of it, only
-// passed the download's error on.
+// passed the download's error on, and err is an ErrTransport.
 func (d *diskReader) classify(err error) error {
-	if errors.Is(err, ErrStalled) || (d.fetch != nil && d.fetch.failed.Load()) {
+	if errors.Is(err, ErrTransport) {
 		return err
+	}
+	if d.fetch != nil && d.fetch.failed.Load() {
+		return &transportError{err}
 	}
 	return invalid(err)
 }

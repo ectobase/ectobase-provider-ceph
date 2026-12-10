@@ -47,8 +47,9 @@ func (f *failingBody) Read(p []byte) (int, error) {
 func (f *failingBody) Close() error { return nil }
 
 // TestALostDownloadIsNotInvalid: a download that fails part-way (the
-// connection reset) is not ErrInvalid, whatever the decompressor makes of
-// the error; a layer that does not decompress is.
+// connection reset, or the body cut short of its Content-Length) is
+// ErrTransport, not ErrInvalid, whatever the decompressor makes of the
+// error; a layer that does not decompress is ErrInvalid.
 func TestALostDownloadIsNotInvalid(t *testing.T) {
 	var buf bytes.Buffer
 	w := gzip.NewWriter(&buf)
@@ -71,7 +72,8 @@ func TestALostDownloadIsNotInvalid(t *testing.T) {
 		{"gzip, reset before the header", CompressionGzip, nil, reset, false},
 		{"zstd, reset", CompressionZstd, zlayer[:len(zlayer)/2], reset, false},
 		{"gzip, not gzip", CompressionGzip, bytes.Repeat([]byte("x"), len(layer)), io.EOF, true},
-		{"gzip, cut short", CompressionGzip, layer[:len(layer)/2], io.ErrUnexpectedEOF, true},
+		{"gzip, cut short", CompressionGzip, layer[:len(layer)/2], io.ErrUnexpectedEOF, false},
+		{"raw, cut short", CompressionNone, layer[:len(layer)/2], io.ErrUnexpectedEOF, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			body := &failingBody{b: c.body, err: c.err}
@@ -84,8 +86,11 @@ func TestALostDownloadIsNotInvalid(t *testing.T) {
 				_, err = io.ReadAll(rc)
 				_ = rc.Close()
 			}
-			if err == nil || errors.Is(err, ErrInvalid) != c.invalid {
-				t.Fatalf("read with error %v; want ErrInvalid %v", err, c.invalid)
+			if err == nil || errors.Is(err, ErrInvalid) != c.invalid || errors.Is(err, ErrTransport) == c.invalid {
+				t.Fatalf("read with error %v; want ErrInvalid %v, ErrTransport %v", err, c.invalid, !c.invalid)
+			}
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				t.Fatalf("read with error %v, which a reader can take for the end", err)
 			}
 		})
 	}
