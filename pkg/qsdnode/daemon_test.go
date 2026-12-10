@@ -251,3 +251,25 @@ func TestAdoptChecksTheExecutable(t *testing.T) {
 		t.Fatalf("findDaemon took pid %d, a shell naming the socket, for the daemon", d.pid)
 	}
 }
+
+// TestStopWithAnExpiredDeadline: a caller whose deadline has passed still
+// gets its daemon killed, and stop waits a small margin for it to go.
+func TestStopWithAnExpiredDeadline(t *testing.T) {
+	cmd := exec.Command("sh", "-c", `trap "" TERM; exec sleep 600`)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	d := &daemon{pid: cmd.Process.Pid, dir: t.TempDir(), exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(d.exited) }()
+	time.Sleep(100 * time.Millisecond)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if err := d.stopCtx(ctx, time.Minute); err != nil {
+		t.Fatalf("stop with an expired deadline: %v", err)
+	}
+	if d.alive() {
+		t.Fatal("the process survived stop")
+	}
+}

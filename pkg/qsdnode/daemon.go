@@ -209,8 +209,13 @@ func processMatches(pid int, sock, exe string) bool {
 	return filepath.Base(strings.TrimSuffix(target, " (deleted)")) == exe
 }
 
-// killWait is how long stop waits for the daemon to exit after SIGKILL.
-const killWait = 5 * time.Second
+// killWait is how long stop waits for the daemon to exit after SIGKILL;
+// killMargin the least it waits, even past the caller's deadline: a
+// SIGKILLed process takes a moment to be reaped.
+const (
+	killWait   = 5 * time.Second
+	killMargin = 500 * time.Millisecond
+)
 
 // stop sends SIGTERM to the daemon's process group, and SIGKILL when it
 // has not exited after timeout.
@@ -228,8 +233,8 @@ func (d *daemon) stopCtx(ctx context.Context, timeout time.Duration) error {
 	kill := killWait
 	if dl, ok := ctx.Deadline(); ok {
 		left := time.Until(dl)
-		timeout = min(timeout, left/2)
-		kill = min(kill, left/2)
+		timeout = max(0, min(timeout, left/2))
+		kill = max(killMargin, min(kill, left/2))
 	}
 	_ = syscall.Kill(-d.pid, syscall.SIGTERM)
 	if d.waitGone(timeout) {
