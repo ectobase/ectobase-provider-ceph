@@ -1,0 +1,90 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/ectobase/ectobase/pkg/volumepoollet"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
+)
+
+var required = []string{
+	"--pool=ceph-a", "--provisioner=ceph.ectobase.dev", "--capacity=10Ti",
+	"--ceph-keyring=/etc/ceph/ceph.client.ectobase.keyring", "--ceph-pool=volumes",
+}
+
+func TestParseFlags(t *testing.T) {
+	c, err := parseFlags(append(slices.Clone(required),
+		"--ceph-user=ectobase", "--plain-http-registry=reg:5000", "--plain-http-registry=reg2:5000", "--leader-elect=false"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := c.options
+	if o.Pool != "ceph-a" || o.Provisioner != "ceph.ectobase.dev" || o.Capacity.String() != "10Ti" || !o.DisableLeaderElection {
+		t.Fatalf("volumepoollet options %+v", o)
+	}
+	ceph := c.ceph
+	if ceph.ConfPath != "/etc/ceph/ceph.conf" || ceph.KeyringPath != "/etc/ceph/ceph.client.ectobase.keyring" ||
+		ceph.User != "ectobase" || ceph.Pool != "volumes" || ceph.StateDir != "/var/lib/ectobase-ceph" || ceph.QemuImg != "qemu-img" {
+		t.Fatalf("ceph config %+v", ceph)
+	}
+	if !slices.Equal(ceph.PlainHTTPRegistries, []string{"reg:5000", "reg2:5000"}) {
+		t.Fatalf("plain-HTTP registries %v", ceph.PlainHTTPRegistries)
+	}
+	if c.runtimeEndpoint != "unix:///run/ectobase/ceph-volume-runtime.sock" {
+		t.Fatalf("runtime endpoint %q", c.runtimeEndpoint)
+	}
+}
+
+func TestParseFlagsRequired(t *testing.T) {
+	for i, flag := range required {
+		args := slices.Delete(slices.Clone(required), i, i+1)
+		if _, err := parseFlags(args); err == nil {
+			t.Errorf("parseFlags without %s succeeded", strings.SplitN(flag, "=", 2)[0])
+		}
+	}
+}
+
+func TestParseFlagsRuntimeEndpointIsAUnixSocket(t *testing.T) {
+	if _, err := parseFlags(append(slices.Clone(required), "--runtime-endpoint=tcp://127.0.0.1:5000")); err == nil {
+		t.Fatal("a TCP runtime endpoint was accepted")
+	}
+}
+
+func TestParseFlagsRejects(t *testing.T) {
+	tests := map[string]string{
+		"bad capacity":       "--capacity=lots",
+		"bad pool label":     "--pool-labels=zone",
+		"bad reachable-from": "--reachable-from=zone in a",
+		"unknown flag":       "--bogus",
+	}
+	for name, arg := range tests {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseFlags(append(slices.Clone(required), arg)); err == nil {
+				t.Fatalf("parseFlags with %s succeeded", arg)
+			}
+		})
+	}
+}
+
+// TestParseFlagsCoreDefaults: the core flags keep core's defaults.
+func TestParseFlagsCoreDefaults(t *testing.T) {
+	c, err := parseFlags(slices.Clone(required))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := c.options
+	if o.DisableLeaderElection || o.LeaderElectionNamespace != volumepoollet.DefaultLeaderElectionNamespace ||
+		o.ResyncInterval != volumepoollet.DefaultResyncInterval || o.CallTimeout != volumepoollet.DefaultCallTimeout ||
+		o.MetricsBindAddress != "0" || o.ReachableFrom != nil || o.Labels != nil {
+		t.Fatalf("defaults %+v", o)
+	}
+	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout {
+		t.Fatalf("ceph defaults %+v", c.ceph)
+	}
+}

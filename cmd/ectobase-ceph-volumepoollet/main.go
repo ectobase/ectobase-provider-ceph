@@ -1,0 +1,81 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Command ectobase-ceph-volumepoollet is the volumepoollet of one Ceph-backed
+// VolumePool: core's volumepoollet with the rbdruntime VolumeRuntime served
+// in-process over a unix socket (spec §5).
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+
+	"github.com/go-logr/logr"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"github.com/ectobase/ectobase/pkg/volumepoollet"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
+)
+
+func main() { os.Exit(run(os.Args[1:])) }
+
+func run(args []string) int {
+	c, err := parseFlags(args)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumepoollet --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 2
+	}
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&c.zap)))
+	log := ctrl.Log.WithName("setup")
+
+	opts := c.options
+	if opts.Config, err = restConfig(c.kubeconfig); err != nil {
+		log.Error(err, "loading central's kubeconfig")
+		return 1
+	}
+	c.ceph.Log = slog.New(logr.ToSlogHandler(ctrl.Log.WithName("rbdruntime")))
+	rt, err := rbdruntime.New(c.ceph)
+	if err != nil {
+		log.Error(err, "connecting to Ceph", "conf", c.ceph.ConfPath, "pool", c.ceph.Pool)
+		return 1
+	}
+	defer rt.Close()
+	conn, stop, err := serveRuntime(rt, c.runtimeEndpoint)
+	if err != nil {
+		log.Error(err, "serving the VolumeRuntime", "endpoint", c.runtimeEndpoint)
+		return 1
+	}
+	defer stop()
+	opts.VolumeRuntime = conn
+
+	p, err := volumepoollet.New(opts)
+	if err != nil {
+		log.Error(err, "creating the volumepoollet")
+		return 1
+	}
+	if err := p.Start(ctrl.SetupSignalHandler()); err != nil {
+		log.Error(err, "running the volumepoollet")
+		return 1
+	}
+	return 0
+}
+
+// restConfig loads kubeconfig, or controller-runtime's default chain when
+// it is empty.
+func restConfig(kubeconfig string) (*rest.Config, error) {
+	if kubeconfig != "" {
+		return clientcmd.BuildConfigFromFlags("", kubeconfig)
+	}
+	return ctrl.GetConfig()
+}

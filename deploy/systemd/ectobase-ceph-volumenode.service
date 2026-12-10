@@ -1,0 +1,23 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example unit of the Ceph VolumeNode, one per host next to core's poollet
+# (its --volume-node-endpoint is this --endpoint).
+#
+# KillMode=process is required: each staged volume's qemu-storage-daemon runs
+# in its own process group and must survive a restart or stop of the agent,
+# which re-adopts it from its pidfile. systemd's default KillMode=control-group
+# would kill every staged volume's daemon with the agent.
+
+[Unit]
+Description=ectobase Ceph VolumeNode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ectobase-ceph-volumenode
+KillMode=process
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

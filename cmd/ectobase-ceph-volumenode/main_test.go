@@ -1,0 +1,64 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	"github.com/ectobase/ectobase/eri/socket"
+	"github.com/ectobase/ectobase/pkg/poollet"
+)
+
+// TestRun: the agent serves a VolumeNode that passes the poollet's endpoint
+// check, and stops when its context ends.
+func TestRun(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "vn-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	c, err := parseFlags([]string{"--endpoint=unix://" + filepath.Join(dir, "run", "vn.sock"), "--state-dir=" + filepath.Join(dir, "state")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, c, slog.New(slog.DiscardHandler)) }()
+
+	conn, err := socket.Dial(c.endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	var caps map[string]string
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		caps, err = poollet.CheckEndpoint(t.Context(), conn, volumenodev1alpha1.VolumeNode_ServiceDesc.ServiceName)
+		if err == nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("the poollet's endpoint check failed: %v", err)
+	}
+	if caps["eri.ectobase.dev/volume-drivers"] != "ceph-rbd" {
+		t.Fatalf("capabilities %v", caps)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run returned %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("run did not stop")
+	}
+}
