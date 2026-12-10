@@ -162,21 +162,31 @@ func TestResolveIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ocidisk.Resolve(t.Context(), two.Reference, "", opts()); err == nil {
-		t.Fatal("Resolve accepted an index with two disk manifests")
+	if _, err := ocidisk.Resolve(t.Context(), two.Reference, "", opts()); !errors.Is(err, ocidisk.ErrInvalid) {
+		t.Fatalf("Resolve of an index with two disk manifests = %v, want ErrInvalid", err)
+	}
+	none, err := registry.PushIndex(t.Context(), "disks/indexed", "none", other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ocidisk.Resolve(t.Context(), none.Reference, "", opts()); err == nil || errors.Is(err, ocidisk.ErrInvalid) {
+		t.Fatalf("Resolve of an index without a disk manifest = %v, want an error other than ErrInvalid", err)
 	}
 }
 
 func TestResolveRejects(t *testing.T) {
 	layer := ocitest.Pattern(4096, 4)
+	// invalid: a malformed ectobase disk artifact is ErrInvalid; an
+	// artifact of another type is not one, so it is not.
 	cases := []struct {
-		name string
-		a    ocitest.Artifact
+		name    string
+		a       ocitest.Artifact
+		invalid bool
 	}{
-		{"another artifact type", ocitest.Artifact{ArtifactType: "application/vnd.example.other", LayerMediaType: ocitest.ArtifactType + ".raw", VirtualSize: 4096}},
-		{"two layers", ocitest.Artifact{LayerMediaType: ocitest.ArtifactType + ".raw", VirtualSize: 4096, ExtraLayer: true}},
-		{"an unknown layer media type", ocitest.Artifact{LayerMediaType: ocitest.ArtifactType + ".vmdk", VirtualSize: 4096}},
-		{"no virtual size", ocitest.Artifact{LayerMediaType: ocitest.ArtifactType + ".raw"}},
+		{"another artifact type", ocitest.Artifact{ArtifactType: "application/vnd.example.other", LayerMediaType: ocitest.ArtifactType + ".raw", VirtualSize: 4096}, false},
+		{"two layers", ocitest.Artifact{LayerMediaType: ocitest.ArtifactType + ".raw", VirtualSize: 4096, ExtraLayer: true}, true},
+		{"an unknown layer media type", ocitest.Artifact{LayerMediaType: ocitest.ArtifactType + ".vmdk", VirtualSize: 4096}, true},
+		{"no virtual size", ocitest.Artifact{LayerMediaType: ocitest.ArtifactType + ".raw"}, true},
 	}
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -185,20 +195,32 @@ func TestResolveRejects(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := ocidisk.Resolve(t.Context(), p.Reference, "", opts()); err == nil {
+			_, err = ocidisk.Resolve(t.Context(), p.Reference, "", opts())
+			if err == nil {
 				t.Fatal("Resolve accepted it")
+			}
+			if errors.Is(err, ocidisk.ErrInvalid) != c.invalid {
+				t.Fatalf("Resolve = %v; ErrInvalid %v, want %v", err, !c.invalid, c.invalid)
 			}
 		})
 	}
-	t.Run("an unknown tag", func(t *testing.T) {
-		if _, err := ocidisk.Resolve(t.Context(), registry.Host+"/disks/rejects:missing", "", opts()); err == nil {
-			t.Fatal("Resolve of a missing tag succeeded")
+	notInvalid := func(t *testing.T, err error, what string) {
+		t.Helper()
+		if err == nil || errors.Is(err, ocidisk.ErrInvalid) {
+			t.Fatalf("Resolve of %s = %v, want an error other than ErrInvalid", what, err)
 		}
+	}
+	t.Run("an unknown tag", func(t *testing.T) {
+		_, err := ocidisk.Resolve(t.Context(), registry.Host+"/disks/rejects:missing", "", opts())
+		notInvalid(t, err, "a missing tag")
 	})
 	t.Run("a reference without tag or digest", func(t *testing.T) {
-		if _, err := ocidisk.Resolve(t.Context(), registry.Host+"/disks/rejects", "", opts()); err == nil {
-			t.Fatal("Resolve of a bare name succeeded")
-		}
+		_, err := ocidisk.Resolve(t.Context(), registry.Host+"/disks/rejects", "", opts())
+		notInvalid(t, err, "a bare name")
+	})
+	t.Run("an unreachable registry", func(t *testing.T) {
+		_, err := ocidisk.Resolve(t.Context(), "127.0.0.1:1/disks/nowhere:1", "", ocidisk.Options{PlainHTTP: []string{"127.0.0.1:1"}})
+		notInvalid(t, err, "an unreachable registry")
 	})
 }
 
@@ -219,8 +241,8 @@ func TestOpenRejectsACorruptLayer(t *testing.T) {
 		_, err = io.ReadAll(rc)
 		_ = rc.Close()
 	}
-	if err == nil {
-		t.Fatal("a layer that is not gzip read without an error")
+	if !errors.Is(err, ocidisk.ErrInvalid) {
+		t.Fatalf("a layer that is not gzip read with error %v, want ErrInvalid", err)
 	}
 }
 
@@ -236,7 +258,7 @@ func TestResolveRejectsABadVirtualSize(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, err = ocidisk.Resolve(t.Context(), p.Reference, "", opts())
-			if err == nil || !strings.Contains(err.Error(), "not a positive byte count") {
+			if !errors.Is(err, ocidisk.ErrInvalid) || !strings.Contains(err.Error(), "not a positive byte count") {
 				t.Fatalf("Resolve with virtual size %q = %v, want it refused", vs, err)
 			}
 		})
@@ -287,7 +309,7 @@ func TestOpenRejectsALargeZstdWindow(t *testing.T) {
 			if ok && (err != nil || !bytes.Equal(got, disk)) {
 				t.Fatalf("a %d-byte window: %v", window, err)
 			}
-			if !ok && (err == nil || !strings.Contains(err.Error(), "window")) {
+			if !ok && (!errors.Is(err, ocidisk.ErrInvalid) || !strings.Contains(err.Error(), "window")) {
 				t.Fatalf("a %d-byte window read with error %v, want it refused", window, err)
 			}
 		})
@@ -332,7 +354,7 @@ func TestOpenStalls(t *testing.T) {
 	if err == nil {
 		_ = rc.Close()
 	}
-	if !errors.Is(err, ocidisk.ErrStalled) || time.Since(start) > 5*time.Second {
+	if !errors.Is(err, ocidisk.ErrStalled) || errors.Is(err, ocidisk.ErrInvalid) || time.Since(start) > 5*time.Second {
 		t.Fatalf("Open from a registry that sends nothing = %v after %v, want ErrStalled after 300ms", err, time.Since(start))
 	}
 }
@@ -358,7 +380,26 @@ func TestOpenReportsACutLayer(t *testing.T) {
 	registry.ServeBlob(dgst, layer[:len(layer)-8], len(layer))
 	defer registry.ServeBlob(dgst, nil, 0)
 	_, err = readDisk(t, p.Reference)
-	if err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("reading a layer cut before its gzip trailer = %v, want an error other than io.ErrUnexpectedEOF", err)
+	if !errors.Is(err, ocidisk.ErrInvalid) || errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("reading a layer cut before its gzip trailer = %v, want ErrInvalid, not io.ErrUnexpectedEOF", err)
+	}
+}
+
+// TestOpenRejectsWrongBytes: a layer whose bytes are not its digest's is
+// ErrInvalid.
+func TestOpenRejectsWrongBytes(t *testing.T) {
+	layer := ocitest.Pattern(1<<20, 10)
+	p, err := registry.Push(t.Context(), ocitest.Artifact{
+		Repository: "disks/wrong", Tag: "1",
+		LayerMediaType: ocitest.ArtifactType + ".raw", Layer: layer, VirtualSize: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dgst := content.NewDescriptorFromBytes("", layer).Digest.String()
+	registry.ServeBlob(dgst, ocitest.Pattern(1<<20, 11), len(layer))
+	defer registry.ServeBlob(dgst, nil, 0)
+	if _, err := readDisk(t, p.Reference); !errors.Is(err, ocidisk.ErrInvalid) {
+		t.Fatalf("reading a layer of other bytes than its digest = %v, want ErrInvalid", err)
 	}
 }

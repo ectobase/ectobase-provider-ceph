@@ -135,7 +135,7 @@ func TestQCOW2ImportRefusesExternalFiles(t *testing.T) {
 			ref := pushLayer(t, "external-"+string(rune('a'+i)), "qcow2", "", layer, disk)
 			id := newVolumeID(t)
 			info := importOutcome(t, rt, id, 16<<20, ref)
-			expectFailed(t, info, "", "qcow2")
+			expectFailed(t, info, eristatus.ReasonSourceInvalid, "qcow2")
 			img := readImage(t, id, 16<<20)
 			if bytes.Contains(img, secret[:4096]) {
 				t.Fatal("the volume holds the host file's bytes")
@@ -244,7 +244,7 @@ func TestImportFailureStages(t *testing.T) {
 	t.Run("a malformed qcow2 fails", func(t *testing.T) {
 		rt := newRuntime(t)
 		ref := pushLayer(t, "malformed", "qcow2", "", ocitest.Pattern(1<<20, 54), 1<<20)
-		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), "", "qemu-img info")
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "qemu-img info")
 		expectNoScratch(t, rt)
 	})
 	t.Run("a truncated qcow2 fails", func(t *testing.T) {
@@ -252,13 +252,29 @@ func TestImportFailureStages(t *testing.T) {
 		// entries point past its end: convert would read zeros.
 		rt := newRuntime(t)
 		ref := pushLayer(t, "truncated", "qcow2", "", qcow2[:len(qcow2)/2], 1<<20)
-		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), "", "qemu-img check")
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "qemu-img check")
 		expectNoScratch(t, rt)
 	})
 	t.Run("a qcow2 of another size than annotated fails", func(t *testing.T) {
 		rt := newRuntime(t)
 		ref := pushLayer(t, "mismatch", "qcow2", "", qcow2, 2<<20)
-		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), "", "its annotation says 2097152")
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "its annotation says 2097152")
+		expectNoScratch(t, rt)
+	})
+	t.Run("an encrypted qcow2 fails", func(t *testing.T) {
+		rt := newRuntime(t)
+		enc, err := ocitest.QCOW2Encrypted(t.Context(), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := pushLayer(t, "encrypted", "qcow2", "", enc, 1<<20)
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "encrypted")
+		expectNoScratch(t, rt)
+	})
+	t.Run("a qcow2 marked corrupt fails", func(t *testing.T) {
+		rt := newRuntime(t)
+		ref := pushLayer(t, "corrupt", "qcow2", "", ocitest.MarkCorrupt(qcow2), 1<<20)
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "marked corrupt")
 		expectNoScratch(t, rt)
 	})
 	for name, qemuImg := range map[string]string{

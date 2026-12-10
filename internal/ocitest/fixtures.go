@@ -331,3 +331,23 @@ func ZstdWindow(b []byte, window int) ([]byte, error) {
 		}
 	}
 }
+
+// QCOW2Encrypted returns an empty qcow2 of size bytes encrypted with LUKS
+// under a made-up secret.
+func QCOW2Encrypted(ctx context.Context, size int64) ([]byte, error) {
+	return qcow2Of(ctx, func(dir, out string) [][]string {
+		return [][]string{{
+			"create", "-q", "-f", "qcow2", "--object", "secret,id=sec0,data=ectobase-test",
+			"-o", "encrypt.format=luks,encrypt.key-secret=sec0", out, strconv.FormatInt(size, 10),
+		}}
+	})
+}
+
+// MarkCorrupt returns a copy of qcow2 with the corrupt bit set: bit 1 of
+// the header's incompatible features, the big-endian 64-bit word at offset
+// 72 (qcow2 version 3).
+func MarkCorrupt(qcow2 []byte) []byte {
+	out := bytes.Clone(qcow2)
+	out[79] |= 1 << 1
+	return out
+}

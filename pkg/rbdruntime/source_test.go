@@ -34,7 +34,7 @@ func TestImportRefusesWrongBytes(t *testing.T) {
 	t.Run("raw, the same length", func(t *testing.T) {
 		ref := pushLayer(t, "wrong-raw", "raw", "", disk, 1<<20)
 		serveWrong(t, disk, evil)
-		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), "", "does not match its descriptor")
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "does not match its descriptor")
 	})
 	t.Run("gzip, cut before its trailer", func(t *testing.T) {
 		// The wrong stream decompresses to the annotated size, then ends
@@ -46,7 +46,7 @@ func TestImportRefusesWrongBytes(t *testing.T) {
 		ref := pushLayer(t, "wrong-gzip", "raw", "gzip", layer, 1<<20)
 		serveWrong(t, layer, wrong[:len(wrong)-8])
 		id := newVolumeID(t)
-		expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), "", "")
+		expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), eristatus.ReasonSourceInvalid, "ends early")
 	})
 }
 
@@ -69,9 +69,9 @@ func TestImportChecksTheRawLength(t *testing.T) {
 	disk := ocitest.Pattern(1<<20, 63)
 	rt := newRuntime(t)
 	short := pushLayer(t, "raw-short", "raw", "", disk, 2<<20)
-	expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, short), "", "its annotation says 2097152")
+	expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, short), eristatus.ReasonSourceInvalid, "its annotation says 2097152")
 	long := pushLayer(t, "raw-long", "raw", "", disk, 1<<19)
-	expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, long), "", "longer than its annotated 524288")
+	expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, long), eristatus.ReasonSourceInvalid, "longer than its annotated 524288")
 }
 
 // TestImportTooLarge: a disk larger than the volume is SOURCE_TOO_LARGE,
@@ -129,7 +129,7 @@ func TestFailedVolumeIsNotReimported(t *testing.T) {
 	ref := pushLayer(t, "fails", "raw", "", ocitest.Pattern(4096, 66), 8192)
 	id := newVolumeID(t)
 	req := createReq(id, 16<<20, ociSourceOf(ref))
-	expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), "", "annotation")
+	expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), eristatus.ReasonSourceInvalid, "annotation")
 	before := readRecordOf(t, rt, id)
 	resp, err := rt.CreateVolume(t.Context(), req)
 	if err != nil || resp.GetVolume().GetState() != failed {

@@ -5,9 +5,12 @@ package ocidisk
 
 import (
 	"bytes"
+	"compress/gzip"
+	"errors"
 	"io"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"oras.land/oras-go/v2/content"
 )
 
@@ -23,5 +26,67 @@ func TestDiskReaderDrainsBeforeVerifying(t *testing.T) {
 	got, err := io.ReadAll(d)
 	if err != nil || string(got) != "the disk" {
 		t.Fatalf("read %q, %v; want the disk, verified", got, err)
+	}
+}
+
+// failingBody yields b, then err.
+type failingBody struct {
+	b   []byte
+	err error
+}
+
+func (f *failingBody) Read(p []byte) (int, error) {
+	if len(f.b) == 0 {
+		return 0, f.err
+	}
+	n := copy(p, f.b)
+	f.b = f.b[n:]
+	return n, nil
+}
+
+func (f *failingBody) Close() error { return nil }
+
+// TestALostDownloadIsNotInvalid: a download that fails part-way (the
+// connection reset) is not ErrInvalid, whatever the decompressor makes of
+// the error; a layer that does not decompress is.
+func TestALostDownloadIsNotInvalid(t *testing.T) {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, _ = w.Write(bytes.Repeat([]byte("the disk "), 1<<16))
+	_ = w.Close()
+	layer := buf.Bytes()
+	enc, _ := zstd.NewWriter(nil)
+	zlayer := enc.EncodeAll(bytes.Repeat([]byte("the disk "), 1<<16), nil)
+	_ = enc.Close()
+	reset := errors.New("connection reset by peer")
+	for _, c := range []struct {
+		name        string
+		compression Compression
+		body        []byte
+		err         error
+		invalid     bool
+	}{
+		{"raw, reset", CompressionNone, layer[:len(layer)/2], reset, false},
+		{"gzip, reset", CompressionGzip, layer[:len(layer)/2], reset, false},
+		{"gzip, reset before the header", CompressionGzip, nil, reset, false},
+		{"zstd, reset", CompressionZstd, zlayer[:len(zlayer)/2], reset, false},
+		{"gzip, not gzip", CompressionGzip, bytes.Repeat([]byte("x"), len(layer)), io.EOF, true},
+		{"gzip, cut short", CompressionGzip, layer[:len(layer)/2], io.ErrUnexpectedEOF, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			body := &failingBody{b: c.body, err: c.err}
+			full := layer
+			if c.compression == CompressionZstd {
+				full = zlayer
+			}
+			rc, err := openLayer(t.Context(), body, content.NewDescriptorFromBytes("", full), c.compression, newWatchdog(0, nil), func() {})
+			if err == nil {
+				_, err = io.ReadAll(rc)
+				_ = rc.Close()
+			}
+			if err == nil || errors.Is(err, ErrInvalid) != c.invalid {
+				t.Fatalf("read with error %v; want ErrInvalid %v", err, c.invalid)
+			}
+		})
 	}
 }

@@ -29,7 +29,9 @@ import (
 const writeChunk = 4 << 20
 
 // sourceError is an import failure caused by the source: the volume FAILS
-// (Decision 14). reason is its ERI reason, if any.
+// (Decision 14). reason is its ERI reason: SOURCE_TOO_LARGE, SOURCE_INVALID
+// for a source that was read and is no acceptable disk, or none for a
+// source that could not be pulled.
 type sourceError struct {
 	reason string
 	err    error
@@ -38,14 +40,30 @@ type sourceError struct {
 func (e *sourceError) Error() string { return e.err.Error() }
 func (e *sourceError) Unwrap() error { return e.err }
 
-func sourceErr(err error) error { return &sourceError{err: err} }
+// sourceErr is a failure to pull the source, or, when ocidisk found the
+// artifact itself at fault (ocidisk.ErrInvalid), SOURCE_INVALID.
+func sourceErr(err error) error {
+	if errors.Is(err, ocidisk.ErrInvalid) {
+		return invalid(err)
+	}
+	return &sourceError{err: err}
+}
+
+// invalid is a source that is no acceptable disk: malformed, truncated,
+// unsafe (a qcow2 with a backing or data file, encrypted, marked corrupt),
+// or inconsistent with its annotation. SOURCE_INVALID.
+func invalid(err error) error {
+	return &sourceError{reason: eristatus.ReasonSourceInvalid, err: err}
+}
+
+func invalidf(format string, args ...any) error { return invalid(fmt.Errorf(format, args...)) }
 
 func tooLarge(format string, args ...any) error {
 	return &sourceError{reason: eristatus.ReasonSourceTooLarge, err: fmt.Errorf(format, args...)}
 }
 
-// sourceReader marks its read errors as the source's, except a stalled
-// download, which the next attempt may complete.
+// sourceReader marks its read errors as the source's (see sourceErr),
+// except a stalled download, which the next attempt may complete.
 type sourceReader struct{ r io.Reader }
 
 func (s sourceReader) Read(p []byte) (int, error) {
@@ -223,7 +241,7 @@ func writeRaw(ioctx *rados.IOContext, disk io.Reader, virtualSize int64) error {
 		n, rerr := fill(disk, buf)
 		if n > 0 {
 			if off+int64(n) > virtualSize {
-				return sourceErr(fmt.Errorf("the raw disk is longer than its annotated %d bytes", virtualSize))
+				return invalidf("the raw disk is longer than its annotated %d bytes", virtualSize)
 			}
 			if !allZero(buf[:n]) {
 				if _, err := img.WriteAt(buf[:n], off); err != nil {
@@ -240,7 +258,7 @@ func writeRaw(ioctx *rados.IOContext, disk io.Reader, virtualSize int64) error {
 		}
 	}
 	if off != virtualSize {
-		return sourceErr(fmt.Errorf("the raw disk is %d bytes, its annotation says %d", off, virtualSize))
+		return invalidf("the raw disk is %d bytes, its annotation says %d", off, virtualSize)
 	}
 	if err := img.Flush(); err != nil {
 		return fmt.Errorf("flushing the image: %w", err)
@@ -315,7 +333,7 @@ func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, v
 		return tooLarge("the qcow2 disk is %d bytes, larger than the volume's %d", got, size)
 	}
 	if got != virtualSize {
-		return sourceErr(fmt.Errorf("the qcow2 disk is %d bytes, its annotation says %d", got, virtualSize))
+		return invalidf("the qcow2 disk is %d bytes, its annotation says %d", got, virtualSize)
 	}
 	target := strings.Join([]string{
 		"driver=rbd",
@@ -374,24 +392,24 @@ func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
 	}
 	var info qcow2Info
 	if err := json.Unmarshal(out, &info); err != nil {
-		return 0, sourceErr(fmt.Errorf("qemu-img info: %w", err))
+		return 0, invalidf("qemu-img info: %w", err)
 	}
 	data := info.FormatSpecific.Data
 	_, dataFile := data["data-file"]
 	_, dataFileRaw := data["data-file-raw"]
 	switch {
 	case info.Format != "qcow2":
-		return 0, sourceErr(fmt.Errorf("the disk is %q, not qcow2", info.Format))
+		return 0, invalidf("the disk is %q, not qcow2", info.Format)
 	case info.BackingFilename != "" || info.FullBackingFilename != "" || info.BackingFormat != "":
-		return 0, sourceErr(errors.New("the qcow2 disk has a backing file; a disk artifact must be self-contained"))
+		return 0, invalid(errors.New("the qcow2 disk has a backing file; a disk artifact must be self-contained"))
 	case dataFile || dataFileRaw:
-		return 0, sourceErr(errors.New("the qcow2 disk has an external data file; a disk artifact must be self-contained"))
+		return 0, invalid(errors.New("the qcow2 disk has an external data file; a disk artifact must be self-contained"))
 	case info.Encrypted:
-		return 0, sourceErr(errors.New("the qcow2 disk is encrypted"))
+		return 0, invalid(errors.New("the qcow2 disk is encrypted"))
 	case string(data["corrupt"]) == "true":
-		return 0, sourceErr(errors.New("the qcow2 disk is marked corrupt"))
+		return 0, invalid(errors.New("the qcow2 disk is marked corrupt"))
 	case info.VirtualSize <= 0:
-		return 0, sourceErr(fmt.Errorf("the qcow2 disk has virtual size %d", info.VirtualSize))
+		return 0, invalidf("the qcow2 disk has virtual size %d", info.VirtualSize)
 	}
 	// check reads all the metadata: a disk whose tables point past its end
 	// or overlap would otherwise convert, silently, to zeros. Exit status 3
@@ -443,14 +461,14 @@ type cannotRunError struct{ err error }
 func (e *cannotRunError) Error() string { return e.err.Error() }
 func (e *cannotRunError) Unwrap() error { return e.err }
 
-// inspectErr classifies a failed inspection: the source's fault, unless
+// inspectErr classifies a failed inspection: SOURCE_INVALID, unless
 // qemu-img could not run.
 func inspectErr(err error) error {
 	var cr *cannotRunError
 	if errors.As(err, &cr) {
 		return err
 	}
-	return sourceErr(err)
+	return invalid(err)
 }
 
 // firstLine is the first line of qemu-img's stderr, at most 512 bytes: it

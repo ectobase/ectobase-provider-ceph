@@ -7,7 +7,9 @@
 // the layer's digest.
 //
 // Errors never contain credentials: they name references, digests and
-// media types only.
+// media types only. An error that wraps ErrInvalid is the artifact's own
+// fault (it is malformed, truncated, or inconsistent with its manifest);
+// any other is a failure to reach or read it.
 package ocidisk
 
 import (
@@ -21,6 +23,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -178,20 +181,22 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 	if m.ArtifactType != ArtifactType {
 		return nil, fmt.Errorf("%s: artifact type %q, want %s", reference, m.ArtifactType, ArtifactType)
 	}
+	// From here on it is an ectobase disk artifact: what is wrong with it
+	// is ErrInvalid.
 	if len(m.Layers) != 1 {
-		return nil, fmt.Errorf("%s: %d layers, want exactly one", reference, len(m.Layers))
+		return nil, invalidf("%s: %d layers, want exactly one", reference, len(m.Layers))
 	}
 	format, compression, err := ParseMediaType(m.Layers[0].MediaType)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", reference, err)
+		return nil, invalidf("%s: %w", reference, err)
 	}
 	vs, ok := m.Annotations[AnnotationVirtualSize]
 	if !ok {
-		return nil, fmt.Errorf("%s: the manifest has no %s annotation", reference, AnnotationVirtualSize)
+		return nil, invalidf("%s: the manifest has no %s annotation", reference, AnnotationVirtualSize)
 	}
 	size, err := strconv.ParseInt(vs, 10, 64)
 	if err != nil || size <= 0 {
-		return nil, fmt.Errorf("%s: annotation %s=%q is not a positive byte count", reference, AnnotationVirtualSize, vs)
+		return nil, invalidf("%s: annotation %s=%q is not a positive byte count", reference, AnnotationVirtualSize, vs)
 	}
 	return &Artifact{
 		Reference: reference, Resolved: resolved, Manifest: desc, Layer: m.Layers[0],
@@ -221,8 +226,12 @@ func pickManifest(ctx context.Context, repo *remote.Repository, desc ocispec.Des
 			found = append(found, m)
 		}
 	}
-	if len(found) != 1 {
-		return ocispec.Descriptor{}, fmt.Errorf("the index lists %d manifests of artifact type %s, want exactly one", len(found), ArtifactType)
+	switch len(found) {
+	case 0:
+		return ocispec.Descriptor{}, fmt.Errorf("the index lists no manifest of artifact type %s", ArtifactType)
+	case 1:
+	default:
+		return ocispec.Descriptor{}, invalidf("the index lists %d manifests of artifact type %s, want exactly one", len(found), ArtifactType)
 	}
 	return found[0], nil
 }
@@ -243,6 +252,24 @@ func fetchJSON(ctx context.Context, repo *remote.Repository, desc ocispec.Descri
 	return nil
 }
 
+// ErrInvalid is wrapped by the errors that blame the artifact itself: a
+// malformed manifest (of the ectobase artifact type), a layer that does not
+// decompress, ends early, or does not match its digest or size. A registry
+// that cannot be reached, refuses, lacks the reference or stops sending is
+// not ErrInvalid.
+var ErrInvalid = errors.New("not an acceptable disk artifact")
+
+// invalidError marks err as ErrInvalid without changing its message.
+type invalidError struct{ err error }
+
+func (e *invalidError) Error() string        { return e.err.Error() }
+func (e *invalidError) Unwrap() error        { return e.err }
+func (e *invalidError) Is(target error) bool { return target == ErrInvalid }
+
+func invalid(err error) error { return &invalidError{err} }
+
+func invalidf(format string, args ...any) error { return invalid(fmt.Errorf(format, args...)) }
+
 // ErrStalled: the registry sent no data for Options.IdleTimeout during a
 // layer download. The download is abandoned; a retry may succeed.
 var ErrStalled = errors.New("the registry sent no data for too long")
@@ -260,23 +287,30 @@ func (a *Artifact) Open(ctx context.Context) (io.ReadCloser, error) {
 		stop()
 		return nil, fmt.Errorf("fetching layer %s: %w", a.Layer.Digest, stalled(ctx, err))
 	}
-	vr := content.NewVerifyReader(&watchedReader{r: body, wd: wd, ctx: ctx}, a.Layer)
-	d := &diskReader{vr: vr, body: body, stop: stop}
-	switch a.Compression {
+	return openLayer(ctx, body, a.Layer, a.Compression, wd, stop)
+}
+
+// openLayer decompresses and verifies the layer body, which ctx's
+// download fetches under the watchdog wd. stop ends the download.
+func openLayer(ctx context.Context, body io.ReadCloser, layer ocispec.Descriptor, compression Compression, wd *watchdog, stop func()) (io.ReadCloser, error) {
+	w := &watchedReader{r: body, wd: wd, ctx: ctx}
+	vr := content.NewVerifyReader(w, layer)
+	d := &diskReader{vr: vr, body: body, stop: stop, fetch: w}
+	switch compression {
 	case CompressionNone:
 		d.r = vr
 	case CompressionGzip:
 		gz, err := gzip.NewReader(vr)
 		if err != nil {
 			_ = d.Close()
-			return nil, fmt.Errorf("layer %s: %w", a.Layer.Digest, err)
+			return nil, d.classify(fmt.Errorf("layer %s: %w", layer.Digest, err))
 		}
 		d.r, d.closeDec = gz, func() { _ = gz.Close() }
 	case CompressionZstd:
 		zr, err := zstd.NewReader(vr, zstd.WithDecoderMaxWindow(maxZstdWindow), zstd.WithDecoderConcurrency(1))
 		if err != nil {
 			_ = d.Close()
-			return nil, fmt.Errorf("layer %s: %w", a.Layer.Digest, err)
+			return nil, fmt.Errorf("layer %s: %w", layer.Digest, err)
 		}
 		d.r, d.closeDec = zr, zr.Close
 	}
@@ -317,11 +351,14 @@ func (w *watchdog) stop() {
 }
 
 // watchedReader kicks the watchdog on every read that returns data, and
-// reports the read the watchdog cut short as ErrStalled.
+// reports the read the watchdog cut short as ErrStalled. It remembers
+// whether the download failed: a body that ends early (io.ErrUnexpectedEOF)
+// is the layer cut short, any other error a lost download.
 type watchedReader struct {
-	r   io.Reader
-	wd  *watchdog
-	ctx context.Context
+	r      io.Reader
+	wd     *watchdog
+	ctx    context.Context
+	failed atomic.Bool
 }
 
 func (w *watchedReader) Read(p []byte) (int, error) {
@@ -331,6 +368,9 @@ func (w *watchedReader) Read(p []byte) (int, error) {
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		err = stalled(w.ctx, err)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			w.failed.Store(true)
+		}
 	}
 	return n, err
 }
@@ -343,28 +383,48 @@ type diskReader struct {
 	closeDec func()
 	stop     func()
 	verified bool
+	// fetch is the download, when it is watched: its failure is no
+	// fault of the layer's.
+	fetch *watchedReader
+}
+
+// classify marks err, a read error other than io.EOF, as ErrInvalid unless
+// the download failed: then the decompressor, whatever it made of it, only
+// passed the download's error on.
+func (d *diskReader) classify(err error) error {
+	if errors.Is(err, ErrStalled) || (d.fetch != nil && d.fetch.failed.Load()) {
+		return err
+	}
+	return invalid(err)
 }
 
 func (d *diskReader) Read(p []byte) (int, error) {
 	n, err := d.r.Read(p)
-	if errors.Is(err, io.ErrUnexpectedEOF) {
+	switch {
+	case err == nil:
+	case errors.Is(err, io.ErrUnexpectedEOF):
 		// A layer cut short, or a compressed stream ending early: an error,
 		// never to be taken for the end of the disk (io.ReadFull reports a
 		// short final read the same way), which would skip the digest check.
-		return n, fmt.Errorf("the layer ends early: %v", err)
-	}
-	if errors.Is(err, io.EOF) && !d.verified {
+		return n, d.classify(fmt.Errorf("the layer ends early: %v", err))
+	case errors.Is(err, io.EOF):
+		if d.verified {
+			break
+		}
 		d.verified = true
 		// The decompressor may stop before the layer's end: drain it, then
 		// check its size and digest.
 		if _, derr := io.Copy(io.Discard, d.vr); derr != nil {
-			return n, fmt.Errorf("reading the layer: %w", derr)
+			return n, d.classify(fmt.Errorf("reading the layer: %w", derr))
 		}
 		if verr := d.vr.Verify(); verr != nil {
-			return n, fmt.Errorf("the layer does not match its descriptor: %w", verr)
+			return n, invalid(fmt.Errorf("the layer does not match its descriptor: %w", verr))
 		}
 		// Downloaded: the watchdog has nothing left to watch.
 		d.stop()
+	default:
+		// The decompressor's own error, or the download's.
+		return n, d.classify(err)
 	}
 	return n, err
 }

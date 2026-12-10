@@ -36,6 +36,18 @@ func TestConformance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A qcow2 whose backing file is a host path: no acceptable disk.
+	backed, err := ocitest.QCOW2Backed(t.Context(), "/etc/hostname", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid, err := registry.Push(t.Context(), ocitest.Artifact{
+		Repository: "disks/conformance", Tag: "backed",
+		LayerMediaType: ocitest.ArtifactType + ".qcow2", Layer: backed, VirtualSize: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	rt := newRuntime(t)
 	conformance.VolumeRuntime(t, conformance.VolumeRuntimeFixture{
@@ -44,6 +56,7 @@ func TestConformance(t *testing.T) {
 		OtherSource:      ociSourceOf(other.Reference),
 		OversizedSource:  ociSourceOf(oversized.Reference),
 		UnpullableSource: ociSourceOf(registry.Host + "/disks/conformance:missing"),
+		InvalidSource:    ociSourceOf(invalid.Reference),
 		Eventually:       2 * time.Minute,
 		PollInterval:     200 * time.Millisecond,
 	})
