@@ -88,6 +88,7 @@ func (r *Runtime) runImport(ctx context.Context, id string, src *volumeruntimev1
 	log := r.log.With("volume", id, "reference", src.GetReference())
 	c, ok, err := r.claimImport(ctx, id, src.GetReference())
 	if err != nil {
+		r.recoverFrom(err)
 		if ctx.Err() == nil {
 			log.Error("claiming the import", "error", err)
 		}
@@ -102,6 +103,7 @@ func (r *Runtime) runImport(ctx context.Context, id string, src *volumeruntimev1
 		log.Info("import cancelled", "attempt", c.attempt)
 		return
 	}
+	r.recoverFrom(err)
 	r.finishImport(id, src.GetReference(), c.attempt, err, log)
 }
 
@@ -209,7 +211,7 @@ func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev
 		return err
 	}
 	defer ioctx.Destroy()
-	if err := createImage(ioctx, size); err != nil {
+	if err := createImage(ioctx.IOContext, size); err != nil {
 		return fmt.Errorf("recreating the image: %w", err)
 	}
 	disk, err := art.Open(ctx)
@@ -224,7 +226,7 @@ func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev
 	case ocidisk.FormatQCOW2:
 		return r.convertQCOW2(ctx, id, sourceReader{disk}, art.VirtualSize, size)
 	default:
-		return writeRaw(ioctx, sourceReader{disk}, art.VirtualSize)
+		return writeRaw(ioctx.IOContext, sourceReader{disk}, art.VirtualSize)
 	}
 }
 

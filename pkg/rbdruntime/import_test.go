@@ -396,7 +396,7 @@ func TestDeleteVolumeDuringAQCOW2Convert(t *testing.T) {
 	defer ioctx.Destroy()
 	deadline := time.Now().Add(60 * time.Second)
 	for {
-		ws, err := rt.cluster.watchers(ioctx)
+		ws, err := rt.cluster.watchers(ioctx.IOContext)
 		if err != nil {
 			t.Fatal(err)
 		}

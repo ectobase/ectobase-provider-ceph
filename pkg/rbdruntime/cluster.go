@@ -28,80 +28,13 @@ const (
 	imageFeatures = rbd.FeatureLayering | rbd.FeatureExclusiveLock | rbd.FeatureObjectMap | rbd.FeatureFastDiff
 )
 
-// cluster is the provider's connection to Ceph.
-type cluster struct {
-	conn    *rados.Conn
-	pool    string
-	user    string
-	monHost string
-	fsid    string
-	// addr is the connection's own address (ip:port/nonce).
-	addr string
-	// self is the connection's global id: the provider's own watch on an
-	// image is never a holder's.
-	self uint64
-}
-
-func dialCluster(cfg Config) (*cluster, error) {
-	conn, err := rados.NewConnWithUser(cfg.User)
-	if err != nil {
-		return nil, err
-	}
-	err = conn.ReadConfigFile(cfg.ConfPath)
-	for _, o := range [][2]string{{"keyring", cfg.KeyringPath}, {"rados_mon_op_timeout", "30"}, {"rados_osd_op_timeout", "30"}} {
-		if err == nil {
-			err = conn.SetConfigOption(o[0], o[1])
-		}
-	}
-	if err == nil {
-		err = conn.Connect()
-	}
-	if err != nil {
-		conn.Shutdown()
-		return nil, fmt.Errorf("connecting to Ceph as client.%s: %w", cfg.User, err)
-	}
-	c := &cluster{conn: conn, pool: cfg.Pool, user: cfg.User, self: conn.GetInstanceID()}
-	if c.addr, err = conn.GetAddrs(); err == nil {
-		c.fsid, err = conn.GetFSID()
-	}
-	if err == nil {
-		c.monHost, err = conn.GetConfigOption("mon_host")
-	}
-	if err == nil {
-		var ioctx *rados.IOContext
-		if ioctx, err = conn.OpenIOContext(cfg.Pool); err == nil {
-			ioctx.Destroy()
-		} else {
-			err = fmt.Errorf("pool %s: %w", cfg.Pool, err)
-		}
-	}
-	if err != nil {
-		conn.Shutdown()
-		return nil, err
-	}
-	return c, nil
-}
-
-func (c *cluster) close() { c.conn.Shutdown() }
-
-// ioctx returns an I/O context on the pool in namespace ns ("" is the
-// default namespace). Destroy it.
-func (c *cluster) ioctx(ns string) (*rados.IOContext, error) {
-	ioctx, err := c.conn.OpenIOContext(c.pool)
-	if err != nil {
-		return nil, err
-	}
-	ioctx.SetNamespace(ns)
-	return ioctx, nil
-}
-
 func (c *cluster) namespaceExists(ns string) (bool, error) {
 	ioctx, err := c.ioctx("")
 	if err != nil {
 		return false, err
 	}
 	defer ioctx.Destroy()
-	return rbd.NamespaceExists(ioctx, ns)
+	return rbd.NamespaceExists(ioctx.IOContext, ns)
 }
 
 // ensureNamespace creates RBD namespace ns unless it exists.
@@ -111,10 +44,10 @@ func (c *cluster) ensureNamespace(ns string) error {
 		return err
 	}
 	defer ioctx.Destroy()
-	if ok, err := rbd.NamespaceExists(ioctx, ns); err != nil || ok {
+	if ok, err := rbd.NamespaceExists(ioctx.IOContext, ns); err != nil || ok {
 		return err
 	}
-	if err := rbd.NamespaceCreate(ioctx, ns); err != nil && !errors.Is(err, rbd.ErrExist) {
+	if err := rbd.NamespaceCreate(ioctx.IOContext, ns); err != nil && !errors.Is(err, rbd.ErrExist) {
 		return fmt.Errorf("creating namespace %s: %w", ns, err)
 	}
 	return nil
@@ -127,7 +60,7 @@ func (c *cluster) removeNamespace(ns string) error {
 		return err
 	}
 	defer ioctx.Destroy()
-	if err := rbd.NamespaceRemove(ioctx, ns); err != nil && !errors.Is(err, rbd.ErrNotFound) {
+	if err := rbd.NamespaceRemove(ioctx.IOContext, ns); err != nil && !errors.Is(err, rbd.ErrNotFound) {
 		return fmt.Errorf("removing namespace %s: %w", ns, err)
 	}
 	return nil
@@ -176,6 +109,7 @@ func removeImage(ioctx *rados.IOContext) error {
 // other than the provider itself; none without an image. A read-only open
 // registers no watch of its own (Decision 7).
 func (c *cluster) watchers(ioctx *rados.IOContext) ([]rbd.ImageWatcher, error) {
+	self := c.self()
 	img, err := rbd.OpenImageReadOnly(ioctx, ImageName, rbd.NoSnapshot)
 	if errors.Is(err, rbd.ErrNotFound) {
 		return nil, nil
@@ -190,7 +124,7 @@ func (c *cluster) watchers(ioctx *rados.IOContext) ([]rbd.ImageWatcher, error) {
 	}
 	var out []rbd.ImageWatcher
 	for _, w := range all {
-		if uint64(w.Id) != c.self {
+		if uint64(w.Id) != self {
 			out = append(out, w)
 		}
 	}
@@ -220,7 +154,12 @@ func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	out, info, err := c.conn.MonCommand(b)
+	var out []byte
+	var info string
+	err = c.withConn(func(conn *rados.Conn) error {
+		out, info, err = conn.MonCommand(b)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("mon command %v: %w (%s)", cmd["prefix"], err, strings.TrimSpace(info))
 	}
@@ -350,7 +289,13 @@ func (c *cluster) sessions() ([]monSession, error) {
 	}
 	var all []monSession
 	for _, m := range dump.Mons {
-		out, info, err := c.conn.MonCommandTarget(m.Name, [][]byte{cmd})
+		var out []byte
+		var info string
+		err := c.withConn(func(conn *rados.Conn) error {
+			var err error
+			out, info, err = conn.MonCommandTarget(m.Name, [][]byte{cmd})
+			return err
+		})
 		if err != nil {
 			return nil, fmt.Errorf("sessions of mon.%s: %w (%s)", m.Name, err, strings.TrimSpace(info))
 		}
@@ -400,7 +345,7 @@ func (c *cluster) blocklisted(n int) error {
 	if n == 0 {
 		return nil
 	}
-	return c.conn.WaitForLatestOSDMap()
+	return c.withConn(func(conn *rados.Conn) error { return conn.WaitForLatestOSDMap() })
 }
 
 // imageID returns the RBD image id of the volume image in ioctx's

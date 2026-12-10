@@ -256,16 +256,16 @@ func (s *store) withLock(ctx context.Context, id string, fn func(*locked) error)
 		duration = lockDuration
 	}
 	cookie := newCookie()
-	if err := s.lock(ctx, sys, oid, cookie, duration); err != nil {
+	if err := s.lock(ctx, sys.IOContext, oid, cookie, duration); err != nil {
 		return err
 	}
-	l := &locked{ioctx: ioctx, sys: sys, oid: oid}
+	l := &locked{ioctx: ioctx.IOContext, sys: sys.IOContext, oid: oid}
 	defer func() {
 		if !l.dropped {
 			_, _ = sys.Unlock(oid, lockName, cookie)
 		}
 	}()
-	if l.rec, l.ver, err = readRecord(sys, oid); err != nil {
+	if l.rec, l.ver, err = readRecord(sys.IOContext, oid); err != nil {
 		return err
 	}
 	stop, err := s.keepRenewing(l, cookie, duration)
@@ -293,7 +293,7 @@ func (s *store) keepRenewing(l *locked, cookie string, duration time.Duration) (
 			case <-done:
 				return
 			case <-t.C:
-				l.renew(ioctx, cookie, duration)
+				l.renew(ioctx.IOContext, cookie, duration)
 			}
 		}
 	}()

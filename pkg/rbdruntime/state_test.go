@@ -164,11 +164,11 @@ func TestImagesAndNamespaces(t *testing.T) {
 	}
 	defer ioctx.Destroy()
 	for _, size := range []int64{8 << 20, 16 << 20} {
-		if err := createImage(ioctx, size); err != nil {
+		if err := createImage(ioctx.IOContext, size); err != nil {
 			t.Fatalf("createImage(%d): %v", size, err)
 		}
 	}
-	img, err := rbd.OpenImageReadOnly(ioctx, ImageName, rbd.NoSnapshot)
+	img, err := rbd.OpenImageReadOnly(ioctx.IOContext, ImageName, rbd.NoSnapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,11 +181,11 @@ func TestImagesAndNamespaces(t *testing.T) {
 	if features&imageFeatures != imageFeatures {
 		t.Fatalf("image features %#x lack %#x", features, imageFeatures)
 	}
-	if err := resizeImage(ioctx, 32<<20); err != nil {
+	if err := resizeImage(ioctx.IOContext, 32<<20); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := removeImage(ioctx); err != nil {
+		if err := removeImage(ioctx.IOContext); err != nil {
 			t.Fatalf("removeImage (idempotent): %v", err)
 		}
 	}

@@ -10,13 +10,26 @@ import (
 
 // grpcError returns err as is when it carries a gRPC status (an ERI or
 // validation error), and as Unavailable otherwise: a Ceph failure the caller
-// retries.
-func grpcError(err error) error {
+// retries. An error that says the provider's connection is blocklisted
+// replaces the connection first, so the retry can succeed.
+func (r *Runtime) grpcError(err error) error {
 	if err == nil {
 		return nil
 	}
+	r.recoverFrom(err)
 	if _, ok := status.FromError(err); ok {
 		return err
 	}
 	return status.Error(codes.Unavailable, err.Error())
+}
+
+// recoverFrom replaces the provider's connection when err is a blocklisted
+// connection's.
+func (r *Runtime) recoverFrom(err error) {
+	if !isBlocklisted(err) {
+		return
+	}
+	if _, rerr := r.cluster.recover(); rerr != nil {
+		r.log.Error("replacing the blocklisted connection", "error", rerr)
+	}
 }

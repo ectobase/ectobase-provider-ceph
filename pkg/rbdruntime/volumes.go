@@ -85,7 +85,7 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 		return nil, err
 	}
 	if err := r.cluster.ensureNamespace(id); err != nil {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	var info *volumeruntimev1alpha1.VolumeInfo
 	importing := false
@@ -118,7 +118,7 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 		return nil, status.Errorf(codes.Unavailable, "volume %s's namespace vanished while it was created", id)
 	}
 	if err != nil {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	if importing {
 		// Starts the import unless it runs in this process; a restarted
@@ -167,7 +167,7 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
 	}
 	if err != nil {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	return &volumeruntimev1alpha1.ExpandVolumeResponse{Volume: info}, nil
 }
@@ -218,10 +218,10 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		return l.drop()
 	})
 	if err != nil && !errors.Is(err, errNoVolume) {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	if err := r.cluster.removeNamespace(id); err != nil {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	return &volumeruntimev1alpha1.DeleteVolumeResponse{}, nil
 }

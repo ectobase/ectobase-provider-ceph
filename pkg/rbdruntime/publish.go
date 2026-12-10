@@ -87,7 +87,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
 	}
 	if err != nil {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	return resp, nil
 }
@@ -133,7 +133,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		return l.save(rec)
 	})
 	if err != nil && !errors.Is(err, errNoVolume) {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	return &volumeruntimev1alpha1.UnpublishResponse{}, nil
 }
@@ -179,7 +179,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
 	}
 	if err != nil {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	return &volumeruntimev1alpha1.PromoteResponse{}, nil
 }

@@ -15,7 +15,10 @@ import (
 
 	"google.golang.org/grpc/codes"
 
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 )
 
 // TestImportsCloseRacesStart: an import started concurrently with close
@@ -109,4 +112,49 @@ func TestNewRemovesLeftoverScratch(t *testing.T) {
 	if _, err := os.Stat(kept); err != nil {
 		t.Fatalf("New removed another file: %v", err)
 	}
+}
+
+// probe answers the Runtime's Identity Probe.
+func probe(t testing.TB, rt *Runtime) bool {
+	t.Helper()
+	p, err := rt.identity().Probe(context.Background(), &identityv1alpha1.ProbeRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p.GetReady()
+}
+
+// TestRecoversFromABlocklist: a provider whose own connection is
+// blocklisted (by an operator, or by another provider's mistake) gets -108
+// from every OSD. Its Probe says so, and it reconnects: the next calls
+// work.
+func TestRecoversFromABlocklist(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	addr := rt.cluster.addr()
+	_, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"osd blocklist","blocklistop":"add","addr":"` + addr + `"}`))
+	if err != nil {
+		t.Fatalf("blocklisting the provider: %v (%s)", err, info)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for probe(t, rt) {
+		if time.Now().After(deadline) {
+			t.Fatal("the Probe of a blocklisted provider still says ready")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	deadline = time.Now().Add(30 * time.Second)
+	for !probe(t, rt) {
+		if time.Now().After(deadline) {
+			t.Fatal("the provider did not recover from its blocklist")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if rt.cluster.addr() == addr {
+		t.Fatal("the provider still uses the blocklisted connection")
+	}
+	if _, err := rt.ExpandVolume(t.Context(), &volumeruntimev1alpha1.ExpandVolumeRequest{VolumeId: id, SizeBytes: 32 << 20}); err != nil {
+		t.Fatalf("a call after the recovery: %v", err)
+	}
+	newReadyVolume(t, rt)
 }

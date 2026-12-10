@@ -13,7 +13,8 @@ import (
 )
 
 // identity is the Runtime's Identity (spec §3): the ceph-rbd driver, the
-// oci-disk source, and a Probe that asks the monitors for health.
+// oci-disk source, and a Probe that does an OSD operation: a blocklisted
+// connection is not ready (and is replaced).
 func (r *Runtime) identity() *identity.Server {
 	return &identity.Server{
 		Services: []string{volumeruntimev1alpha1.VolumeRuntime_ServiceDesc.ServiceName},
@@ -27,7 +28,10 @@ func (r *Runtime) identity() *identity.Server {
 				return errClosed
 			}
 			defer end()
-			_, err := r.cluster.mon(map[string]any{"prefix": "health", "format": "json"})
+			// An OSD operation, not a monitor command: a blocklisted
+			// connection still talks to the monitors.
+			err := r.cluster.probe()
+			r.recoverFrom(err)
 			return err
 		},
 	}

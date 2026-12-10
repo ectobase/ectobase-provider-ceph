@@ -70,7 +70,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
 	}
 	if err != nil {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "blocklisted", blocked, "reason", req.GetReason())
 	return &volumeruntimev1alpha1.FenceResponse{}, nil
@@ -129,7 +129,7 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 	// cutOff reports whether the client of global id gid is to be
 	// blocklisted, and why.
 	cutOff := func(gid int64) (bool, string) {
-		if uint64(gid) == r.cluster.self {
+		if uint64(gid) == r.cluster.self() {
 			return false, ""
 		}
 		entity, ok := entities[gid]
@@ -159,7 +159,7 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 
 	if r.cfg.FenceBlocklistsHosts {
 		for _, addr := range slices.Sorted(maps.Keys(done)) {
-			host, ok := hostEntry(addr, r.cluster.addr)
+			host, ok := hostEntry(addr, r.cluster.addr())
 			if !ok {
 				r.log.Warn("not blocklisting the provider's own host", "volume", id, "addr", addr)
 				continue
@@ -258,7 +258,7 @@ func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.Unfenc
 		return l.save(rec)
 	})
 	if err != nil && !errors.Is(err, errNoVolume) {
-		return nil, grpcError(err)
+		return nil, r.grpcError(err)
 	}
 	return &volumeruntimev1alpha1.UnfenceResponse{}, nil
 }

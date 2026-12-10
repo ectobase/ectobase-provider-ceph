@@ -75,7 +75,7 @@ func TestFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ioctx.Destroy()
-	ws, err := rt.cluster.watchers(ioctx)
+	ws, err := rt.cluster.watchers(ioctx.IOContext)
 	if err != nil || len(ws) != 1 {
 		t.Fatalf("watchers before the fence = %v, %v; want the holder's one", ws, err)
 	}
@@ -95,7 +95,7 @@ func TestFence(t *testing.T) {
 	if !slices.Contains(blocklisted(t), ws[0].Addr) {
 		t.Fatalf("the fenced holder's watcher %s is not blocklisted (%v)", ws[0].Addr, blocklisted(t))
 	}
-	if left, _ := rt.cluster.watchers(ioctx); len(left) != 0 {
+	if left, _ := rt.cluster.watchers(ioctx.IOContext); len(left) != 0 {
 		t.Fatalf("the fenced holder still watches the image: %v", left)
 	}
 	if _, err := img.WriteAt(data, 4096); err == nil {
@@ -208,17 +208,17 @@ func TestFenceBlocklistsAWatcherWithoutASession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ioctx.Destroy()
-	waitWatchers(t, rt, ioctx, 1)
+	waitWatchers(t, rt, ioctx.IOContext, 1)
 	_ = qemuIO.Process.Kill()
 	_ = qemuIO.Wait()
 	// Its session closes with the process; its watch lingers.
-	if ws, _ := rt.cluster.watchers(ioctx); len(ws) != 1 {
+	if ws, _ := rt.cluster.watchers(ioctx.IOContext); len(ws) != 1 {
 		t.Fatalf("the killed client's watch is gone already (%v)", ws)
 	}
 	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if ws, err := rt.cluster.watchers(ioctx); err != nil || len(ws) != 0 {
+	if ws, err := rt.cluster.watchers(ioctx.IOContext); err != nil || len(ws) != 0 {
 		t.Fatalf("watchers after the fence: %v, %v; want none", ws, err)
 	}
 }
