@@ -172,8 +172,9 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 	return &volumeruntimev1alpha1.ExpandVolumeResponse{Volume: info}, nil
 }
 
-// DeleteVolume removes a volume nobody holds or has open. It cancels a
-// running import first: an import is not a holder (core spec §4).
+// DeleteVolume removes a volume nobody holds or has open, and everything in
+// its namespace (purge). It cancels a running import first: an import is not
+// a holder (core spec §4).
 func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.DeleteVolumeRequest) (*volumeruntimev1alpha1.DeleteVolumeResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -202,7 +203,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		if len(ws) > 0 {
 			return eristatus.InUse("volume %s is open by %d client(s)", id, len(ws))
 		}
-		if err := removeImage(l.ioctx); err != nil {
+		if err := purge(l.ioctx, r.log); err != nil {
 			return err
 		}
 		// Users that outlived their Unpublish (spec §3: "deletes leftover

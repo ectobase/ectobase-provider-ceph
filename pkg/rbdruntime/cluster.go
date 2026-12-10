@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"syscall"
 
@@ -332,4 +333,76 @@ func imageID(ioctx *rados.IOContext) (string, error) {
 		return "", fmt.Errorf("reading the image's id: %w", err)
 	}
 	return id, nil
+}
+
+// purge empties the volume namespace of ioctx for good: every image, with
+// all its snapshots, every image in the namespace's trash, and then every
+// object left. The attachments' caps (rbdconn.Caps) leave a tenant only
+// snapshots of its image and data objects past its end; the rest is
+// defence in depth. The caller has made sure nobody holds the volume.
+func purge(ioctx *rados.IOContext, log *slog.Logger) error {
+	names, err := rbd.GetImageNames(ioctx)
+	if err != nil && !errors.Is(err, rbd.ErrNotFound) {
+		return fmt.Errorf("listing the images: %w", err)
+	}
+	for _, name := range names {
+		if err := purgeImage(ioctx, name, log); err != nil {
+			return err
+		}
+	}
+	trash, err := rbd.GetTrashList(ioctx)
+	if err != nil && !errors.Is(err, rbd.ErrNotFound) {
+		return fmt.Errorf("listing the trash: %w", err)
+	}
+	for _, ti := range trash {
+		if err := rbd.TrashRemove(ioctx, ti.Id, true); err != nil && !errors.Is(err, rbd.ErrNotFound) {
+			return fmt.Errorf("removing image %s from the trash: %w", ti.Id, err)
+		}
+	}
+	var objects []string
+	if err := ioctx.ListObjects(func(oid string) { objects = append(objects, oid) }); err != nil {
+		return fmt.Errorf("listing the namespace's objects: %w", err)
+	}
+	for _, oid := range objects {
+		if err := ioctx.Delete(oid); err != nil && !errors.Is(err, rados.ErrNotFound) {
+			return fmt.Errorf("removing object %s: %w", oid, err)
+		}
+	}
+	return nil
+}
+
+// purgeImage removes image name and its snapshots. A snapshot librbd
+// cannot remove (one with clones, or a bogus header entry) is logged, and
+// the image's removal then fails.
+func purgeImage(ioctx *rados.IOContext, name string, log *slog.Logger) error {
+	img, err := rbd.OpenImage(ioctx, name, rbd.NoSnapshot)
+	if errors.Is(err, rbd.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("opening image %s: %w", name, err)
+	}
+	snaps, err := img.GetSnapshotNames()
+	if err != nil {
+		_ = img.Close()
+		return fmt.Errorf("listing the snapshots of image %s: %w", name, err)
+	}
+	for _, s := range snaps {
+		snap := img.GetSnapshot(s.Name)
+		if protected, err := snap.IsProtected(); err == nil && protected {
+			if err := snap.Unprotect(); err != nil {
+				log.Warn("unprotecting a snapshot", "image", name, "snapshot", s.Name, "error", err)
+			}
+		}
+		if err := snap.Remove(); err != nil && !errors.Is(err, rbd.ErrNotFound) {
+			log.Warn("removing a snapshot", "image", name, "snapshot", s.Name, "error", err)
+		}
+	}
+	if err := img.Close(); err != nil {
+		return err
+	}
+	if err := rbd.RemoveImage(ioctx, name); err != nil && !errors.Is(err, rbd.ErrNotFound) {
+		return fmt.Errorf("removing image %s: %w", name, err)
+	}
+	return nil
 }

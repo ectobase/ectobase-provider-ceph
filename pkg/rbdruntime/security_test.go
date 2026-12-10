@@ -5,6 +5,7 @@ package rbdruntime
 
 import (
 	"bytes"
+	"context"
 	"syscall"
 	"testing"
 	"time"
@@ -198,4 +199,95 @@ func imageIDOf(t testing.TB, id string) string {
 		t.Fatal(err)
 	}
 	return imageID
+}
+
+// TestDeleteVolumePurgesTheNamespace: whatever the namespace holds, a
+// DeleteVolume of a volume nobody holds removes it all. A tenant can still
+// make snapshots (no cap refuses them: the mon allows unmanaged-snap ops to
+// any write grant on the pool, and the image's header is writable) and data
+// objects past the image's end; anything else (another image, one in the
+// trash, a raw object) would come from elsewhere, and goes too.
+func TestDeleteVolumePurgesTheNamespace(t *testing.T) {
+	c := cephtest.Shared(t)
+	rt := newRuntime(t)
+	id := newVolumeID(t)
+	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = rt.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}) })
+	att, conn := tenant(t, rt, id)
+	ioctx := tenantIOContext(t, conn, id)
+	img, err := rbd.OpenImage(ioctx, ImageName, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := img.WriteAt(bytes.Repeat([]byte{1}, 4096), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"s1", "s2"} {
+		if _, err := img.CreateSnapshot(name); err != nil {
+			t.Fatalf("the tenant's snapshot %s: %v", name, err)
+		}
+		if _, err := img.WriteAt(bytes.Repeat([]byte{2}, 4096), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := img.Close(); err != nil {
+		t.Fatal(err)
+	}
+	imageID := imageIDOf(t, id)
+	if err := ioctx.WriteFull("rbd_data."+imageID+".ffffffffffffffff", []byte("past the end")); err != nil {
+		t.Fatalf("the tenant's data object past the image's end: %v", err)
+	}
+	if err := unpublish(rt, att, id); err != nil {
+		t.Fatal(err)
+	}
+
+	admin := c.Admin(t)
+	aio, err := admin.OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aio.Destroy()
+	aio.SetNamespace(id)
+	opts := rbd.NewRbdImageOptions()
+	defer opts.Destroy()
+	for _, name := range []string{"stray", "trashed"} {
+		if err := rbd.CreateImage(aio, name, 1<<20, opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stray, err := rbd.OpenImage(aio, "stray", rbd.NoSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := stray.CreateSnapshot("protected")
+	if err == nil {
+		err = snap.Protect()
+	}
+	_ = stray.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	trashed := rbd.GetImage(aio, "trashed")
+	if err := trashed.Trash(time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := aio.WriteFull("leftover", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
+		t.Fatalf("DeleteVolume of a namespace full of strays: %v", err)
+	}
+	if ok, err := rt.cluster.namespaceExists(id); err != nil || ok {
+		t.Fatalf("the namespace still exists (%v)", err)
+	}
+	var left []string
+	if err := aio.ListObjects(func(oid string) { left = append(left, oid) }); err != nil {
+		t.Fatal(err)
+	}
+	if len(left) > 0 {
+		t.Fatalf("objects left in the deleted volume's namespace: %v", left)
+	}
 }
