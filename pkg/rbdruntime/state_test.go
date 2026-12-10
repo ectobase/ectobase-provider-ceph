@@ -181,7 +181,7 @@ func TestImagesAndNamespaces(t *testing.T) {
 	if features&imageFeatures != imageFeatures {
 		t.Fatalf("image features %#x lack %#x", features, imageFeatures)
 	}
-	if err := resizeImage(ioctx.IOContext, 32<<20); err != nil {
+	if _, err := resizeImage(ioctx.IOContext, 32<<20); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {

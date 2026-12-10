@@ -91,6 +91,9 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 	importing := false
 	err = r.store.withLock(ctx, id, func(l *locked) error {
 		if rec := l.rec; rec != nil {
+			if rec.Phase == phaseDeleting {
+				return status.Errorf(codes.Unavailable, "volume %s is being deleted; create it again once its DeleteVolume succeeded", id)
+			}
 			if rec.Requested != size {
 				return eristatus.Conflict("volume %s exists with size %d", id, rec.Requested)
 			}
@@ -153,8 +156,12 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 			return status.Errorf(codes.InvalidArgument, "volume %s is %d bytes and cannot shrink to %d", id, rec.Size, size)
 		}
 		if size > rec.Size {
-			if err := resizeImage(l.ioctx, size); err != nil {
+			was, err := resizeImage(l.ioctx, size)
+			if err != nil {
 				return err
+			}
+			if was != rec.Size {
+				r.log.Warn("the image's size differs from its record: a holder resized it", "volume", id, "imageSize", was, "recordSize", rec.Size, "newSize", size)
 			}
 			rec.Size = size
 			if err := l.save(rec); err != nil {
@@ -176,6 +183,14 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 // DeleteVolume removes a volume nobody holds or has open, and everything in
 // its namespace (purge). It cancels a running import first: an import is not
 // a holder (core spec §4).
+//
+// It never holds the record's lock across the purge, and answers within
+// its deadline: the first call revokes every key and marks the volume
+// DELETING under the lock, then purges without it for at most
+// Config.PurgeBudget (less with a closer deadline). A purge cut short is
+// Unavailable, and the next call goes on with it; the call that finishes it
+// drops the record and the namespace. A DELETING volume can be neither
+// published nor created again.
 func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.DeleteVolumeRequest) (*volumeruntimev1alpha1.DeleteVolumeResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -188,7 +203,11 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 	}
 	r.imports.stop(id)
 	err := r.store.withLock(ctx, id, func(l *locked) error {
-		if rec := l.rec; rec != nil && rec.Tracker != nil && len(rec.Tracker.Holders) > 0 {
+		rec := l.rec
+		if rec != nil && rec.Phase == phaseDeleting {
+			return nil
+		}
+		if rec != nil && rec.Tracker != nil && len(rec.Tracker.Holders) > 0 {
 			holders := slices.Sorted(maps.Keys(rec.Tracker.Holders))
 			return eristatus.InUse("volume %s is still published to %s", id, strings.Join(holders, ", "))
 		}
@@ -198,7 +217,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// sessions are provably an import's of this volume. Any other
 		// watcher, even one of the provider's own entity, may be another
 		// provider's live connection, and is never blocklisted.
-		if rec := l.rec; rec != nil && rec.ImportAttempts > 0 {
+		if rec != nil && rec.ImportAttempts > 0 {
 			if _, err := r.cluster.revokeEntity("client."+importUser(id, rec.ImportAttempts), id, r.cfg.BlocklistDuration); err != nil {
 				return err
 			}
@@ -210,25 +229,74 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		if len(ws) > 0 {
 			return eristatus.InUse("volume %s is open by %d client(s)", id, len(ws))
 		}
-		if err := purge(l.ioctx, r.log); err != nil {
-			return err
-		}
 		// Users that outlived their Unpublish (spec §3: "deletes leftover
-		// per-attachment users").
-		if l.rec != nil {
-			for att := range l.rec.Attachments {
+		// per-attachment users"), before the purge: no key then reaches
+		// the namespace.
+		if rec != nil {
+			for att := range rec.Attachments {
 				if _, err := r.cluster.revokeUser(att, id, r.cfg.BlocklistDuration); err != nil {
 					return err
 				}
 			}
 		}
+		if rec == nil {
+			// A namespace without a record (a crash between them): the
+			// record marks the delete all the same.
+			rec = &record{}
+		}
+		rec.Phase, rec.Message, rec.Reason = phaseDeleting, "deleting", ""
+		return l.save(rec)
+	})
+	if errors.Is(err, errNoVolume) {
+		return &volumeruntimev1alpha1.DeleteVolumeResponse{}, nil
+	}
+	if err != nil {
+		return nil, r.grpcError(err)
+	}
+	done, err := r.purgeVolume(ctx, id)
+	if err != nil {
+		return nil, r.grpcError(err)
+	}
+	if !done {
+		return nil, status.Errorf(codes.Unavailable, "volume %s is being deleted: its purge goes on with the next DeleteVolume", id)
+	}
+	err = r.store.withRecordLock(ctx, id, func(l *locked) error {
+		if l.rec != nil && l.rec.Phase != phaseDeleting {
+			return status.Errorf(codes.Aborted, "volume %s changed while it was deleted", id)
+		}
 		return l.drop()
 	})
-	if err != nil && !errors.Is(err, errNoVolume) {
+	if err != nil {
 		return nil, r.grpcError(err)
 	}
 	if err := r.cluster.removeNamespace(id); err != nil {
 		return nil, r.grpcError(err)
 	}
+	r.log.Info("deleted", "volume", id)
 	return &volumeruntimev1alpha1.DeleteVolumeResponse{}, nil
+}
+
+// purgeVolume purges volume id's namespace for at most Config.PurgeBudget,
+// and a quarter less than the time ctx has left, so that the call can
+// answer in time; it reports whether the namespace is empty. It stops when
+// the volume's record is no longer DELETING: another call finished the
+// delete.
+func (r *Runtime) purgeVolume(ctx context.Context, id string) (bool, error) {
+	budget := r.cfg.PurgeBudget
+	if dl, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(dl)*3/4)
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	sys, err := r.cluster.ioctx(systemNamespace)
+	if err != nil {
+		return false, err
+	}
+	defer sys.Destroy()
+	_, oid := recordRef(id)
+	still := func() (bool, error) {
+		rec, _, err := readRecord(sys.IOContext, oid)
+		return rec != nil && rec.Phase == phaseDeleting, err
+	}
+	return r.cluster.purge(ctx, id, still, r.log)
 }

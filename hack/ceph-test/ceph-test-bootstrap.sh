@@ -74,6 +74,10 @@ bluestore_cache_autotune = false
 bluestore_cache_size = 134217728
 osd_op_num_shards = 1
 osd_op_num_threads_per_shard = 2
+# Trim removed snapshots at once (the default sleeps seconds per object on
+# an hdd, as the file-backed device counts): DeleteVolume's tests wait for it.
+osd_snap_trim_sleep = 0
+osd_snap_trim_sleep_hdd = 0
 CONF
 
 ceph=(ceph -c "$CONF" -n client.admin -k "$CEPH_OUT/ceph.client.admin.keyring")

@@ -72,7 +72,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 				return err
 			}
 		}
-		imageID, err := imageID(l.ioctx)
+		imageID, err := r.checkImage(l.ioctx, id, rec)
 		if err != nil {
 			return err
 		}

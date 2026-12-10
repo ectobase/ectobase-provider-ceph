@@ -32,6 +32,9 @@ const (
 // default service ticket lifetime (auth_service_ticket_ttl, 1 h).
 const DefaultBlocklistDuration = 2 * time.Hour
 
+// DefaultPurgeBudget: see Config.PurgeBudget.
+const DefaultPurgeBudget = 20 * time.Second
+
 // Config configures a Runtime.
 type Config struct {
 	// ConfPath is the ceph.conf the provider connects with. Required.
@@ -93,6 +96,11 @@ type Config struct {
 	// MaxConcurrentImports bounds the imports that run at once; more wait,
 	// their volumes PROVISIONING. Default DefaultMaxConcurrentImports.
 	MaxConcurrentImports int
+	// PurgeBudget bounds how long one DeleteVolume purges the volume's
+	// namespace before it answers Unavailable and leaves the rest to the
+	// next call; a call with a closer deadline purges for three quarters of
+	// the time it has left. Default DefaultPurgeBudget.
+	PurgeBudget time.Duration
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -143,6 +151,9 @@ func (c *Config) complete() error {
 	}
 	if c.MaxConcurrentImports <= 0 {
 		c.MaxConcurrentImports = DefaultMaxConcurrentImports
+	}
+	if c.PurgeBudget <= 0 {
+		c.PurgeBudget = DefaultPurgeBudget
 	}
 	if c.LockTimeout <= 0 {
 		c.LockTimeout = DefaultLockTimeout

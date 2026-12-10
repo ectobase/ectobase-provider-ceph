@@ -40,13 +40,16 @@ const (
 	recordVersion = 1
 )
 
-// phase is a volume's import state.
+// phase is a volume's import, or deletion, state.
 type phase string
 
 const (
 	phaseProvisioning phase = "PROVISIONING"
 	phaseReady        phase = "READY"
 	phaseFailed       phase = "FAILED"
+	// phaseDeleting: a DeleteVolume revoked every key and purges the
+	// namespace, perhaps over several calls; the last drops the record.
+	phaseDeleting phase = "DELETING"
 )
 
 // record is a volume's persistent state.
@@ -249,6 +252,12 @@ func (s *store) withLock(ctx context.Context, id string, fn func(*locked) error)
 	if !ok {
 		return errNoVolume
 	}
+	return s.withRecordLock(ctx, id, fn)
+}
+
+// withRecordLock is withLock whether or not the volume's namespace exists:
+// DeleteVolume drops a record whose namespace a purge emptied.
+func (s *store) withRecordLock(ctx context.Context, id string, fn func(*locked) error) error {
 	ioctx, err := s.c.ioctx(id)
 	if err != nil {
 		return err

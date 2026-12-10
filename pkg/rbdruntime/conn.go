@@ -26,6 +26,8 @@ type cluster struct {
 
 	// recovering serializes recover.
 	recovering sync.Mutex
+	// bg counts the work background started; close waits for it.
+	bg sync.WaitGroup
 	// mu guards cur and the sessions' refs.
 	mu  sync.Mutex
 	cur *session
@@ -122,8 +124,27 @@ func (s *session) retire() {
 	}
 }
 
+// background runs fn on an I/O context of its own on namespace ns, in a
+// goroutine: the context, and the connection under it, last until fn
+// returns, whether or not its caller still waits for it. close waits for
+// every fn.
+func (c *cluster) background(ns string, fn func(*rados.IOContext)) error {
+	io, err := c.ioctx(ns)
+	if err != nil {
+		return err
+	}
+	c.bg.Add(1)
+	go func() {
+		defer c.bg.Done()
+		defer io.Destroy()
+		fn(io.IOContext)
+	}()
+	return nil
+}
+
 // close shuts the connection down once its users are done.
 func (c *cluster) close() {
+	c.bg.Wait()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.cur.retired {

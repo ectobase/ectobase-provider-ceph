@@ -234,6 +234,14 @@ func TestDeleteVolumePurgesTheNamespace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	snaps, err := img.GetSnapshotNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snapIDs []uint64
+	for _, s := range snaps {
+		snapIDs = append(snapIDs, s.Id)
+	}
 	if err := img.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -285,13 +293,10 @@ func TestDeleteVolumePurgesTheNamespace(t *testing.T) {
 	if ok, err := rt.cluster.namespaceExists(id); err != nil || ok {
 		t.Fatalf("the namespace still exists (%v)", err)
 	}
-	var left []string
-	if err := aio.ListObjects(func(oid string) { left = append(left, oid) }); err != nil {
-		t.Fatal(err)
-	}
-	if len(left) > 0 {
-		t.Fatalf("objects left in the deleted volume's namespace: %v", left)
-	}
+	expectEmpty(t, aio)
+	// The tenant's writes after its snapshots made clones of the first
+	// data object.
+	expectSnapsRemoved(t, aio, "rbd_data."+imageID+".0000000000000000", snapIDs)
 }
 
 // writer writes one of the image's data objects as a tenant, without
