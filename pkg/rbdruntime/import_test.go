@@ -215,3 +215,104 @@ func readRecordOf(t testing.TB, rt *Runtime, id string) *record {
 	}
 	return rec
 }
+
+// expectRetrying checks that volume id's import ended with a transient
+// failure: still PROVISIONING, the attempt's message naming want.
+func expectRetrying(t testing.TB, rt *Runtime, id, want string) {
+	t.Helper()
+	rec := waitImportEnded(t, rt, id)
+	if rec.Phase != phaseProvisioning || rec.Reason != "" || !strings.Contains(rec.Message, "the next CreateVolume retries it") || !strings.Contains(rec.Message, want) {
+		t.Fatalf("the import ended %s, reason %q, message %q; want a transient failure naming %q", rec.Phase, rec.Reason, rec.Message, want)
+	}
+}
+
+// TestImportFailureStages: what the source is to blame for FAILS the
+// volume; what the provider's side is to blame for keeps it PROVISIONING,
+// and the next CreateVolume retries it.
+func TestImportFailureStages(t *testing.T) {
+	raw := ocitest.Pattern(1<<20, 53)
+	good, err := registry.PushDisk(t.Context(), "disks/stages", raw, "qcow2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	qcow2, err := ocitest.QCOW2(t.Context(), raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("a malformed qcow2 fails", func(t *testing.T) {
+		rt := newRuntime(t)
+		ref := pushLayer(t, "malformed", "qcow2", "", ocitest.Pattern(1<<20, 54), 1<<20)
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), "", "qemu-img info")
+		expectNoScratch(t, rt)
+	})
+	t.Run("a truncated qcow2 fails", func(t *testing.T) {
+		// Its header and tables are intact, so info passes, but its L2
+		// entries point past its end: convert would read zeros.
+		rt := newRuntime(t)
+		ref := pushLayer(t, "truncated", "qcow2", "", qcow2[:len(qcow2)/2], 1<<20)
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), "", "qemu-img check")
+		expectNoScratch(t, rt)
+	})
+	t.Run("a qcow2 of another size than annotated fails", func(t *testing.T) {
+		rt := newRuntime(t)
+		ref := pushLayer(t, "mismatch", "qcow2", "", qcow2, 2<<20)
+		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), "", "its annotation says 2097152")
+		expectNoScratch(t, rt)
+	})
+	for name, qemuImg := range map[string]string{
+		"a missing qemu-img": filepath.Join(t.TempDir(), "no-qemu-img"),
+		"a failing convert":  qemuImgWrapper(t, `[ "$1" = convert ] && { echo convert broke >&2; exit 1; }`),
+	} {
+		t.Run(name+" is retried", func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.QemuImg = qemuImg
+			rt := newRuntimeWith(t, cfg)
+			id := newVolumeID(t)
+			req := createReq(id, 16<<20, ociSourceOf(good.Reference))
+			if _, err := rt.CreateVolume(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			expectRetrying(t, rt, id, "qemu-img")
+			expectNoScratch(t, rt)
+			rt.Close()
+
+			// The next CreateVolume, here with a working qemu-img, retries it.
+			fixed := newRuntime(t)
+			deleteLater(t, fixed, id)
+			if info := settle(t, fixed, req); info.GetState() != ready {
+				t.Fatalf("the retried import ended %v %q", info.GetState(), info.GetMessage())
+			}
+			if got := readImage(t, id, len(raw)); !bytes.Equal(got, raw) {
+				t.Fatal("the retried import wrote other bytes")
+			}
+		})
+	}
+}
+
+// TestQemuImgEnvironment: qemu-img gets PATH only, so CEPH_ARGS,
+// CEPH_KEYRING and the like cannot redirect it (Decision 5).
+func TestQemuImgEnvironment(t *testing.T) {
+	t.Setenv("CEPH_ARGS", "--keyring=/nonexistent")
+	t.Setenv("ECTOBASE_TEST_SENTINEL", "1")
+	out := t.TempDir()
+	cfg := testConfig(t)
+	cfg.QemuImg = qemuImgWrapper(t, `tr '\0' '\n' < /proc/$$/environ > "`+out+`/env-$1"`)
+	rt := newRuntimeWith(t, cfg)
+	f, err := registry.PushDisk(t.Context(), "disks/env", ocitest.Pattern(1<<20, 55), "qcow2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info := importOutcome(t, rt, newVolumeID(t), 16<<20, f.Reference); info.GetState() != ready {
+		t.Fatalf("the import ended %v %q", info.GetState(), info.GetMessage())
+	}
+	for _, step := range []string{"info", "convert"} {
+		b, err := os.ReadFile(filepath.Join(out, "env-"+step))
+		if err != nil {
+			t.Fatalf("qemu-img %s did not run: %v", step, err)
+		}
+		if env := strings.Fields(string(b)); len(env) != 1 || env[0] != "PATH="+os.Getenv("PATH") {
+			t.Fatalf("qemu-img %s ran with the environment %q, want PATH only", step, env)
+		}
+	}
+}

@@ -281,7 +281,9 @@ func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, v
 		"conf=" + qemuOpt(r.importConf),
 	}, ",")
 	if _, err := r.qemuImg(ctx, convertCPU(size), convertAS, "convert", "-n", "--target-is-zero", src, "--target-image-opts", target); err != nil {
-		return sourceErr(err)
+		// The disk passed inspection: a failure here is the provider's or
+		// Ceph's, and the next attempt may succeed.
+		return err
 	}
 	return nil
 }
@@ -318,11 +320,12 @@ type qcow2Info struct {
 
 // inspectQCOW2 asks qemu-img for the qcow2's virtual size, and refuses a
 // disk that is not a self-contained qcow2: one with a backing file, an
-// external data file, encryption, or marked corrupt.
+// external data file, encryption, marked corrupt, or with metadata that
+// qemu-img check finds corrupt.
 func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
 	out, err := r.qemuImg(ctx, inspectCPU, inspectAS, "info", "--output=json", src)
 	if err != nil {
-		return 0, sourceErr(err)
+		return 0, inspectErr(err)
 	}
 	var info qcow2Info
 	if err := json.Unmarshal(out, &info); err != nil {
@@ -345,12 +348,23 @@ func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
 	case info.VirtualSize <= 0:
 		return 0, sourceErr(fmt.Errorf("the qcow2 disk has virtual size %d", info.VirtualSize))
 	}
+	// check reads all the metadata: a disk whose tables point past its end
+	// or overlap would otherwise convert, silently, to zeros. Exit status 3
+	// is leaked clusters only, which is harmless.
+	if _, err := r.qemuImg(ctx, inspectCPU, inspectAS, "check", "--output=json", src); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 3 {
+			return 0, inspectErr(err)
+		}
+	}
 	return info.VirtualSize, nil
 }
 
 // qemuImg runs qemu-img with args under prlimit with the CPU-time and
 // address-space limits, without core dumps, and with the minimal
-// environment. It returns qemu-img's output.
+// environment. It returns qemu-img's output. An error is a *cannotRunError
+// when qemu-img (or prlimit) could not be started at all, a
+// *qemuImgFailedError when it ran and failed.
 func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, args ...string) ([]byte, error) {
 	argv := append([]string{
 		fmt.Sprintf("--cpu=%d", int64(cpu/time.Second)),
@@ -363,8 +377,46 @@ func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, args
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("qemu-img %s: %w: %s", args[0], err, bytes.TrimSpace(stderr.Bytes()))
+	var exit *exec.ExitError
+	switch {
+	case err == nil:
+		return out, nil
+	case !errors.As(err, &exit):
+		return nil, &cannotRunError{fmt.Errorf("running qemu-img %s: %w", args[0], err)}
+	case exit.ExitCode() == 126 || exit.ExitCode() == 127:
+		// prlimit could not exec qemu-img.
+		return nil, &cannotRunError{fmt.Errorf("running qemu-img %s: %w: %s", args[0], err, firstLine(stderr.Bytes()))}
+	default:
+		return nil, fmt.Errorf("qemu-img %s: %w: %s", args[0], err, firstLine(stderr.Bytes()))
 	}
-	return out, nil
+}
+
+// cannotRunError: qemu-img could not be started, e.g. a missing binary.
+// It is the provider's problem, not the source's.
+type cannotRunError struct{ err error }
+
+func (e *cannotRunError) Error() string { return e.err.Error() }
+func (e *cannotRunError) Unwrap() error { return e.err }
+
+// inspectErr classifies a failed inspection: the source's fault, unless
+// qemu-img could not run.
+func inspectErr(err error) error {
+	var cr *cannotRunError
+	if errors.As(err, &cr) {
+		return err
+	}
+	return sourceErr(err)
+}
+
+// firstLine is the first line of qemu-img's stderr, at most 512 bytes: it
+// goes into the volume's message.
+func firstLine(b []byte) string {
+	b = bytes.TrimSpace(b)
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		b = b[:i]
+	}
+	if len(b) > 512 {
+		b = b[:512]
+	}
+	return string(b)
 }
