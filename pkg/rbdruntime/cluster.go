@@ -291,59 +291,132 @@ type monSession struct {
 	Addrs []string
 }
 
-// sessions returns every client session of every monitor (spec §3 Fence).
+// sessions returns the client sessions of the monitors in quorum (spec §3
+// Fence, §10). A monitor out of quorum (down, or cut off) serves no
+// client: its clients hunt for one in quorum, and their sessions move
+// there. So a monitor down fails no revocation. A monitor in quorum that
+// does not answer (it went down, and the others have not noticed yet: an
+// election takes them seconds) is asked again, the quorum read anew each
+// time, until it answers or leaves the quorum, for at most quorumSettle;
+// then the call fails: a monitor the provider cannot reach may still serve
+// clients.
+//
+// A partial answer is safe because revocation is additive and repeated:
+// revokeEntity reads the sessions before and after it deletes the user,
+// and Fence blocklists a watcher or lock owner without a session in either
+// answer (fence). A client between monitors at both reads, without a
+// watch or lock, is missed, as is any client without a session (§10).
 func (c *cluster) sessions() ([]monSession, error) {
-	out, err := c.mon(map[string]any{"prefix": "mon dump", "format": "json"})
+	quorum, err := c.quorum()
 	if err != nil {
 		return nil, err
 	}
-	var dump struct {
-		Mons []struct {
-			Name string `json:"name"`
-		} `json:"mons"`
+	var all []monSession
+	failed := map[string]error{}
+	for _, m := range quorum {
+		ss, err := c.monSessions(m)
+		if err != nil {
+			failed[m] = err
+			continue
+		}
+		all = append(all, ss...)
 	}
-	if err := json.Unmarshal(out, &dump); err != nil {
-		return nil, fmt.Errorf("decoding mon dump: %w", err)
+	if len(failed) == 0 {
+		return all, nil
+	}
+	deadline := time.Now().Add(quorumSettle)
+	for len(failed) > 0 {
+		if quorum, err = c.quorum(); err != nil {
+			return nil, err
+		}
+		for _, m := range slices.Sorted(maps.Keys(failed)) {
+			if !slices.Contains(quorum, m) {
+				c.log.Warn("a monitor left the quorum while its sessions were read; its clients move to the others", "mon", m, "error", failed[m])
+				delete(failed, m)
+				continue
+			}
+			ss, err := c.monSessions(m)
+			if err != nil {
+				if time.Now().After(deadline) {
+					return nil, err
+				}
+				failed[m] = err
+				continue
+			}
+			delete(failed, m)
+			all = append(all, ss...)
+		}
+		if len(failed) > 0 {
+			time.Sleep(time.Second)
+		}
+	}
+	return all, nil
+}
+
+// quorumSettle bounds how long sessions waits for a monitor in quorum that
+// does not answer to answer or leave the quorum.
+const quorumSettle = time.Minute
+
+// quorum returns the names of the monitors in quorum.
+func (c *cluster) quorum() ([]string, error) {
+	out, err := c.mon(map[string]any{"prefix": "quorum_status", "format": "json"})
+	if err != nil {
+		return nil, err
+	}
+	var qs struct {
+		Names []string `json:"quorum_names"`
+	}
+	if err := json.Unmarshal(out, &qs); err != nil {
+		return nil, fmt.Errorf("decoding quorum_status: %w", err)
+	}
+	if len(qs.Names) == 0 {
+		return nil, errors.New("quorum_status names no monitor in quorum")
+	}
+	return qs.Names, nil
+}
+
+// monSessions returns the client sessions of monitor name.
+func (c *cluster) monSessions(name string) ([]monSession, error) {
+	if c.monSessionsHook != nil {
+		return c.monSessionsHook(name)
 	}
 	cmd, err := json.Marshal(map[string]any{"prefix": "sessions", "format": "json"})
 	if err != nil {
 		return nil, err
 	}
+	var out []byte
+	var info string
+	err = c.withConn(func(conn *rados.Conn) error {
+		var err error
+		out, info, err = conn.MonCommandTarget(name, [][]byte{cmd})
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sessions of mon.%s: %w (%s)", name, err, strings.TrimSpace(info))
+	}
+	var sessions []struct {
+		EntityName string `json:"entity_name"`
+		GlobalID   int64  `json:"global_id"`
+		Addrs      struct {
+			Vec []struct {
+				Addr  string `json:"addr"`
+				Nonce uint64 `json:"nonce"`
+			} `json:"addrvec"`
+		} `json:"addrs"`
+	}
+	if err := json.Unmarshal(out, &sessions); err != nil {
+		return nil, fmt.Errorf("decoding the sessions of mon.%s: %w", name, err)
+	}
 	var all []monSession
-	for _, m := range dump.Mons {
-		var out []byte
-		var info string
-		err := c.withConn(func(conn *rados.Conn) error {
-			var err error
-			out, info, err = conn.MonCommandTarget(m.Name, [][]byte{cmd})
-			return err
-		})
-		if err != nil {
-			return nil, fmt.Errorf("sessions of mon.%s: %w (%s)", m.Name, err, strings.TrimSpace(info))
+	for _, s := range sessions {
+		if s.GlobalID == 0 || s.EntityName == "" {
+			continue
 		}
-		var sessions []struct {
-			EntityName string `json:"entity_name"`
-			GlobalID   int64  `json:"global_id"`
-			Addrs      struct {
-				Vec []struct {
-					Addr  string `json:"addr"`
-					Nonce uint64 `json:"nonce"`
-				} `json:"addrvec"`
-			} `json:"addrs"`
+		ms := monSession{Entity: s.EntityName, GID: s.GlobalID}
+		for _, a := range s.Addrs.Vec {
+			ms.Addrs = append(ms.Addrs, fmt.Sprintf("%s/%d", a.Addr, a.Nonce))
 		}
-		if err := json.Unmarshal(out, &sessions); err != nil {
-			return nil, fmt.Errorf("decoding the sessions of mon.%s: %w", m.Name, err)
-		}
-		for _, s := range sessions {
-			if s.GlobalID == 0 || s.EntityName == "" {
-				continue
-			}
-			ms := monSession{Entity: s.EntityName, GID: s.GlobalID}
-			for _, a := range s.Addrs.Vec {
-				ms.Addrs = append(ms.Addrs, fmt.Sprintf("%s/%d", a.Addr, a.Nonce))
-			}
-			all = append(all, ms)
-		}
+		all = append(all, ms)
 	}
 	return all, nil
 }

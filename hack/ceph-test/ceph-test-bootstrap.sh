@@ -1,8 +1,8 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# ceph-test-bootstrap: a single-node Ceph cluster for tests. One mon, one mgr
-# and one OSD on a file-backed BlueStore device, and one replicated pool of
+# ceph-test-bootstrap: a single-node Ceph cluster for tests. One mon (or one
+# per port in $MON_PORTS: a, b, c, ...), one mgr and one OSD on a file-backed BlueStore device, and one replicated pool of
 # size 1 with the rbd application. It writes ceph.conf and the admin keyring
 # to $CEPH_OUT, then $CEPH_OUT/ready, and runs until a daemon exits.
 # Wrapped by writeShellApplication (flake.nix): bash, errexit, nounset,
@@ -12,15 +12,24 @@
 : "${CEPH_DATA:=/var/lib/ceph}"    # must support O_DIRECT: not tmpfs
 : "${MON_IP:=127.0.0.1}"
 : "${MON_PORT:=3300}"              # msgr2 only
+: "${MON_PORTS:=$MON_PORT}"         # one mon per port; a quorum needs most
 : "${CEPH_POOL:=rbd}"
 : "${OSD_SIZE_BYTES:=8589934592}"  # 8 GiB, a sparse file
 
 CONF="$CEPH_DATA/ceph.conf"
 FSID="$(cat /proc/sys/kernel/random/uuid)"
-MON_ADDR="[v2:$MON_IP:$MON_PORT]"
+# The mons: names a, b, c, ... and their addresses.
+letters=(a b c d e f g)
+MON_NAMES=()
+MON_ADDRS=()
+for port in $MON_PORTS; do
+  MON_NAMES+=("${letters[${#MON_NAMES[@]}]}")
+  MON_ADDRS+=("[v2:$MON_IP:$port]")
+done
+MON_ADDR="$(IFS=,; echo "${MON_ADDRS[*]}")"
 
 rm -rf "$CEPH_DATA"/{mon,mgr,osd,run,log,tmp}
-mkdir -p "$CEPH_DATA"/{mon/ceph-a,mgr/ceph-x,osd/ceph-0,run,log,tmp} "$CEPH_OUT"
+mkdir -p "$CEPH_DATA"/{mon,mgr/ceph-x,osd/ceph-0,run,log,tmp} "$CEPH_OUT"
 rm -f "$CEPH_OUT/ready"
 
 # bluestore_block_path stays unset: mkfs symlinks $osd_data/block to it, so
@@ -30,7 +39,7 @@ cat >"$CONF" <<CONF
 [global]
 fsid = $FSID
 mon_host = $MON_ADDR
-mon_initial_members = a
+mon_initial_members = $(IFS=,; echo "${MON_NAMES[*]}")
 auth_cluster_required = cephx
 auth_service_required = cephx
 auth_client_required = cephx
@@ -88,14 +97,25 @@ ceph-authtool --create-keyring "$CEPH_OUT/ceph.client.admin.keyring" --gen-key -
   --cap mon 'allow *' --cap osd 'allow *' --cap mgr 'allow *' --cap mds 'allow *' >/dev/null
 ceph-authtool "$CEPH_DATA/tmp/mon.keyring" --import-keyring "$CEPH_OUT/ceph.client.admin.keyring" >/dev/null
 
-# mon.a
-monmaptool --create --fsid "$FSID" --addv a "$MON_ADDR" "$CEPH_DATA/tmp/monmap" >/dev/null
-ceph-mon -c "$CONF" --mkfs -i a --monmap "$CEPH_DATA/tmp/monmap" --keyring "$CEPH_DATA/tmp/mon.keyring"
-cp "$CEPH_DATA/tmp/mon.keyring" "$CEPH_DATA/mon/ceph-a/keyring"
-ceph-mon -c "$CONF" -i a -f &
-pids=($!)
+# The mons. Only mon.a ends the cluster when it exits: a test may stop the
+# others ($CEPH_OUT/mon.<name>.pid holds each mon's pid).
+monmap=(monmaptool --create --fsid "$FSID")
+for i in "${!MON_NAMES[@]}"; do
+  monmap+=(--addv "${MON_NAMES[$i]}" "${MON_ADDRS[$i]}")
+done
+"${monmap[@]}" "$CEPH_DATA/tmp/monmap" >/dev/null
+pids=()
+for i in "${!MON_NAMES[@]}"; do
+  name="${MON_NAMES[$i]}"
+  mkdir -p "$CEPH_DATA/mon/ceph-$name"
+  ceph-mon -c "$CONF" --mkfs -i "$name" --monmap "$CEPH_DATA/tmp/monmap" --keyring "$CEPH_DATA/tmp/mon.keyring"
+  cp "$CEPH_DATA/tmp/mon.keyring" "$CEPH_DATA/mon/ceph-$name/keyring"
+  ceph-mon -c "$CONF" -i "$name" --public-addrv "${MON_ADDRS[$i]}" -f &
+  echo $! >"$CEPH_OUT/mon.$name.pid"
+  if [ "$i" = 0 ]; then pids+=($!); fi
+done
 
-# Wait for the mon to answer.
+# Wait for the mons to answer: a quorum.
 for _ in $(seq 60); do
   "${ceph[@]}" --connect-timeout 2 mon stat >/dev/null 2>&1 && break
   sleep 1

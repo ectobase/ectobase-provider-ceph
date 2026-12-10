@@ -31,6 +31,10 @@ type cluster struct {
 	// mu guards cur and the sessions' refs.
 	mu  sync.Mutex
 	cur *session
+
+	// monSessionsHook, a test hook, answers monSessions in place of the
+	// monitors.
+	monSessionsHook func(name string) ([]monSession, error)
 }
 
 // session is one librados client.

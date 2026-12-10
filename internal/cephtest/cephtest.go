@@ -87,8 +87,18 @@ func Shared(t testing.TB) *Cluster {
 	return shared
 }
 
-// Start starts a cluster and waits until it is healthy.
-func Start(ctx context.Context) (*Cluster, error) {
+// Options configure StartWith.
+type Options struct {
+	// Mons is the number of monitors, named a, b, c, ...; default 1. Only
+	// mon.a must stay up: StopMon stops the others.
+	Mons int
+}
+
+// Start starts a cluster with one monitor and waits until it is healthy.
+func Start(ctx context.Context) (*Cluster, error) { return StartWith(ctx, Options{}) }
+
+// StartWith starts a cluster as o says and waits until it is healthy.
+func StartWith(ctx context.Context, o Options) (*Cluster, error) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, fmt.Errorf("cephtest: docker is required: %w", err)
 	}
@@ -99,9 +109,13 @@ func Start(ctx context.Context) (*Cluster, error) {
 	if out, err := exec.CommandContext(ctx, "docker", "image", "inspect", "--format", "{{.Id}}", image).CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("cephtest: image %s is not loaded; run `nix develop -c make image`: %s", image, bytes.TrimSpace(out))
 	}
-	port, err := freePort()
-	if err != nil {
-		return nil, err
+	ports := make([]string, max(o.Mons, 1))
+	for i := range ports {
+		port, err := freePort()
+		if err != nil {
+			return nil, err
+		}
+		ports[i] = strconv.Itoa(port)
 	}
 	dir, err := os.MkdirTemp("", "cephtest-")
 	if err != nil {
@@ -112,10 +126,10 @@ func Start(ctx context.Context) (*Cluster, error) {
 		ConfPath:    filepath.Join(dir, "ceph.conf"),
 		KeyringPath: filepath.Join(dir, "ceph.client.admin.keyring"),
 		Pool:        Pool,
-		container:   fmt.Sprintf("ectobase-cephtest-%d-%d", os.Getpid(), port),
+		container:   fmt.Sprintf("ectobase-cephtest-%d-%s", os.Getpid(), ports[0]),
 	}
 	args := []string{"run", "-d", "--rm", "--name", c.container, "--network", "host",
-		"-e", "MON_PORT=" + strconv.Itoa(port), "-e", "CEPH_POOL=" + Pool,
+		"-e", "MON_PORTS=" + strings.Join(ports, " "), "-e", "CEPH_POOL=" + Pool,
 		"-v", dir + ":/out", image}
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
 		_ = os.RemoveAll(dir)
@@ -279,4 +293,17 @@ func sleep(ctx context.Context, d time.Duration) error {
 	case <-time.After(d):
 		return nil
 	}
+}
+
+// StopMon kills monitor name (b, c, ...; not a, whose exit ends the
+// cluster), as a crash would.
+func (c *Cluster) StopMon(name string) error {
+	if name == "a" || strings.ContainsAny(name, "/ .") {
+		return fmt.Errorf("cephtest: cannot stop mon.%s", name)
+	}
+	out, err := exec.Command("docker", "exec", c.container, "bash", "-c", "kill -9 $(cat /out/mon."+name+".pid)").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("cephtest: stopping mon.%s: %w: %s", name, err, bytes.TrimSpace(out))
+	}
+	return nil
 }
