@@ -58,15 +58,16 @@ func TestCloseWaitsForInFlightCalls(t *testing.T) {
 	}
 	// Another client holds the record's lock: an ExpandVolume waits for it.
 	other, _ := testStore(t)
-	ioctx, err := other.ioctx(id)
+	ns, oid := recordRef(id)
+	ioctx, err := other.ioctx(ns)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ret, err := ioctx.LockExclusive(stateObject, lockName, "someone-else", "test", 20*time.Second, nil); err != nil || ret != 0 {
+	if ret, err := ioctx.LockExclusive(oid, lockName, "someone-else", "test", 20*time.Second, nil); err != nil || ret != 0 {
 		t.Fatalf("LockExclusive = %d, %v", ret, err)
 	}
 	t.Cleanup(func() {
-		_, _ = ioctx.Unlock(stateObject, lockName, "someone-else")
+		_, _ = ioctx.Unlock(oid, lockName, "someone-else")
 		ioctx.Destroy()
 	})
 	done := make(chan error, 1)

@@ -126,12 +126,13 @@ func TestWithLockSerializesUpdates(t *testing.T) {
 func TestWithLockWaitsForAnotherHolder(t *testing.T) {
 	c, s := testStore(t)
 	id := newNamespace(t, c, s)
-	ioctx, err := c.ioctx(id)
+	ns, oid := recordRef(id)
+	ioctx, err := c.ioctx(ns)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ioctx.Destroy()
-	ret, err := ioctx.LockExclusive(stateObject, lockName, "someone-else", "test", 20*time.Second, nil)
+	ret, err := ioctx.LockExclusive(oid, lockName, "someone-else", "test", 20*time.Second, nil)
 	if err != nil || ret != 0 {
 		t.Fatalf("LockExclusive = %d, %v", ret, err)
 	}
@@ -143,7 +144,7 @@ func TestWithLockWaitsForAnotherHolder(t *testing.T) {
 		t.Fatalf("withLock while another cookie holds the lock = %v (fn called: %v), want Unavailable", err, called)
 	}
 
-	if _, err := ioctx.Unlock(stateObject, lockName, "someone-else"); err != nil {
+	if _, err := ioctx.Unlock(oid, lockName, "someone-else"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.withLock(t.Context(), id, func(*locked) error { return nil }); err != nil {
@@ -244,16 +245,17 @@ func TestSaveRefusesAfterTheLockWasLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := a.withLock(t.Context(), id, func(l *locked) error {
-		ioctx, err := cb.ioctx(id)
+		ns, oid := recordRef(id)
+		ioctx, err := cb.ioctx(ns)
 		if err != nil {
 			return err
 		}
 		defer ioctx.Destroy()
-		info, err := ioctx.ListLockers(stateObject, lockName)
+		info, err := ioctx.ListLockers(oid, lockName)
 		if err != nil || info.NumLockers != 1 {
 			return fmt.Errorf("listing the lockers: %v, %v", info, err)
 		}
-		if _, err := ioctx.BreakLock(stateObject, lockName, info.Clients[0], info.Cookies[0]); err != nil {
+		if _, err := ioctx.BreakLock(oid, lockName, info.Clients[0], info.Cookies[0]); err != nil {
 			return err
 		}
 		if err := b.withLock(t.Context(), id, func(l *locked) error {
@@ -280,12 +282,13 @@ func TestSaveRefusesAfterTheLockWasLost(t *testing.T) {
 func TestReadRecordRefusesAnotherVersion(t *testing.T) {
 	c, s := testStore(t)
 	id := newNamespace(t, c, s)
-	ioctx, err := c.ioctx(id)
+	ns, oid := recordRef(id)
+	ioctx, err := c.ioctx(ns)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ioctx.Destroy()
-	if err := ioctx.WriteFull(stateObject, []byte(`{"version":2,"requested":1,"size":1,"phase":"READY"}`)); err != nil {
+	if err := ioctx.WriteFull(oid, []byte(`{"version":2,"requested":1,"size":1,"phase":"READY"}`)); err != nil {
 		t.Fatal(err)
 	}
 	called := false
@@ -294,7 +297,7 @@ func TestReadRecordRefusesAnotherVersion(t *testing.T) {
 		t.Fatalf("withLock of a version 2 record = %v (fn called: %v), want an error", err, called)
 	}
 	// Clean up the record by hand: the store cannot read it.
-	if err := ioctx.Delete(stateObject); err != nil {
+	if err := ioctx.Delete(oid); err != nil {
 		t.Fatal(err)
 	}
 }

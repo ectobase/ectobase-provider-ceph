@@ -22,11 +22,16 @@ import (
 )
 
 const (
-	// stateObject is the RADOS object, in each volume's namespace, holding
-	// the volume's record.
-	stateObject = "ectobase.state"
-	// lockName is the cls_lock on stateObject.
-	lockName = "ectobase.state"
+	// systemNamespace is the RADOS namespace, in the pool, of the volumes'
+	// records: the provider's alone. An attachment's caps name its volume's
+	// namespace only, so no tenant key reaches a record or its lock. It is no
+	// valid volume id (those start with a letter or a digit), so no volume's
+	// namespace is ever this one, nor purged as one.
+	systemNamespace = "_ectobase-system"
+	// recordPrefix names a volume's record object: recordPrefix + id.
+	recordPrefix = "volume."
+	// lockName is the cls_lock on a record object.
+	lockName = "ectobase.record"
 	// lockDuration bounds how long a crashed holder blocks the record.
 	lockDuration = 30 * time.Second
 	// lockRetry is how often a busy lock is tried again.
@@ -134,7 +139,11 @@ type store struct {
 // wrote, so a write by anyone in between fails it instead of being
 // overwritten.
 type locked struct {
+	// ioctx is on the volume's namespace, for its image.
 	ioctx *rados.IOContext
+	// sys and oid are the record object: sys is on systemNamespace.
+	sys *rados.IOContext
+	oid string
 	// rec is nil when the volume has no record.
 	rec     *record
 	dropped bool
@@ -183,13 +192,13 @@ func (l *locked) operate(what string, add func(*rados.WriteOp)) error {
 	defer op.Release()
 	op.AssertVersion(l.ver)
 	add(op)
-	if err := op.Operate(l.ioctx, stateObject, rados.OperationNoFlag); err != nil {
+	if err := op.Operate(l.sys, l.oid, rados.OperationNoFlag); err != nil {
 		if e := errno(err); e == int(syscall.ERANGE) || e == int(syscall.EOVERFLOW) {
 			return errRecordChanged
 		}
 		return fmt.Errorf("%s the volume record: %w", what, err)
 	}
-	v, err := l.ioctx.GetLastVersion()
+	v, err := l.sys.GetLastVersion()
 	if err != nil {
 		return err
 	}
@@ -204,7 +213,7 @@ func (l *locked) renew(ioctx *rados.IOContext, cookie string, duration time.Dura
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	flags := byte(lockFlagMustRenew)
-	ret, err := ioctx.LockExclusive(stateObject, lockName, cookie, lockDesc, duration, &flags)
+	ret, err := ioctx.LockExclusive(l.oid, lockName, cookie, lockDesc, duration, &flags)
 	if err != nil || ret != 0 {
 		return
 	}
@@ -236,24 +245,30 @@ func (s *store) withLock(ctx context.Context, id string, fn func(*locked) error)
 		return err
 	}
 	defer ioctx.Destroy()
+	sys, err := s.c.ioctx(systemNamespace)
+	if err != nil {
+		return err
+	}
+	defer sys.Destroy()
+	_, oid := recordRef(id)
 	duration := s.duration
 	if duration <= 0 {
 		duration = lockDuration
 	}
 	cookie := newCookie()
-	if err := s.lock(ctx, ioctx, cookie, duration); err != nil {
+	if err := s.lock(ctx, sys, oid, cookie, duration); err != nil {
 		return err
 	}
-	l := &locked{ioctx: ioctx}
+	l := &locked{ioctx: ioctx, sys: sys, oid: oid}
 	defer func() {
 		if !l.dropped {
-			_, _ = ioctx.Unlock(stateObject, lockName, cookie)
+			_, _ = sys.Unlock(oid, lockName, cookie)
 		}
 	}()
-	if l.rec, l.ver, err = readRecord(ioctx); err != nil {
+	if l.rec, l.ver, err = readRecord(sys, oid); err != nil {
 		return err
 	}
-	stop, err := s.keepRenewing(l, id, cookie, duration)
+	stop, err := s.keepRenewing(l, cookie, duration)
 	if err != nil {
 		return err
 	}
@@ -263,8 +278,8 @@ func (s *store) withLock(ctx context.Context, id string, fn func(*locked) error)
 
 // keepRenewing renews l's lock every third of its duration, on its own I/O
 // context, until stop.
-func (s *store) keepRenewing(l *locked, id, cookie string, duration time.Duration) (stop func(), err error) {
-	ioctx, err := s.c.ioctx(id)
+func (s *store) keepRenewing(l *locked, cookie string, duration time.Duration) (stop func(), err error) {
+	ioctx, err := s.c.ioctx(systemNamespace)
 	if err != nil {
 		return nil, err
 	}
@@ -289,13 +304,13 @@ func (s *store) keepRenewing(l *locked, id, cookie string, duration time.Duratio
 	}, nil
 }
 
-func (s *store) lock(ctx context.Context, ioctx *rados.IOContext, cookie string, duration time.Duration) error {
+func (s *store) lock(ctx context.Context, ioctx *rados.IOContext, oid, cookie string, duration time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	for {
 		// 0: taken. -EBUSY: another cookie holds it (go-ceph returns it with
-		// a nil error). Taking it creates stateObject if needed.
-		ret, err := ioctx.LockExclusive(stateObject, lockName, cookie, lockDesc, duration, nil)
+		// a nil error). Taking it creates the object if needed.
+		ret, err := ioctx.LockExclusive(oid, lockName, cookie, lockDesc, duration, nil)
 		if err != nil {
 			return fmt.Errorf("locking the volume record: %w", err)
 		}
@@ -310,10 +325,10 @@ func (s *store) lock(ctx context.Context, ioctx *rados.IOContext, cookie string,
 	}
 }
 
-// readRecord reads the record and the object's version; an empty or
+// readRecord reads the record object oid and its version; an empty or
 // missing object is no record.
-func readRecord(ioctx *rados.IOContext) (*record, uint64, error) {
-	st, err := ioctx.Stat(stateObject)
+func readRecord(ioctx *rados.IOContext, oid string) (*record, uint64, error) {
+	st, err := ioctx.Stat(oid)
 	if errors.Is(err, rados.ErrNotFound) {
 		return nil, 0, nil
 	}
@@ -322,7 +337,7 @@ func readRecord(ioctx *rados.IOContext) (*record, uint64, error) {
 	}
 	// A read, even of an empty object, reports the version.
 	buf := make([]byte, max(st.Size, 1))
-	n, err := ioctx.Read(stateObject, buf, 0)
+	n, err := ioctx.Read(oid, buf, 0)
 	if err != nil {
 		return nil, 0, fmt.Errorf("reading the volume record: %w", err)
 	}
@@ -348,3 +363,6 @@ func newCookie() string {
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
+
+// recordRef is where volume id's record lives: its namespace and object.
+func recordRef(id string) (ns, oid string) { return systemNamespace, recordPrefix + id }
