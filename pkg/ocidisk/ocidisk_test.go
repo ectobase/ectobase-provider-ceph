@@ -5,6 +5,7 @@ package ocidisk_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"oras.land/oras-go/v2/content"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/ocidisk"
@@ -331,5 +334,31 @@ func TestOpenStalls(t *testing.T) {
 	}
 	if !errors.Is(err, ocidisk.ErrStalled) || time.Since(start) > 5*time.Second {
 		t.Fatalf("Open from a registry that sends nothing = %v after %v, want ErrStalled after 300ms", err, time.Since(start))
+	}
+}
+
+// TestOpenReportsACutLayer: a compressed layer whose response ends early
+// with the stream complete except its trailer reads to an error that no
+// consumer can take for the end of the disk: not io.EOF, not
+// io.ErrUnexpectedEOF (what io.ReadFull returns for a short final read).
+func TestOpenReportsACutLayer(t *testing.T) {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, _ = w.Write(ocitest.Pattern(1<<20, 9))
+	_ = w.Close()
+	layer := buf.Bytes()
+	p, err := registry.Push(t.Context(), ocitest.Artifact{
+		Repository: "disks/cut", Tag: "1",
+		LayerMediaType: ocitest.ArtifactType + ".raw+gzip", Layer: layer, VirtualSize: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dgst := content.NewDescriptorFromBytes("", layer).Digest.String()
+	registry.ServeBlob(dgst, layer[:len(layer)-8], len(layer))
+	defer registry.ServeBlob(dgst, nil, 0)
+	_, err = readDisk(t, p.Reference)
+	if err == nil || errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("reading a layer cut before its gzip trailer = %v, want an error other than io.ErrUnexpectedEOF", err)
 	}
 }

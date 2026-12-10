@@ -347,6 +347,12 @@ type diskReader struct {
 
 func (d *diskReader) Read(p []byte) (int, error) {
 	n, err := d.r.Read(p)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		// A layer cut short, or a compressed stream ending early: an error,
+		// never to be taken for the end of the disk (io.ReadFull reports a
+		// short final read the same way), which would skip the digest check.
+		return n, fmt.Errorf("the layer ends early: %v", err)
+	}
 	if errors.Is(err, io.EOF) && !d.verified {
 		d.verified = true
 		// The decompressor may stop before the layer's end: drain it, then

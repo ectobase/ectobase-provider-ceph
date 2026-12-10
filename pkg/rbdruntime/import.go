@@ -220,7 +220,7 @@ func writeRaw(ioctx *rados.IOContext, disk io.Reader, virtualSize int64) error {
 	buf := make([]byte, writeChunk)
 	var off int64
 	for {
-		n, rerr := io.ReadFull(disk, buf)
+		n, rerr := fill(disk, buf)
 		if n > 0 {
 			if off+int64(n) > virtualSize {
 				return sourceErr(fmt.Errorf("the raw disk is longer than its annotated %d bytes", virtualSize))
@@ -232,7 +232,7 @@ func writeRaw(ioctx *rados.IOContext, disk io.Reader, virtualSize int64) error {
 			}
 			off += int64(n)
 		}
-		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+		if rerr == io.EOF {
 			break
 		}
 		if rerr != nil {
@@ -474,3 +474,17 @@ func firstLine(b []byte) string {
 // constant covering the header, the L1 and refcount tables, and small
 // images. A layer beyond it is SOURCE_TOO_LARGE.
 func maxQCOW2Layer(size int64) int64 { return size + size/16 + 64<<20 }
+
+// fill reads from r until buf is full or r ends. Unlike io.ReadFull, it
+// returns io.EOF only for r's own clean end, never for r's errors.
+func fill(r io.Reader, buf []byte) (int, error) {
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
