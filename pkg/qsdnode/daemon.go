@@ -26,6 +26,9 @@ const (
 	socketFile  = "vhost.sock"
 	pidFile     = "qsd.pid"
 	logFile     = "qsd.log"
+	// maxSocketPath is the longest unix socket path: sun_path holds 108
+	// bytes with the NUL (Decision 6).
+	maxSocketPath = 107
 )
 
 // daemon is one qemu-storage-daemon.
