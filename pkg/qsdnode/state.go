@@ -16,7 +16,7 @@ import (
 const (
 	// stateFile is the node's state, in the state directory.
 	stateFile    = "node.json"
-	stateVersion = 1
+	stateVersion = 2
 )
 
 // nodeState is what the node persists (Decision 20).
@@ -24,12 +24,21 @@ type nodeState struct {
 	Version int `json:"version"`
 	// Subjects are the node-tier tracker's subjects.
 	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
-	// Stagings are the StageRequests of the live stagings, by attachment
-	// id, as deterministic protobuf bytes. They hold the cephx key: the
-	// file is 0600 in a 0700 directory, like the keyrings.
-	Stagings map[string][]byte `json:"stagings,omitempty"`
+	// Stagings are the live and the pending stagings, by attachment id.
+	Stagings map[string]stagingState `json:"stagings,omitempty"`
 	// Released are the unstaged attachments, for a repeated Promote.
 	Released map[string]released `json:"released,omitempty"`
+}
+
+// stagingState is one staging.
+type stagingState struct {
+	// Request is the StageRequest, as deterministic protobuf bytes.
+	Request []byte `json:"request"`
+	// Pending is set before the staging's daemon starts and cleared once
+	// it serves: a pending staging is one a crash may have interrupted. Its
+	// daemon, if any, is not adopted: the next Stage restarts it, an
+	// Unstage removes it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 type released struct {

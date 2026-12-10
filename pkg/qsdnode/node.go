@@ -38,9 +38,15 @@ type Node struct {
 
 	mu       sync.Mutex
 	tracker  *subject.Tracker
-	stagings map[string]*volumenodev1alpha1.StageRequest
+	stagings map[string]*staging
 	released map[string]released
 	daemons  map[string]*daemon
+}
+
+// staging is a live or pending staging (stagingState).
+type staging struct {
+	req     *volumenodev1alpha1.StageRequest
+	pending bool
 }
 
 // New returns the Node of opts.StateDir, restoring its state and
@@ -68,7 +74,7 @@ func New(opts Options) (*Node, error) {
 		log:      opts.Log,
 		exe:      exeName(opts.QemuStorageDaemon),
 		tracker:  subject.NewTracker(subject.NodeTier),
-		stagings: map[string]*volumenodev1alpha1.StageRequest{},
+		stagings: map[string]*staging{},
 		released: map[string]released{},
 		daemons:  map[string]*daemon{},
 	}
@@ -80,13 +86,17 @@ func New(opts Options) (*Node, error) {
 	for att, r := range st.Released {
 		n.released[att] = r
 	}
-	for att, b := range st.Stagings {
+	for att, s := range st.Stagings {
 		req := &volumenodev1alpha1.StageRequest{}
-		if err := proto.Unmarshal(b, req); err != nil {
+		if err := proto.Unmarshal(s.Request, req); err != nil {
 			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
 		}
-		n.stagings[att] = req
-		if d, ok := adopt(n.dir(att), n.exe); ok {
+		n.stagings[att] = &staging{req: req, pending: s.Pending}
+		if s.Pending {
+			n.log.Warn("a crash interrupted the staging; the next Stage restarts it, an Unstage removes it", "attachment", att)
+			continue
+		}
+		if d, ok := findDaemon(n.dir(att), n.exe); ok {
 			n.daemons[att] = d
 			n.log.Info("re-adopted qemu-storage-daemon", "attachment", att, "pid", d.pid)
 		} else {
@@ -99,7 +109,7 @@ func New(opts Options) (*Node, error) {
 	}
 	for _, e := range entries {
 		if e.IsDir() && n.stagings[e.Name()] == nil {
-			n.log.Warn("a staging directory without a staging is left alone", "dir", filepath.Join(opts.StateDir, stagingsDir, e.Name()))
+			n.log.Warn("a staging directory without a staging is left alone until its Unstage", "dir", filepath.Join(opts.StateDir, stagingsDir, e.Name()))
 		}
 	}
 	return n, nil
@@ -129,6 +139,11 @@ func (n *Node) response(att string) *volumenodev1alpha1.StageResponse {
 }
 
 // Stage plumbs an attachment's volume as a vhost-user-blk socket.
+//
+// A new staging is persisted as pending before its daemon starts, and
+// marked served once the daemon serves its socket: a crash in between
+// leaves a staging the next Stage restarts and an Unstage removes, never an
+// untracked daemon and keyring.
 func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) (*volumenodev1alpha1.StageResponse, error) {
 	att, vol := req.GetAttachmentId(), req.GetVolumeId()
 	if !rbdconn.ValidID(att) || !rbdconn.ValidID(vol) {
@@ -152,8 +167,8 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	stored := n.stagings[att]
-	if stored != nil && stored.GetVolumeId() != vol {
-		return nil, eristatus.Conflict("attachment %s already stages volume %s", att, stored.GetVolumeId())
+	if stored != nil && stored.req.GetVolumeId() != vol {
+		return nil, eristatus.Conflict("attachment %s already stages volume %s", att, stored.req.GetVolumeId())
 	}
 	if stored == nil && req.GetReadOnly() {
 		// qemu's rbd driver always opens images read-write (Decision 8).
@@ -164,30 +179,52 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 		return nil, err
 	}
 	if stored != nil {
-		if !grant.Same(stored, req) {
+		if !grant.Same(stored.req, req) {
 			return nil, eristatus.Conflict("attachment %s is already staged with different content", att)
 		}
 		if err := n.ensureRunning(ctx, att, conn); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 		}
+		if stored.pending {
+			stored.pending = false
+			if err := n.persist(); err != nil {
+				return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
+			}
+		}
 		return n.response(att), nil
 	}
 
+	// undo removes the staging as if it had never been requested: a failed
+	// start must not tombstone the attachment (Decision 20).
 	undo := func() {
+		_ = n.stopAndRemove(context.Background(), att)
+		delete(n.stagings, att)
 		if known {
 			_ = n.tracker.Restore(vol, before)
 		} else {
 			n.tracker.Forget(vol)
 		}
-		_ = n.stopAndRemove(context.Background(), att)
+		if err := n.persist(); err != nil {
+			n.log.Warn("saving the node state after a failed Stage; the staging stays pending", "attachment", att, "error", err)
+		}
+	}
+	s := &staging{req: proto.CloneOf(req), pending: true}
+	n.stagings[att] = s
+	if err := n.persist(); err != nil {
+		delete(n.stagings, att)
+		if known {
+			_ = n.tracker.Restore(vol, before)
+		} else {
+			n.tracker.Forget(vol)
+		}
+		return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 	}
 	if err := n.start(ctx, att, conn); err != nil {
 		undo()
 		return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 	}
-	n.stagings[att] = proto.CloneOf(req)
+	s.pending = false
 	if err := n.persist(); err != nil {
-		delete(n.stagings, att)
 		undo()
 		return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 	}
@@ -195,8 +232,13 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 	return n.response(att), nil
 }
 
-// start writes the staging's files and starts its daemon.
+// start stops whatever daemon still serves the staging's socket (a pending
+// staging's, a lost state's), writes the staging's files and starts its
+// daemon.
 func (n *Node) start(ctx context.Context, att string, conn rbdconn.Connection) error {
+	if err := n.stopAndRemove(ctx, att); err != nil {
+		return err
+	}
 	dir := n.dir(att)
 	if err := writeFiles(dir, att, conn); err != nil {
 		return err
@@ -209,7 +251,8 @@ func (n *Node) start(ctx context.Context, att string, conn rbdconn.Connection) e
 	return nil
 }
 
-// ensureRunning restarts a staging's daemon that is not running.
+// ensureRunning restarts a staging's daemon that is not running. A pending
+// staging has none: New does not adopt its daemon, which may not serve.
 func (n *Node) ensureRunning(ctx context.Context, att string, conn rbdconn.Connection) error {
 	if d := n.daemons[att]; d != nil && d.alive() {
 		return nil
@@ -218,24 +261,36 @@ func (n *Node) ensureRunning(ctx context.Context, att string, conn rbdconn.Conne
 	return n.start(ctx, att, conn)
 }
 
-// stopAndRemove stops a staging's daemon, within ctx's deadline, and
-// removes its directory.
+// maxStrays bounds how many daemons stopAndRemove stops for one socket.
+const maxStrays = 8
+
+// stopAndRemove stops every daemon serving a staging's socket, within
+// ctx's deadline: the one this node tracks, and any other the pidfile or a
+// scan of /proc finds. Then it removes the staging's directory, with its
+// keyring.
 func (n *Node) stopAndRemove(ctx context.Context, att string) error {
-	d := n.daemons[att]
-	if d == nil {
-		d, _ = findDaemon(n.dir(att), n.exe)
+	dir := n.dir(att)
+	if d := n.daemons[att]; d != nil {
+		if err := d.stopCtx(ctx, n.opts.StopTimeout); err != nil {
+			return err
+		}
+		delete(n.daemons, att)
 	}
-	if d != nil {
+	for range maxStrays {
+		d, ok := findDaemon(dir, n.exe)
+		if !ok {
+			return os.RemoveAll(dir)
+		}
 		if err := d.stopCtx(ctx, n.opts.StopTimeout); err != nil {
 			return err
 		}
 	}
-	delete(n.daemons, att)
-	return os.RemoveAll(n.dir(att))
+	return fmt.Errorf("more than %d daemons serve %s", maxStrays, n.socket(att))
 }
 
 // Unstage removes a staging. Like every cleanup verb it succeeds for
-// unknown attachments.
+// unknown attachments; a daemon still serving the attachment's socket (a
+// lost state's) is stopped and its keyring removed all the same.
 func (n *Node) Unstage(ctx context.Context, req *volumenodev1alpha1.UnstageRequest) (*volumenodev1alpha1.UnstageResponse, error) {
 	att := req.GetAttachmentId()
 	if !rbdconn.ValidID(att) {
@@ -244,13 +299,18 @@ func (n *Node) Unstage(ctx context.Context, req *volumenodev1alpha1.UnstageReque
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	vol := req.GetVolumeId()
-	if stored := n.stagings[att]; stored != nil {
-		vol = stored.GetVolumeId()
+	stored := n.stagings[att]
+	if stored != nil {
+		vol = stored.req.GetVolumeId()
+	}
+	if _, err := os.Lstat(n.dir(att)); stored != nil || err == nil {
 		if err := n.stopAndRemove(ctx, att); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 		}
+	}
+	if stored != nil {
 		delete(n.stagings, att)
-		n.released[att] = released{VolumeID: vol, Epoch: stored.GetEpoch()}
+		n.released[att] = released{VolumeID: vol, Epoch: stored.req.GetEpoch()}
 	}
 	if vol != "" {
 		n.tracker.Release(vol, att)
@@ -284,8 +344,8 @@ func (n *Node) Promote(_ context.Context, req *volumenodev1alpha1.PromoteRequest
 
 // holderOf returns the volume and epoch attachment att stages or staged.
 func (n *Node) holderOf(att string) (string, int64, error) {
-	if r := n.stagings[att]; r != nil {
-		return r.GetVolumeId(), r.GetEpoch(), nil
+	if s := n.stagings[att]; s != nil {
+		return s.req.GetVolumeId(), s.req.GetEpoch(), nil
 	}
 	if r, ok := n.released[att]; ok {
 		return r.VolumeID, r.Epoch, nil
@@ -298,7 +358,7 @@ func (n *Node) persist() error {
 	st := &nodeState{
 		Version:  stateVersion,
 		Subjects: map[string]subject.SubjectState{},
-		Stagings: map[string][]byte{},
+		Stagings: map[string]stagingState{},
 		Released: n.released,
 	}
 	for _, subj := range n.tracker.SubjectIDs() {
@@ -306,12 +366,12 @@ func (n *Node) persist() error {
 			st.Subjects[subj] = s
 		}
 	}
-	for att, req := range n.stagings {
-		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(req)
+	for att, s := range n.stagings {
+		b, err := proto.MarshalOptions{Deterministic: true}.Marshal(s.req)
 		if err != nil {
 			return err
 		}
-		st.Stagings[att] = b
+		st.Stagings[att] = stagingState{Request: b, Pending: s.pending}
 	}
 	return saveState(n.opts.StateDir, st)
 }

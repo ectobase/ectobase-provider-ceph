@@ -23,7 +23,7 @@ func TestNodeStateRoundTrip(t *testing.T) {
 		Subjects: map[string]subject.SubjectState{
 			"vol-1": {Active: 1, ActiveID: "att-1", Holders: map[string]subject.HolderState{"att-1": {Epoch: 1, Mode: subject.Active}}},
 		},
-		Stagings: map[string][]byte{"att-1": []byte("request bytes")},
+		Stagings: map[string]stagingState{"att-1": {Request: []byte("request bytes")}, "att-2": {Request: []byte("pending"), Pending: true}},
 		Released: map[string]released{"att-0": {VolumeID: "vol-1", Epoch: 1}},
 	}
 	if err := saveState(dir, want); err != nil {

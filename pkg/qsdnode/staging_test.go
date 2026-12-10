@@ -4,10 +4,12 @@
 package qsdnode
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -91,5 +93,156 @@ func TestAnotherSpellingOfTheStateDirAdopts(t *testing.T) {
 	}
 	if _, err := n.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRetriedStageAfterALostStateRunsOneDaemon: an agent that lost its
+// state after starting a daemon (a crash before it wrote node.json) leaves
+// the daemon running; the retried Stage replaces it instead of starting a
+// second one on the same socket.
+func TestRetriedStageAfterALostStateRunsOneDaemon(t *testing.T) {
+	n, opts := newFakeNode(t)
+	const att = "att-1"
+	req := fakeReq(att, "vol-1", 1)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(opts.StateDir, stateFile)); err != nil {
+		t.Fatal(err)
+	}
+	restarted := mustNew(t, opts)
+	if _, err := restarted.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	waitServing(t, opts.StateDir, 1)
+	if pids := serving(opts.StateDir); pids[0] != restarted.daemonPID(att) {
+		t.Fatalf("pid %d serves the socket, want the node's daemon %d", pids[0], restarted.daemonPID(att))
+	}
+	if _, err := restarted.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	waitServing(t, opts.StateDir, 0)
+}
+
+// TestUnstageWithoutAStagingCleansUp: an Unstage the node has no staging
+// for still stops a daemon serving the attachment's socket and removes its
+// keyring, with or without a pidfile.
+func TestUnstageWithoutAStagingCleansUp(t *testing.T) {
+	for _, pidfile := range []bool{true, false} {
+		n, opts := newFakeNode(t)
+		const att = "att-1"
+		if _, err := n.Stage(t.Context(), fakeReq(att, "vol-1", 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(opts.StateDir, stateFile)); err != nil {
+			t.Fatal(err)
+		}
+		if !pidfile {
+			if err := os.Remove(filepath.Join(n.dir(att), pidFile)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		restarted := mustNew(t, opts)
+		if _, err := restarted.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+			t.Fatal(err)
+		}
+		waitServing(t, opts.StateDir, 0)
+		if _, err := os.Stat(filepath.Join(n.dir(att), keyringFile)); !os.IsNotExist(err) {
+			t.Fatalf("Unstage (pidfile %v) left the keyring: %v", pidfile, err)
+		}
+	}
+}
+
+// TestStageIsPendingWhileTheDaemonStarts: the staging is on disk, pending,
+// before its daemon starts, so a crash during the start leaves a staging an
+// Unstage removes; it is no longer pending once the daemon serves.
+func TestStageIsPendingWhileTheDaemonStarts(t *testing.T) {
+	opts := fakeOptions(t)
+	slow := filepath.Join(shortDir(t), "qemu-storage-daemon")
+	if err := os.WriteFile(slow, []byte("#!/bin/sh\nsleep 1\nexec "+opts.QemuStorageDaemon+" \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts.QemuStorageDaemon = slow
+	n := mustNew(t, opts)
+	const att = "att-1"
+	done := make(chan error, 1)
+	go func() { _, err := n.Stage(context.Background(), fakeReq(att, "vol-1", 1)); done <- err }()
+	pendingSeen := false
+	for !pendingSeen {
+		select {
+		case err := <-done:
+			t.Fatalf("Stage returned (%v) before its staging was on disk as pending", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+		st, err := loadState(opts.StateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, ok := st.Stagings[att]
+		pendingSeen = ok && s.Pending
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	st, err := loadState(opts.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, ok := st.Stagings[att]; !ok || s.Pending {
+		t.Fatalf("the served staging is %+v (%v), want it not pending", s, ok)
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestAPendingStagingAfterACrash: a staging a crash left pending, with its
+// daemon running, is restarted by the retried Stage, one daemon, and
+// removed by an Unstage.
+func TestAPendingStagingAfterACrash(t *testing.T) {
+	n, opts := newFakeNode(t)
+	const att = "att-1"
+	req := fakeReq(att, "vol-1", 1)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	first := n.daemonPID(att)
+	// The crash came after the daemon served, before the staging was
+	// marked served.
+	st, err := loadState(opts.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := st.Stagings[att]
+	s.Pending = true
+	st.Stagings[att] = s
+	if err := saveState(opts.StateDir, st); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := mustNew(t, opts)
+	if _, err := restarted.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	waitServing(t, opts.StateDir, 1)
+	if p := restarted.daemonPID(att); p == 0 || p == first {
+		t.Fatalf("the pending staging's daemon was not restarted (pid %d, was %d)", p, first)
+	}
+	if st, err = loadState(opts.StateDir); err != nil || st.Stagings[att].Pending {
+		t.Fatalf("the restarted staging is still pending (%v)", err)
+	}
+	// Once more pending, then a restart and an Unstage.
+	s = st.Stagings[att]
+	s.Pending = true
+	st.Stagings[att] = s
+	if err := saveState(opts.StateDir, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mustNew(t, opts).Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	waitServing(t, opts.StateDir, 0)
+	if _, err := os.Stat(n.dir(att)); !os.IsNotExist(err) {
+		t.Fatalf("Unstage of a pending staging left its directory: %v", err)
 	}
 }
