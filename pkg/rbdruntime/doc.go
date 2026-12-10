@@ -18,5 +18,8 @@
 // client.ecto-<attachment> whose caps cover only the objects of its
 // volume's image, and no monitor command but reads (rbdconn.Caps). Fence
 // deletes the fenced holders' users and blocklists their sessions.
-// DeleteVolume purges the namespace: every image, snapshot and object.
+// DeleteVolume purges the namespace (every object, and the snapshots its
+// images' headers name) without librbd, within each call's deadline, over
+// as many calls as it takes. ectobase makes no snapshots: the provider
+// removes those holders make.
 package rbdruntime

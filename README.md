@@ -60,19 +60,50 @@ Fence blocklists.
 What the caps cannot refuse, and what bounds it:
 - **Snapshots.** The monitors allow unmanaged-snap operations to any client
   with a write grant on the pool, and the header is writable (watch, lock).
-  A tenant can snapshot its own image; DeleteVolume removes every snapshot.
-  The snapshot ids are pool-wide, so the pool must hold ectobase volumes
-  only.
+  A tenant can snapshot its own image, and each snapshot pins data in the
+  pool every volume shares. ectobase makes no snapshots, so the provider
+  removes every snapshot of a volume's image at each Publish, Unpublish and
+  Fence, and of every volume every `--snapshot-reap-interval` (10 min); its
+  log names the volume. A tenant can still allocate snapshot ids its header
+  does not name and write clones under them: only the pool's quota bounds
+  those, until DeleteVolume. Snapshot ids are pool-wide (an id a header
+  names is removed whoever made it), so the pool must hold ectobase volumes
+  only. Ceph has no per-namespace quota: to keep one tenant's snapshots and
+  objects from filling the pool for the others, give each tenant class (or
+  large tenant) a VolumePool, and so a pool and a quota, of its own.
 - **Data objects past the image's end** (`rbd_data.<id>.<any>`): bounded by
   the pool's quota; DeleteVolume removes every object of the namespace.
+- **The image's size and features** (the header is the tenant's to write):
+  a tenant can disable the object map and grow its image far past its
+  volume's size. The provider never relies on either: DeleteVolume lists and
+  removes the objects that exist (never librbd's removal, which visits every
+  object the size allows), and ExpandVolume sets a size a holder grew past
+  in the header instead of shrinking with librbd. Publish and the periodic
+  reaper log an image whose size or features differ from its record; they
+  correct neither (re-enabling the object map would rebuild it, visiting
+  every object).
+
+**DeleteVolume** revokes every key of the volume and marks it `DELETING`
+under the record's lock, then purges without it: the namespace's objects,
+listed, then each header's snapshot ids, removed from the pool a batch at a
+time (the monitors fold a batch into one OSD map; librbd waited for one per
+snapshot, a second each). A call purges for at most `--purge-budget`
+(20 s), or three quarters of its deadline, then answers `Unavailable`; the
+next call goes on. A `DELETING` volume can be neither published nor
+created again until the delete succeeded.
 
 **Fence and Unpublish revoke a key**: they blocklist the address of every
 monitor session of the user, delete the user, and blocklist any session
 opened in between (deleting a user ends no session: a client keeps its
-connections and the service tickets it holds, which carry its caps). Fence
+connections and the service tickets it holds, which carry its caps). The
+sessions are those of the monitors in quorum: a monitor down fails no
+revocation (a monitor still counted in quorum that does not answer is asked
+again until it answers or leaves the quorum, for at most a minute). Fence
 also blocklists every watcher of the image that is a fenced attachment's
 or has no monitor session left, and the image's lock owner under the same
-rule, whose lock it breaks. What this guarantees: every client of the
+rule, whose lock it breaks. A watcher or lock owner without a session is
+judged again after `--fence-session-grace` (10 s): a live holder between
+monitors (a failover) has one again by then, and is spared unless fenced. What this guarantees: every client of the
 fenced user that has a monitor session, watches the image or owns its
 lock is cut off when Fence returns (each OSD applies the blocklist with the
 OSD map the next holder's operations carry). A client with none of these
@@ -90,7 +121,8 @@ lifetime.
 address-space limits, without core dumps, with `PATH` as its only
 environment, as its import's own cephx user (its keyring 0600 in a 0700
 directory of its own; the provider's keyring is never named to it), and
-dies with the provider. Running it under a separate uid or in a sandbox
+dies with the provider (its parent-death signal is armed from a thread
+pinned for its lifetime: the signal follows the forking thread). Running it under a separate uid or in a sandbox
 (e.g. a systemd unit with `DynamicUser`, or bubblewrap) is a further
 recommendation.
 
@@ -119,7 +151,10 @@ A volume whose import fails because of its source ends `FAILED`:
 A failure on the provider's side or the network's (Ceph, a `qemu-img` that
 cannot start, a `convert` after the disk passed inspection, a stalled,
 reset or cut-off download, a registry that does not answer within
-`--registry-idle-timeout`, an attempt longer than `--import-timeout`) leaves
+`--registry-idle-timeout`, a download that averages less than
+`--import-min-throughput` (1 MiB/s) over a `--import-throughput-window`
+(1 min) after `--import-throughput-grace` (1 min), an attempt longer than
+`--import-timeout`) leaves
 the volume `PROVISIONING`; a CreateVolume after `--import-retry-backoff`
 (doubling) retries it. After `--max-import-attempts` failed attempts the
 volume is `FAILED`. Registry credentials are never stored or logged.
@@ -200,7 +235,13 @@ Fencing and egress.
   expire after `--blocklist-duration`, when such a client's tickets have
   expired too and its user is gone.
 - An attachment's key can snapshot its image and write data objects past
-  its end: the pool's quota bounds them, DeleteVolume removes them.
+  its end: the provider reaps the snapshots its header names; the pool's
+  quota bounds the rest (snapshot ids it does not name, their clones, the
+  objects), DeleteVolume removes them. Ceph has no per-namespace quota: a
+  pool per tenant class isolates tenants' space.
+- Imports have no per-registry or per-tenant share of
+  `--max-concurrent-imports`: the throughput floor frees a slot a slow
+  registry holds, but a tenant may fill every slot with fast imports.
 - A killed `qemu-img`'s watch outlives a provider crash for 30 s: a
   DeleteVolume in that time is `IN_USE`.
 - Nothing is migrated from an earlier layout (the record moved out of the

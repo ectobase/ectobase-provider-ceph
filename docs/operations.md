@@ -6,8 +6,34 @@ One RADOS pool per VolumePool, with the rbd application, holding ectobase
 volumes only: snapshot ids are pool-wide, and an attachment's key can make
 snapshots of its own image (see the README's *Security*). Set a quota
 (`ceph osd pool set-quota <pool> max_bytes ...`): a key can also write data
-objects past its image's end, which only the quota bounds until the
-volume is deleted.
+objects past its image's end, and allocate snapshot ids its image's header
+does not name, which only the quota bounds until the volume is deleted.
+The snapshots the header names are removed by the provider (*Snapshots*
+below). Ceph quotas apply per pool, not per namespace: to keep one
+tenant's objects from filling the pool for the others, give each tenant
+class (or large tenant) a VolumePool, and so a pool and a quota, of its
+own.
+
+### Snapshots
+
+ectobase makes no snapshots; every snapshot of a volume's image is a
+holder's, which no cap can refuse, and pins data in the pool. The provider
+removes them all (the ids from the pool, a batch at a time, then the
+header's entries): at each Publish, Unpublish and Fence for up to 5 s, and
+for every READY volume every `--snapshot-reap-interval`. It logs each
+volume it reaped (`removed snapshots a holder made`), and an image whose
+size or features differ from its record (`the image differs from its
+record`): both mean a holder used its key beyond serving its disk.
+
+### Deleting a volume
+
+DeleteVolume revokes every key of the volume and marks it `DELETING`, then
+purges its namespace without holding the record's lock: the objects that
+exist (listed: the image's size, which a holder can grow, does not matter),
+then the snapshot ids. A call purges for at most `--purge-budget`, or three
+quarters of its deadline, then answers `Unavailable`, and the next call
+goes on; the one that finishes drops the record and the namespace. The
+OSDs trim the removed snapshots' clones in the background.
 
 ## The provider's cephx user
 
@@ -61,6 +87,11 @@ instance).
 | `--max-concurrent-imports` | `4` | imports running at once; more wait, `PROVISIONING` |
 | `--blocklist-duration` | `2h` | how long a revoked client stays on the OSD blocklist; must exceed the cluster's `auth_service_ticket_ttl` (1 h by default) |
 | `--fence-blocklists-hosts` | off | Fence also blocklists the whole IP (`ip:0/0`) of each fenced client (see *Fencing*) |
+| `--fence-session-grace` | `10s` | how long Fence waits before it judges again a watcher or lock owner without a monitor session (*Fencing*) |
+| `--purge-budget` | `20s` | how long one DeleteVolume purges before it answers `Unavailable` (*Deleting a volume*) |
+| `--snapshot-reap-interval` | `10m` | how often every volume's snapshots are removed; negative: only at Publish, Unpublish and Fence (*Snapshots*) |
+| `--import-min-throughput` | `1048576` | bytes per second a layer download must average over each window, else the attempt fails (retried); negative: no floor |
+| `--import-throughput-window`, `--import-throughput-grace` | `1m`, `1m` | the window the floor is averaged over, and how long after the download's start it applies |
 | `--runtime-endpoint` | `unix:///run/ectobase/ceph-volume-runtime.sock` | the in-process VolumeRuntime's socket, mode 0600 |
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |
 
@@ -74,7 +105,8 @@ Requirements:
 - **qemu-img with rbd**, and util-linux **`prlimit`**: every `qemu-img` runs
   under CPU-time and address-space limits, without core dumps, with `PATH`
   as its only environment, as its import's own cephx user, and with SIGKILL
-  as its parent-death signal. It never sees the provider's keyring. Running
+  as its parent-death signal, armed from a thread kept for its lifetime
+  (the signal follows the thread that forked the child). It never sees the provider's keyring. Running
   the volumepoollet (or `qemu-img` through a wrapper `--qemu-img`) under a
   separate uid, or in a sandbox (systemd `DynamicUser=`, `ProtectSystem=`,
   bubblewrap), is a further recommendation: `qemu-img` parses untrusted
@@ -99,8 +131,9 @@ restarts it from scratch on the next poll, pinned to the manifest digest the
 first attempt resolved. A source that is no acceptable disk fails the
 volume with `SOURCE_INVALID` (core shows it as `SourceRejected`), one that is
 too large with `SOURCE_TOO_LARGE`, one that cannot be pulled with no reason;
-a failure of the provider's side or the network is retried after the
-backoff, `--max-import-attempts` times; see the [README](../README.md#imports).
+a failure of the provider's side or the network (a registry sending under
+`--import-min-throughput` too) is retried after the backoff,
+`--max-import-attempts` times; see the [README](../README.md#imports).
 
 Recovery: a provider whose own connection is blocklisted (by an operator,
 or another provider) reconnects as a new client on the first `-108`
@@ -163,21 +196,26 @@ daemon had not yet served its socket, is not adopted: the next Stage
 restarts it, an Unstage removes it. Orphan directories without a staging
 are logged and left alone until an Unstage for them. A repeated Stage
 identical but for its key (a re-Publish after Fence and Unfence issues a new
-one) restarts the daemon with the new key.
+one) restarts the daemon with the new key, once a probe daemon
+(`probe.sock` in the staging's directory) opened the volume with it; a key
+the probe fails with is `CONFLICT`, and the running daemon keeps its key.
 
 ## Fencing
 
 `Fence(volume, up_to)` raises the volume's watermark and, for every holder
 at or below it:
 - revokes its cephx user: blocklists the address of every monitor session
-  of the user (all monitors' `sessions`), deletes the user, and blocklists
-  any session opened in between. Deleting a user alone ends none of its
+  of the user (the `sessions` of the monitors in quorum), deletes the user,
+  and blocklists any session opened in between. Deleting a user alone ends none of its
   sessions: a client keeps its connections and its service tickets, which
   carry its caps;
 - blocklists every watcher of the image that is a fenced attachment's
   client, or has no monitor session left (a client cut off from the
   monitors, or dead), and the image's exclusive-lock owner under the same
-  rule, and breaks that lock;
+  rule, and breaks that lock. A client without a session is judged again
+  after `--fence-session-grace`, from the sessions read anew: a live holder
+  between monitors during a failover has one again by then, and is spared
+  unless it is fenced;
 - waits for the OSD map that lists the entries.
 
 **The guarantee:** when Fence returns, every client of a fenced user that
@@ -196,6 +234,19 @@ blocklists the whole IP of every address Fence blocklists (never the
 provider's own): every Ceph client on that host is cut off, the other
 volumes' daemons there too. Otherwise fence the host at the network (its
 port, its power) before recovery.
+
+**Monitors.** Revocation reads the sessions of the monitors in quorum
+(`quorum_status`): a monitor down or out of quorum serves no client, whose
+sessions move to the others, so it fails no Fence, Unpublish or
+DeleteVolume. Just after a monitor died the others may still count it in
+quorum for some seconds: a monitor in quorum that does not answer is asked
+again, the quorum read anew each time, until it answers or leaves the
+quorum, for at most a minute (Fence took 16 s in the test that kills one of
+three monitors); one in quorum that stays unreachable fails the call, as it
+may serve clients the provider cannot see. The answer may miss a client
+between monitors at both reads; that is safe as far as the guarantee
+goes: such a client has no session, and is caught by its watch or lock, or
+not at all, like any client without one.
 
 Blocklist entries last `--blocklist-duration` (default 2 h): longer than a
 ticket issued before the fence lives, and the user is gone, so nothing of
