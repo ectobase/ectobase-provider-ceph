@@ -258,7 +258,8 @@ func TestAPendingStagingAfterACrash(t *testing.T) {
 
 // TestTheNodeStateHoldsNoKey: the credential lives only in the staging's
 // keyring (ERI spec §7); node.json keeps a digest of it, so a restarted
-// node still tells a repeated Stage from one with another key.
+// node still tells a repeated Stage (nothing to do) from one with another
+// key (re-issued by the backend: the daemon restarts with it).
 func TestTheNodeStateHoldsNoKey(t *testing.T) {
 	n, opts := newFakeNode(t)
 	const att = "att-1"
@@ -290,15 +291,27 @@ func TestTheNodeStateHoldsNoKey(t *testing.T) {
 		t.Fatalf("the stored request lost its connection: %v", stored)
 	}
 
-	for _, node := range []*Node{n, mustNew(t, opts)} {
-		if _, err := node.Stage(t.Context(), req); err != nil {
-			t.Fatalf("a repeated Stage: %v", err)
+	for i := range 2 {
+		node := n
+		if i == 1 {
+			node = mustNew(t, opts)
+		}
+		pid := node.daemonPID(att)
+		if _, err := node.Stage(t.Context(), req); err != nil || node.daemonPID(att) != pid {
+			t.Fatalf("a repeated Stage: %v (pid %d, was %d)", err, node.daemonPID(att), pid)
 		}
 		other := proto.CloneOf(req)
-		other.Connection.Credential = []byte("AQBanotherkeyanotherkeyanotherkeyanoth==")
-		if _, err := node.Stage(t.Context(), other); eristatus.Reason(err) != eristatus.ReasonConflict {
-			t.Fatalf("a repeated Stage with another key = %v, want CONFLICT", err)
+		other.Connection.Credential = fmt.Appendf(nil, "AQBanotherkeyanotherkeyanotherkey%d==", i)
+		if _, err := node.Stage(t.Context(), other); err != nil || node.daemonPID(att) == pid {
+			t.Fatalf("a repeated Stage with another key = %v (pid %d, was %d), want a restart", err, node.daemonPID(att), pid)
 		}
+		req = other
+	}
+	if raw, err := os.ReadFile(filepath.Join(opts.StateDir, stateFile)); err != nil || strings.Contains(string(raw), "anotherkey") {
+		t.Fatalf("%s holds the re-issued key (%v)", stateFile, err)
+	}
+	if _, err := mustNew(t, opts).Stage(t.Context(), req); err != nil {
+		t.Fatalf("a repeated Stage with the re-issued key after a restart: %v", err)
 	}
 	if _, err := n.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
 		t.Fatal(err)

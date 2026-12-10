@@ -298,3 +298,35 @@ func TestHostEntry(t *testing.T) {
 		}
 	}
 }
+
+// TestRepublishAfterUnfenceIssuesANewKey: Fence deleted the holder's user,
+// so its key cannot come back. After Unfence a repeated Publish of the
+// same attachment makes the user anew, with a new key that works; the
+// host's Stage takes it in place of the old one (qsdnode).
+func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	att, old := publishKey(t, rt, id, 1)
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rt.Publish(t.Context(), publishReq(att, id, 1, active))
+	if err != nil {
+		t.Fatalf("the repeated Publish after Unfence: %v", err)
+	}
+	c, err := rbdconn.Parse(resp.GetConnection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Key == old {
+		t.Fatal("the fenced key came back")
+	}
+	img, err := openAs(t, att, c.Key, id)
+	if err != nil {
+		t.Fatalf("the new key does not open the image: %v", err)
+	}
+	_ = img.Close()
+}

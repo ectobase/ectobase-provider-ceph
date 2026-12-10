@@ -347,3 +347,47 @@ func TestUnstageStopsWithinItsDeadline(t *testing.T) {
 	// The script and the daemon it runs: the whole process group is gone.
 	waitServing(t, dir, 0)
 }
+
+// TestStageTakesAReissuedKey: after Fence (the user deleted, the daemon
+// blocklisted) and Unfence, a re-Publish of the same attachment issues a
+// new key: the user is new. The repeated Stage, identical but for the key,
+// restarts the daemon with it instead of answering CONFLICT.
+func TestStageTakesAReissuedKey(t *testing.T) {
+	c := cephtest.Shared(t)
+	data := ocitest.Pattern(1<<20, 52)
+	vol, att := newVolume(t, data), newID("att")
+	n := newNodeIn(t, shortDir(t))
+	req := stageReq(t, vol, att, 1, active)
+	unstageLater(t, n, req)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	pid := n.daemonPID(att)
+	if err := c.RemoveUser(rbdconn.User(att)); err != nil {
+		t.Fatal(err)
+	}
+	again := stageReq(t, vol, att, 1, active)
+	if bytes.Equal(again.GetConnection().GetCredential(), req.GetConnection().GetCredential()) {
+		t.Fatal("the re-created user has the old key")
+	}
+	resp, err := n.Stage(t.Context(), again)
+	if err != nil {
+		t.Fatalf("Stage with the re-issued key: %v", err)
+	}
+	if n.daemonPID(att) == pid {
+		t.Fatal("the daemon still runs with the old key")
+	}
+	if got := readSocket(t, resp.GetDevice().GetVhostUserBlkSocket(), len(data)); !bytes.Equal(got, data) {
+		t.Fatal("the restarted daemon serves other bytes")
+	}
+	// A restart keeps the new key's digest: the same Stage is idempotent.
+	if _, err := newNodeIn(t, n.opts.StateDir).Stage(t.Context(), again); err != nil {
+		t.Fatalf("the restarted node's repeated Stage: %v", err)
+	}
+	changed := proto.CloneOf(again)
+	changed.Epoch = 2
+	_, err = n.Stage(t.Context(), changed)
+	if eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Stage with another epoch = %v, want CONFLICT", err)
+	}
+}

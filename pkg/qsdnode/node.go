@@ -199,8 +199,22 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 		return nil, err
 	}
 	if stored != nil {
-		if bare, digest := withoutKey(req); !grant.Same(stored.req, bare) || digest != stored.keySHA256 {
+		bare, digest := withoutKey(req)
+		if !grant.Same(stored.req, bare) {
 			return nil, eristatus.Conflict("attachment %s is already staged with different content", att)
+		}
+		if digest != stored.keySHA256 {
+			// The same staging with another key: the backend re-issued it
+			// (a re-Publish after Fence and Unfence makes a new user). The
+			// old key is dead, and so, likely, the daemon: restart it with
+			// the new one.
+			if err := n.update(func() { stored.keySHA256, stored.pending = digest, true }); err != nil {
+				return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
+			}
+			n.log.Info("restarting qemu-storage-daemon with a re-issued key", "attachment", att)
+			if err := n.start(ctx, att, conn); err != nil {
+				return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
+			}
 		}
 		if err := n.ensureRunning(ctx, att, conn); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
