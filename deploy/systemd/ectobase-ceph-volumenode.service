@@ -8,6 +8,16 @@
 # in its own process group and must survive a restart or stop of the agent,
 # which re-adopts it from its pidfile. systemd's default KillMode=control-group
 # would kill every staged volume's daemon with the agent.
+#
+# The hypervisor opens the vhost-user-blk sockets under --state-dir. It must
+# either run as this agent's user, or be in the group given with
+# --socket-group (e.g. --socket-group=kvm): the state and staging
+# directories are then 0710 and the sockets 0660, all of that group, and the
+# agent must be a member of the group. The keyrings stay 0600 either way.
+#
+# The state directory is on /run (tmpfs): a reboot clears the node's state,
+# and the daemons die with the host. The node-tier tombstones and active
+# epochs start afresh; the central tier's fencing still holds.
 
 [Unit]
 Description=ectobase Ceph VolumeNode
@@ -16,6 +26,7 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/bin/ectobase-ceph-volumenode
+# ExecStart=/usr/bin/ectobase-ceph-volumenode --socket-group=kvm
 KillMode=process
 Restart=always
 

@@ -53,7 +53,7 @@ func newFileStaging(t *testing.T) (dir string, args []string) {
 
 func TestDaemonLifecycle(t *testing.T) {
 	dir, args := newFileStaging(t)
-	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second)
+	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestDaemonLifecycle(t *testing.T) {
 func TestStartDaemonFailure(t *testing.T) {
 	dir, _ := newFileStaging(t)
 	args := fileArgs(dir, filepath.Join(dir, "missing.raw"))
-	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second)
+	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second, nil)
 	if err == nil {
 		_ = d.stop(time.Second)
 		t.Fatal("a daemon for a missing file started")
@@ -146,7 +146,7 @@ const helperEnv = "QSDNODE_TEST_START_DAEMON"
 // dir, exporting dir/../disk.raw, and is SIGKILLed, as a crashed agent.
 func helperMain(dir string) {
 	args := fileArgs(dir, filepath.Join(filepath.Dir(dir), "disk.raw"))
-	if _, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second); err != nil {
+	if _, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second, nil); err != nil {
 		_, _ = os.Stderr.WriteString(err.Error() + "\n")
 		os.Exit(1)
 	}
@@ -207,7 +207,7 @@ const qsdExe = "qemu-storage-daemon"
 // names; it is found by its socket.
 func TestFindDaemonWithoutPidfile(t *testing.T) {
 	dir, args := newFileStaging(t)
-	d, err := startDaemon(context.Background(), qsdExe, dir, args, 10*time.Second)
+	d, err := startDaemon(context.Background(), qsdExe, dir, args, 10*time.Second, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

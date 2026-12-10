@@ -23,7 +23,7 @@ func TestWriteFilesAndArgs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, keyringFile+".tmp"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeFiles(dir, "att-1", c); err != nil {
+	if err := writeFiles(&Options{}, dir, "att-1", c); err != nil {
 		t.Fatal(err)
 	}
 	for f, want := range map[string]string{

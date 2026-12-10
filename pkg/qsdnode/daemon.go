@@ -46,9 +46,13 @@ type daemon struct {
 	exited chan struct{}
 }
 
-// writeFiles writes the staging's ceph.conf and keyring, mode 0600.
-func writeFiles(dir, attachmentID string, c rbdconn.Connection) error {
+// writeFiles creates the staging's directory dir, of o's directory mode,
+// and writes its ceph.conf and keyring, mode 0600.
+func writeFiles(o *Options, dir, attachmentID string, c rbdconn.Connection) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := o.share(dir, o.dirMode()); err != nil {
 		return err
 	}
 	keyring := fmt.Sprintf("[client.%s]\n\tkey = %s\n", rbdconn.User(attachmentID), c.Key)
@@ -88,8 +92,9 @@ func qemuOpt(v string) string { return strings.ReplaceAll(v, ",", ",,") }
 
 // startDaemon starts bin with args for the staging in dir, in its own
 // process group with PATH as its only environment (Decision 5), records its
-// pid, and waits until it serves dir's socket.
-func startDaemon(ctx context.Context, bin, dir string, args []string, timeout time.Duration) (*daemon, error) {
+// pid, and waits until it serves dir's socket, which share, if set, then
+// gives its mode and group.
+func startDaemon(ctx context.Context, bin, dir string, args []string, timeout time.Duration, share func(sock string) error) (*daemon, error) {
 	sock := filepath.Join(dir, socketFile)
 	if err := os.Remove(sock); err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -117,6 +122,12 @@ func startDaemon(ctx context.Context, bin, dir string, args []string, timeout ti
 	if err := d.waitSocket(ctx, timeout); err != nil {
 		_ = d.stop(time.Second)
 		return nil, err
+	}
+	if share != nil {
+		if err := share(sock); err != nil {
+			_ = d.stop(time.Second)
+			return nil, fmt.Errorf("sharing %s: %w", sock, err)
+		}
 	}
 	return d, nil
 }

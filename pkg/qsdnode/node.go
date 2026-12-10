@@ -72,6 +72,12 @@ func New(opts Options) (*Node, error) {
 		return nil, err
 	}
 	opts.StateDir = canonical
+	// Whatever mode the directories had: 0700, or 0710 with a socket group.
+	for _, dir := range []string{opts.StateDir, filepath.Join(opts.StateDir, stagingsDir)} {
+		if err := opts.share(dir, opts.dirMode()); err != nil {
+			return nil, err
+		}
+	}
 	st, err := loadState(opts.StateDir)
 	if err != nil {
 		return nil, err
@@ -269,10 +275,11 @@ func (n *Node) start(ctx context.Context, att string, conn rbdconn.Connection) e
 		return err
 	}
 	dir := n.dir(att)
-	if err := writeFiles(dir, att, conn); err != nil {
+	if err := writeFiles(&n.opts, dir, att, conn); err != nil {
 		return err
 	}
-	d, err := startDaemon(ctx, n.opts.QemuStorageDaemon, dir, daemonArgs(dir, att, conn), n.opts.StartTimeout)
+	share := func(sock string) error { return n.opts.share(sock, n.opts.socketMode()) }
+	d, err := startDaemon(ctx, n.opts.QemuStorageDaemon, dir, daemonArgs(dir, att, conn), n.opts.StartTimeout, share)
 	if err != nil {
 		return err
 	}

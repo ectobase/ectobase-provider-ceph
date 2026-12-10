@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -404,5 +406,70 @@ func TestConcurrentStagings(t *testing.T) {
 	waitServing(t, opts.StateDir, 0)
 	if _, err := mustNew(t, opts).Stage(t.Context(), fakeReq("att-0", "vol-0", 1)); err == nil {
 		t.Fatal("a released attachment was staged again after a restart")
+	}
+}
+
+// testGroup is a group of this user's to give the sockets to: a
+// supplementary one if there is any, so a chgrp is visible.
+func testGroup(t *testing.T) int {
+	t.Helper()
+	groups, err := os.Getgroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range groups {
+		if g != os.Getgid() {
+			return g
+		}
+	}
+	return os.Getgid()
+}
+
+func assertMode(t *testing.T, path string, perm os.FileMode, gid int) {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != perm {
+		t.Errorf("%s has mode %v, want %v", path, fi.Mode().Perm(), perm)
+	}
+	if got := int(fi.Sys().(*syscall.Stat_t).Gid); gid >= 0 && got != gid {
+		t.Errorf("%s has group %d, want %d", path, got, gid)
+	}
+}
+
+// TestSocketGroup: with a socket group, a hypervisor in that group (not
+// the agent's uid) can reach and open the sockets, and nothing else: the
+// directories are 0710 and the socket 0660, all of that group; the keyring
+// stays 0600. Without one, the state directory is 0700 whatever it was.
+func TestSocketGroup(t *testing.T) {
+	opts := fakeOptions(t)
+	if err := os.Chmod(opts.StateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustNew(t, opts)
+	assertMode(t, opts.StateDir, 0o700, -1)
+
+	gid := testGroup(t)
+	opts.SocketGroup = strconv.Itoa(gid)
+	n := mustNew(t, opts)
+	const att = "att-1"
+	if _, err := n.Stage(t.Context(), fakeReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	assertMode(t, opts.StateDir, 0o710, gid)
+	assertMode(t, filepath.Join(opts.StateDir, stagingsDir), 0o710, gid)
+	assertMode(t, n.dir(att), 0o710, gid)
+	assertMode(t, n.socket(att), 0o660, gid)
+	assertMode(t, filepath.Join(n.dir(att), keyringFile), 0o600, -1)
+	assertMode(t, filepath.Join(opts.StateDir, stateFile), 0o600, -1)
+	if _, err := n.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	opts.SocketGroup = "no-such-group-qsdnode"
+	if _, err := New(opts); err == nil {
+		t.Fatal("New accepted an unknown socket group")
 	}
 }

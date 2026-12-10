@@ -31,7 +31,7 @@ func main() { os.Exit(runMain(os.Args[1:])) }
 func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumenode [--endpoint=unix:///...] [--state-dir=DIR] [--qemu-storage-daemon=PATH] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumenode [--endpoint=unix:///...] [--state-dir=DIR] [--qemu-storage-daemon=PATH] [--socket-group=GROUP] [--log-level=info]")
 		return 0
 	}
 	if err != nil {
