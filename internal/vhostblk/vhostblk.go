@@ -5,8 +5,8 @@
 // a volume through a vhost-user-blk socket as a hypervisor would, without a
 // hypervisor. It speaks just enough of the vhost-user protocol (QEMU
 // docs/interop/vhost-user.rst) and of a split virtqueue (VIRTIO 1.2 §2.7) to
-// issue virtio-blk reads (VIRTIO 1.2 §5.2.6), one at a time. Not for
-// production use.
+// issue virtio-blk reads, writes and flushes (VIRTIO 1.2 §5.2.6), one at a
+// time. Not for production use.
 package vhostblk
 
 import (
@@ -54,20 +54,22 @@ const (
 	offHeader = 0x3000
 	offStatus = 0x3100
 	offData   = 0x10000
-	// MaxRead is the most one ReadAt transfers.
+	// MaxRead is the most one ReadAt or WriteAt transfers.
 	MaxRead = memSize - offData
 
 	descFlagNext  = 1
 	descFlagWrite = 2
 
-	blkTypeIn   = 0
-	sectorSize  = 512
-	statusOK    = 0
-	statusUnset = 0xff
+	blkTypeIn    = 0
+	blkTypeOut   = 1
+	blkTypeFlush = 4
+	sectorSize   = 512
+	statusOK     = 0
+	statusUnset  = 0xff
 )
 
-// ErrBroken: a read timed out, and the backend may still complete it into
-// the shared memory; the client takes no further reads.
+// ErrBroken: a request timed out, and the backend may still complete it in
+// the shared memory; the client takes no further requests.
 var ErrBroken = errors.New("vhostblk: a read timed out; the client is broken")
 
 // ErrClosed: the client is closed.
@@ -168,27 +170,61 @@ func (c *Client) setup() error {
 }
 
 // ReadAt reads len(p) bytes at byte offset off. Both must be multiples of
-// 512, and len(p) at most MaxRead. After a read times out, every read is
-// ErrBroken; after Close, ErrClosed.
+// 512, and len(p) at most MaxRead. After a request times out, every request
+// is ErrBroken; after Close, ErrClosed.
 func (c *Client) ReadAt(p []byte, off int64) (int, error) {
+	if err := c.request(blkTypeIn, len(p), off); err != nil {
+		return 0, err
+	}
+	return copy(p, c.mem[offData:offData+len(p)]), nil
+}
+
+// WriteAt writes p at byte offset off, under the same rules as ReadAt. The
+// backend may keep the data in its cache until Flush.
+func (c *Client) WriteAt(p []byte, off int64) (int, error) {
+	if c.mem != nil && len(p) <= MaxRead {
+		copy(c.mem[offData:], p)
+	}
+	if err := c.request(blkTypeOut, len(p), off); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// Flush makes the writes before it durable.
+func (c *Client) Flush() error { return c.request(blkTypeFlush, 0, 0) }
+
+// request issues one virtio-blk request of type typ over n bytes of the
+// data buffer at byte offset off, and waits for it.
+func (c *Client) request(typ uint32, n int, off int64) error {
 	if c.mem == nil {
-		return 0, ErrClosed
+		return ErrClosed
 	}
 	if c.broken {
-		return 0, ErrBroken
+		return ErrBroken
 	}
-	if off%sectorSize != 0 || len(p)%sectorSize != 0 || len(p) == 0 || len(p) > MaxRead {
-		return 0, fmt.Errorf("vhostblk: unaligned or oversized read of %d bytes at %d", len(p), off)
+	if typ != blkTypeFlush && (off%sectorSize != 0 || n%sectorSize != 0 || n == 0 || n > MaxRead) {
+		return fmt.Errorf("vhostblk: unaligned or oversized request of %d bytes at %d", n, off)
 	}
 	le := binary.LittleEndian
 	// virtio_blk_outhdr: type, reserved, sector.
-	le.PutUint32(c.mem[offHeader:], blkTypeIn)
+	le.PutUint32(c.mem[offHeader:], typ)
 	le.PutUint32(c.mem[offHeader+4:], 0)
 	le.PutUint64(c.mem[offHeader+8:], uint64(off/sectorSize))
 	c.mem[offStatus] = statusUnset
-	c.desc(0, offHeader, 16, descFlagNext, 1)
-	c.desc(1, offData, uint32(len(p)), descFlagNext|descFlagWrite, 2)
-	c.desc(2, offStatus, 1, descFlagWrite, 0)
+	if typ == blkTypeFlush {
+		c.desc(0, offHeader, 16, descFlagNext, 1)
+		c.desc(1, offStatus, 1, descFlagWrite, 0)
+	} else {
+		// The device writes the buffer of a read, and reads that of a write.
+		var data uint16 = descFlagNext
+		if typ == blkTypeIn {
+			data |= descFlagWrite
+		}
+		c.desc(0, offHeader, 16, descFlagNext, 1)
+		c.desc(1, offData, uint32(n), data, 2)
+		c.desc(2, offStatus, 1, descFlagWrite, 0)
+	}
 
 	// The available ring: flags, idx, ring[queueSize]. Publish the head,
 	// then the index (flags 0, idx in the high half of the word).
@@ -196,7 +232,7 @@ func (c *Client) ReadAt(p []byte, off int64) (int, error) {
 	c.avail++
 	atomic.StoreUint32((*uint32)(unsafe.Pointer(&c.mem[offAvail])), uint32(c.avail)<<16)
 	if _, err := unix.Write(c.kick, u64(1)); err != nil {
-		return 0, fmt.Errorf("kicking the queue: %w", err)
+		return fmt.Errorf("kicking the queue: %w", err)
 	}
 
 	// The used ring: flags, idx, then {id, len} elements.
@@ -209,14 +245,14 @@ func (c *Client) ReadAt(p []byte, off int64) (int, error) {
 		}
 		if time.Now().After(deadline) {
 			c.broken = true
-			return 0, fmt.Errorf("vhostblk: the backend did not complete the read in time: %w", ErrBroken)
+			return fmt.Errorf("vhostblk: the backend did not complete the request in time: %w", ErrBroken)
 		}
 		time.Sleep(time.Millisecond)
 	}
 	if s := c.mem[offStatus]; s != statusOK {
-		return 0, fmt.Errorf("vhostblk: the read at %d failed with virtio-blk status %d", off, s)
+		return fmt.Errorf("vhostblk: the request (type %d) at %d failed with virtio-blk status %d", typ, off, s)
 	}
-	return copy(p, c.mem[offData:offData+len(p)]), nil
+	return nil
 }
 
 // desc writes descriptor i: guest address, length, flags, next.
