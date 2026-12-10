@@ -6,9 +6,11 @@ package qsdnode
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -319,4 +321,88 @@ func TestAReleasedAttachmentStaysWithItsVolume(t *testing.T) {
 		}
 	}
 	waitServing(t, opts.StateDir, 0)
+}
+
+// TestASlowStartBlocksNoOtherAttachment: a daemon slow to serve holds up
+// its own attachment only; others are staged, unstaged and promoted
+// meanwhile.
+func TestASlowStartBlocksNoOtherAttachment(t *testing.T) {
+	opts := fakeOptions(t)
+	slow := filepath.Join(shortDir(t), "qemu-storage-daemon")
+	body := "#!/bin/sh\ncase \"$*\" in *att-slow*) sleep 3 ;; esac\nexec " + opts.QemuStorageDaemon + " \"$@\"\n"
+	if err := os.WriteFile(slow, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts.QemuStorageDaemon = slow
+	n := mustNew(t, opts)
+	done := make(chan error, 1)
+	go func() { _, err := n.Stage(context.Background(), fakeReq("att-slow", "vol-slow", 1)); done <- err }()
+	deadline := time.Now().Add(5 * time.Second)
+	for n.pending("att-slow") == false {
+		if time.Now().After(deadline) {
+			t.Fatal("the slow Stage did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	start := time.Now()
+	for i, vol := range []string{"vol-1", "vol-2"} {
+		att := fmt.Sprintf("att-%d", i)
+		if _, err := n.Stage(t.Context(), fakeReq(att, vol, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.Promote(t.Context(), &volumenodev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: vol, Epoch: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := n.Unstage(t.Context(), unstageReq(att, vol, 1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("other attachments took %v: the slow start held them up", took)
+	}
+	if !n.pending("att-slow") {
+		t.Fatal("the slow Stage was done before the others: the test proves nothing")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq("att-slow", "vol-slow", 1)); err != nil {
+		t.Fatal(err)
+	}
+	waitServing(t, opts.StateDir, 0)
+}
+
+// TestConcurrentStagings: many attachments of a few volumes staged,
+// promoted and unstaged at once (run with -race).
+func TestConcurrentStagings(t *testing.T) {
+	n, opts := newFakeNode(t)
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for i := range 8 {
+		wg.Go(func() {
+			att, vol := fmt.Sprintf("att-%d", i), fmt.Sprintf("vol-%d", i%3)
+			epoch := int64(i + 1)
+			if _, err := n.Stage(context.Background(), fakeReq(att, vol, epoch)); err != nil {
+				// Attachments of one volume supersede each other: a
+				// lower epoch arriving later is STALE_EPOCH.
+				if eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+					errs <- fmt.Errorf("Stage %s: %w", att, err)
+				}
+				return
+			}
+			_, _ = n.Promote(context.Background(), &volumenodev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch})
+			if _, err := n.Unstage(context.Background(), unstageReq(att, vol, epoch)); err != nil {
+				errs <- fmt.Errorf("Unstage %s: %w", att, err)
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	waitServing(t, opts.StateDir, 0)
+	if _, err := mustNew(t, opts).Stage(t.Context(), fakeReq("att-0", "vol-0", 1)); err == nil {
+		t.Fatal("a released attachment was staged again after a restart")
+	}
 }

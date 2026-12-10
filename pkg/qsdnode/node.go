@@ -38,6 +38,9 @@ type Node struct {
 	// exe is exeName(opts.QemuStorageDaemon), for adoption.
 	exe string
 
+	// locks are the attachments' and the volumes' locks (lockAttachment).
+	locks keyedMutex
+	// mu guards the maps and the state file.
 	mu       sync.Mutex
 	tracker  *subject.Tracker
 	stagings map[string]*staging
@@ -168,13 +171,15 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 		return nil, status.Errorf(codes.InvalidArgument, "the socket path %s is longer than %d bytes: use a shorter state directory", sock, maxSocketPath)
 	}
 
+	defer n.lockAttachment(att, vol)()
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	stored := n.stagings[att]
+	r, wasReleased := n.released[att]
+	n.mu.Unlock()
 	if stored != nil && stored.req.GetVolumeId() != vol {
 		return nil, eristatus.Conflict("attachment %s already stages volume %s", att, stored.req.GetVolumeId())
 	}
-	if r, ok := n.released[att]; stored == nil && ok && r.VolumeID != vol {
+	if stored == nil && wasReleased && r.VolumeID != vol {
 		// The tracker's tombstone is per volume: the released id must not
 		// come back on another one.
 		return nil, eristatus.Conflict("attachment %s was unstaged from volume %s and can't be staged again", att, r.VolumeID)
@@ -195,51 +200,65 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 			return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 		}
 		if stored.pending {
-			stored.pending = false
-			if err := n.persist(); err != nil {
+			if err := n.update(func() { stored.pending = false }); err != nil {
 				return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 			}
 		}
 		return n.response(att), nil
 	}
 
-	// undo removes the staging as if it had never been requested: a failed
-	// start must not tombstone the attachment (Decision 20).
+	// forget removes the staging and the tracker's admission as if the
+	// Stage had never come: a failed start must not tombstone the
+	// attachment (Decision 20). The volume's lock makes the snapshot
+	// current.
+	forget := func() error {
+		return n.update(func() {
+			delete(n.stagings, att)
+			if known {
+				_ = n.tracker.Restore(vol, before)
+			} else {
+				n.tracker.Forget(vol)
+			}
+		})
+	}
 	undo := func() {
 		_ = n.stopAndRemove(context.Background(), att)
-		delete(n.stagings, att)
-		if known {
-			_ = n.tracker.Restore(vol, before)
-		} else {
-			n.tracker.Forget(vol)
-		}
-		if err := n.persist(); err != nil {
+		if err := forget(); err != nil {
 			n.log.Warn("saving the node state after a failed Stage; the staging stays pending", "attachment", att, "error", err)
 		}
 	}
 	bare, digest := withoutKey(req)
 	s := &staging{req: bare, keySHA256: digest, pending: true}
-	n.stagings[att] = s
-	if err := n.persist(); err != nil {
-		delete(n.stagings, att)
-		if known {
-			_ = n.tracker.Restore(vol, before)
-		} else {
-			n.tracker.Forget(vol)
-		}
+	if err := n.update(func() { n.stagings[att] = s }); err != nil {
+		_ = forget()
 		return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 	}
 	if err := n.start(ctx, att, conn); err != nil {
 		undo()
 		return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 	}
-	s.pending = false
-	if err := n.persist(); err != nil {
+	if err := n.update(func() { s.pending = false }); err != nil {
 		undo()
 		return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 	}
-	n.log.Info("staged", "attachment", att, "volume", vol, "epoch", req.GetEpoch(), "pid", n.daemons[att].pid)
+	n.log.Info("staged", "attachment", att, "volume", vol, "epoch", req.GetEpoch(), "pid", n.daemon(att).pid)
 	return n.response(att), nil
+}
+
+// lockAttachment locks attachment att, then volume vol (when set), and
+// returns their unlock. A verb holds them across its daemon's start or
+// stop, so the slow work of one attachment blocks only its own and its
+// volume's verbs; n.mu guards the maps and the state file only briefly.
+// The volume's lock keeps a failed Stage's restore of the volume's tracker
+// snapshot from undoing another attachment's grant. Attachment before
+// volume, always: one verb holds one attachment.
+func (n *Node) lockAttachment(att, vol string) (unlock func()) {
+	unlockAtt := n.locks.lock("attachment/" + att)
+	if vol == "" {
+		return unlockAtt
+	}
+	unlockVol := n.locks.lock("volume/" + vol)
+	return func() { unlockVol(); unlockAtt() }
 }
 
 // start stops whatever daemon still serves the staging's socket (a pending
@@ -257,18 +276,34 @@ func (n *Node) start(ctx context.Context, att string, conn rbdconn.Connection) e
 	if err != nil {
 		return err
 	}
-	n.daemons[att] = d
+	n.setDaemon(att, d)
 	return nil
 }
 
 // ensureRunning restarts a staging's daemon that is not running. A pending
 // staging has none: New does not adopt its daemon, which may not serve.
 func (n *Node) ensureRunning(ctx context.Context, att string, conn rbdconn.Connection) error {
-	if d := n.daemons[att]; d != nil && d.alive() {
+	if d := n.daemon(att); d != nil && d.alive() {
 		return nil
 	}
 	n.log.Info("restarting qemu-storage-daemon", "attachment", att)
 	return n.start(ctx, att, conn)
+}
+
+func (n *Node) daemon(att string) *daemon {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.daemons[att]
+}
+
+func (n *Node) setDaemon(att string, d *daemon) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if d == nil {
+		delete(n.daemons, att)
+	} else {
+		n.daemons[att] = d
+	}
 }
 
 // maxStrays bounds how many daemons stopAndRemove stops for one socket.
@@ -277,14 +312,14 @@ const maxStrays = 8
 // stopAndRemove stops every daemon serving a staging's socket, within
 // ctx's deadline: the one this node tracks, and any other the pidfile or a
 // scan of /proc finds. Then it removes the staging's directory, with its
-// keyring.
+// keyring. The caller holds the attachment's lock.
 func (n *Node) stopAndRemove(ctx context.Context, att string) error {
 	dir := n.dir(att)
-	if d := n.daemons[att]; d != nil {
+	if d := n.daemon(att); d != nil {
 		if err := d.stopCtx(ctx, n.opts.StopTimeout); err != nil {
 			return err
 		}
-		delete(n.daemons, att)
+		n.setDaemon(att, nil)
 	}
 	for range maxStrays {
 		d, ok := findDaemon(dir, n.exe)
@@ -306,26 +341,33 @@ func (n *Node) Unstage(ctx context.Context, req *volumenodev1alpha1.UnstageReque
 	if !rbdconn.ValidID(att) {
 		return nil, status.Errorf(codes.InvalidArgument, "attachment_id %q is not a valid id", att)
 	}
+	unlockAtt := n.locks.lock("attachment/" + att)
+	defer unlockAtt()
 	n.mu.Lock()
-	defer n.mu.Unlock()
-	vol := req.GetVolumeId()
 	stored := n.stagings[att]
+	n.mu.Unlock()
+	vol := req.GetVolumeId()
 	if stored != nil {
 		vol = stored.req.GetVolumeId()
+	}
+	if vol != "" {
+		defer n.locks.lock("volume/" + vol)()
 	}
 	if _, err := os.Lstat(n.dir(att)); stored != nil || err == nil {
 		if err := n.stopAndRemove(ctx, att); err != nil {
 			return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 		}
 	}
-	if stored != nil {
-		delete(n.stagings, att)
-		n.released[att] = released{VolumeID: vol, Epoch: stored.req.GetEpoch()}
-	}
-	if vol != "" {
-		n.tracker.Release(vol, att)
-	}
-	if err := n.persist(); err != nil {
+	err := n.update(func() {
+		if stored != nil {
+			delete(n.stagings, att)
+			n.released[att] = released{VolumeID: vol, Epoch: stored.req.GetEpoch()}
+		}
+		if vol != "" {
+			n.tracker.Release(vol, att)
+		}
+	})
+	if err != nil {
 		return nil, status.Errorf(codes.Internal, "unstaging %s: saving the node state: %v", att, err)
 	}
 	return &volumenodev1alpha1.UnstageResponse{}, nil
@@ -334,25 +376,27 @@ func (n *Node) Unstage(ctx context.Context, req *volumenodev1alpha1.UnstageReque
 // Promote is node-local bookkeeping: the tracker's promotion.
 func (n *Node) Promote(_ context.Context, req *volumenodev1alpha1.PromoteRequest) (*volumenodev1alpha1.PromoteResponse, error) {
 	att := req.GetAttachmentId()
+	defer n.lockAttachment(att, req.GetVolumeId())()
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	vol, epoch, err := n.holderOf(att)
+	n.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 	if vol != req.GetVolumeId() || epoch != req.GetEpoch() {
 		return nil, eristatus.Conflict("attachment %s stages volume %s at epoch %d", att, vol, epoch)
 	}
-	if err := n.tracker.Promote(vol, epoch); err != nil {
-		return nil, err
-	}
-	if err := n.persist(); err != nil {
+	var perr error
+	if err := n.update(func() { perr = n.tracker.Promote(vol, epoch) }); perr != nil {
+		return nil, perr
+	} else if err != nil {
 		return nil, status.Errorf(codes.Internal, "promoting %s: saving the node state: %v", att, err)
 	}
 	return &volumenodev1alpha1.PromoteResponse{}, nil
 }
 
 // holderOf returns the volume and epoch attachment att stages or staged.
+// The caller holds n.mu.
 func (n *Node) holderOf(att string) (string, int64, error) {
 	if s := n.stagings[att]; s != nil {
 		return s.req.GetVolumeId(), s.req.GetEpoch(), nil
@@ -363,7 +407,16 @@ func (n *Node) holderOf(att string) (string, int64, error) {
 	return "", 0, status.Errorf(codes.NotFound, "attachment %s not found", att)
 }
 
-// persist writes the node state.
+// update applies change under n.mu and writes the node state. The write is
+// under n.mu too, so the file always holds the latest state.
+func (n *Node) update(change func()) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	change()
+	return n.persist()
+}
+
+// persist writes the node state. The caller holds n.mu.
 func (n *Node) persist() error {
 	st := &nodeState{
 		Version:  stateVersion,

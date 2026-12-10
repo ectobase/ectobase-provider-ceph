@@ -93,3 +93,10 @@ func (n *Node) daemonPID(att string) int {
 	}
 	return 0
 }
+
+func (n *Node) pending(att string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	s := n.stagings[att]
+	return s != nil && s.pending
+}
