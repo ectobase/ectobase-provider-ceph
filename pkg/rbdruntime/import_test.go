@@ -444,3 +444,28 @@ func TestRestartedImportKeepsTheResolvedManifest(t *testing.T) {
 		t.Fatal("the restarted import followed the moved tag")
 	}
 }
+
+// TestStalledDownloadIsRetried: a registry that stops sending makes the
+// attempt fail after the idle timeout, transiently, instead of leaving the
+// volume PROVISIONING forever without progress.
+func TestStalledDownloadIsRetried(t *testing.T) {
+	f, err := registry.PushDisk(t.Context(), "disks/stall", ocitest.Pattern(1<<20, 60), "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	cfg.RegistryIdleTimeout = 500 * time.Millisecond
+	rt := newRuntimeWith(t, cfg)
+	id := newVolumeID(t)
+	deleteLater(t, rt, id)
+	holdBlobs(t)
+	req := createReq(id, 16<<20, ociSourceOf(f.Reference))
+	if _, err := rt.CreateVolume(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	expectRetrying(t, rt, id, "sent no data")
+	registry.ReleaseBlobs()
+	if info := settle(t, rt, req); info.GetState() != ready {
+		t.Fatalf("the retried import ended %v %q", info.GetState(), info.GetMessage())
+	}
+}

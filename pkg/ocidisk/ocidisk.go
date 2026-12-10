@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -103,6 +104,9 @@ type Options struct {
 	PlainHTTP []string
 	// Client is the HTTP client. Default: oras-go's retrying client.
 	Client *http.Client
+	// IdleTimeout is how long a layer download may receive nothing before
+	// it fails with ErrStalled. Zero waits forever.
+	IdleTimeout time.Duration
 }
 
 // Artifact is a resolved and validated disk artifact.
@@ -123,6 +127,7 @@ type Artifact struct {
 	VirtualSize int64
 
 	repo *remote.Repository
+	idle time.Duration
 }
 
 // Resolve resolves reference (with digest, when set, pinning the manifest),
@@ -190,7 +195,7 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 	}
 	return &Artifact{
 		Reference: reference, Resolved: resolved, Manifest: desc, Layer: m.Layers[0],
-		Format: format, Compression: compression, VirtualSize: size, repo: repo,
+		Format: format, Compression: compression, VirtualSize: size, repo: repo, idle: opts.IdleTimeout,
 	}, nil
 }
 
@@ -238,35 +243,96 @@ func fetchJSON(ctx context.Context, repo *remote.Repository, desc ocispec.Descri
 	return nil
 }
 
+// ErrStalled: the registry sent no data for Options.IdleTimeout during a
+// layer download. The download is abandoned; a retry may succeed.
+var ErrStalled = errors.New("the registry sent no data for too long")
+
 // Open streams the disk image: the layer, decompressed. Reading it to the
 // end also checks the layer's size and digest; a mismatch is the last read's
-// error. Close it.
+// error. A download that receives nothing for Options.IdleTimeout, from the
+// request on, fails with an error wrapping ErrStalled. Close it.
 func (a *Artifact) Open(ctx context.Context) (io.ReadCloser, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	wd := newWatchdog(a.idle, func() { cancel(ErrStalled) })
+	stop := func() { wd.stop(); cancel(nil) }
 	body, err := a.repo.Fetch(ctx, a.Layer)
 	if err != nil {
-		return nil, fmt.Errorf("fetching layer %s: %w", a.Layer.Digest, err)
+		stop()
+		return nil, fmt.Errorf("fetching layer %s: %w", a.Layer.Digest, stalled(ctx, err))
 	}
-	vr := content.NewVerifyReader(body, a.Layer)
-	d := &diskReader{vr: vr, body: body}
+	vr := content.NewVerifyReader(&watchedReader{r: body, wd: wd, ctx: ctx}, a.Layer)
+	d := &diskReader{vr: vr, body: body, stop: stop}
 	switch a.Compression {
 	case CompressionNone:
 		d.r = vr
 	case CompressionGzip:
 		gz, err := gzip.NewReader(vr)
 		if err != nil {
-			_ = body.Close()
+			_ = d.Close()
 			return nil, fmt.Errorf("layer %s: %w", a.Layer.Digest, err)
 		}
 		d.r, d.closeDec = gz, func() { _ = gz.Close() }
 	case CompressionZstd:
 		zr, err := zstd.NewReader(vr, zstd.WithDecoderMaxWindow(maxZstdWindow), zstd.WithDecoderConcurrency(1))
 		if err != nil {
-			_ = body.Close()
+			_ = d.Close()
 			return nil, fmt.Errorf("layer %s: %w", a.Layer.Digest, err)
 		}
 		d.r, d.closeDec = zr, zr.Close
 	}
 	return d, nil
+}
+
+// stalled returns ErrStalled for an error caused by the watchdog's cancel.
+func stalled(ctx context.Context, err error) error {
+	if errors.Is(context.Cause(ctx), ErrStalled) {
+		return ErrStalled
+	}
+	return err
+}
+
+// watchdog calls fire after idle without a kick; a zero idle never fires.
+type watchdog struct {
+	t    *time.Timer
+	idle time.Duration
+}
+
+func newWatchdog(idle time.Duration, fire func()) *watchdog {
+	if idle <= 0 {
+		return &watchdog{}
+	}
+	return &watchdog{t: time.AfterFunc(idle, fire), idle: idle}
+}
+
+func (w *watchdog) kick() {
+	if w.t != nil {
+		w.t.Reset(w.idle)
+	}
+}
+
+func (w *watchdog) stop() {
+	if w.t != nil {
+		w.t.Stop()
+	}
+}
+
+// watchedReader kicks the watchdog on every read that returns data, and
+// reports the read the watchdog cut short as ErrStalled.
+type watchedReader struct {
+	r   io.Reader
+	wd  *watchdog
+	ctx context.Context
+}
+
+func (w *watchedReader) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	if n > 0 {
+		w.wd.kick()
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		err = stalled(w.ctx, err)
+	}
+	return n, err
 }
 
 // diskReader decompresses a layer and verifies it at the end.
@@ -275,6 +341,7 @@ type diskReader struct {
 	vr       *content.VerifyReader
 	body     io.Closer
 	closeDec func()
+	stop     func()
 	verified bool
 }
 
@@ -290,6 +357,8 @@ func (d *diskReader) Read(p []byte) (int, error) {
 		if verr := d.vr.Verify(); verr != nil {
 			return n, fmt.Errorf("the layer does not match its descriptor: %w", verr)
 		}
+		// Downloaded: the watchdog has nothing left to watch.
+		d.stop()
 	}
 	return n, err
 }
@@ -298,5 +367,7 @@ func (d *diskReader) Close() error {
 	if d.closeDec != nil {
 		d.closeDec()
 	}
-	return d.body.Close()
+	err := d.body.Close()
+	d.stop()
+	return err
 }

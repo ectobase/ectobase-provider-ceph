@@ -44,12 +44,13 @@ func tooLarge(format string, args ...any) error {
 	return &sourceError{reason: eristatus.ReasonSourceTooLarge, err: fmt.Errorf(format, args...)}
 }
 
-// sourceReader marks its read errors as the source's.
+// sourceReader marks its read errors as the source's, except a stalled
+// download, which the next attempt may complete.
 type sourceReader struct{ r io.Reader }
 
 func (s sourceReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, ocidisk.ErrStalled) {
 		err = sourceErr(err)
 	}
 	return n, err
@@ -163,7 +164,7 @@ func (r *Runtime) pinResolved(ctx context.Context, id string, attempt int, diges
 // importOnce resolves the source, recreates the image and writes the disk.
 func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage, c claim) error {
 	size := c.size
-	opts := ocidisk.Options{PlainHTTP: r.cfg.PlainHTTPRegistries}
+	opts := ocidisk.Options{PlainHTTP: r.cfg.PlainHTTPRegistries, IdleTimeout: r.cfg.RegistryIdleTimeout}
 	if a := src.GetRegistryAuth(); a != nil {
 		opts.Auth = &ocidisk.Auth{Username: a.GetUsername(), Password: a.GetPassword(), IdentityToken: a.GetIdentityToken()}
 	}
@@ -194,6 +195,9 @@ func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev
 		return fmt.Errorf("recreating the image: %w", err)
 	}
 	disk, err := art.Open(ctx)
+	if errors.Is(err, ocidisk.ErrStalled) {
+		return err
+	}
 	if err != nil {
 		return sourceErr(err)
 	}

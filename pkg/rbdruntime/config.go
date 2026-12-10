@@ -15,6 +15,9 @@ import (
 // DefaultLockTimeout bounds how long a call waits for a volume's record lock.
 const DefaultLockTimeout = 30 * time.Second
 
+// DefaultRegistryIdleTimeout: see Config.RegistryIdleTimeout.
+const DefaultRegistryIdleTimeout = 2 * time.Minute
+
 // Config configures a Runtime.
 type Config struct {
 	// ConfPath is the ceph.conf the provider connects with. Required.
@@ -39,6 +42,10 @@ type Config struct {
 	// PlainHTTPRegistries are registries (host:port) reached over plain
 	// HTTP, e.g. a test registry. Every other registry is reached over HTTPS.
 	PlainHTTPRegistries []string
+	// RegistryIdleTimeout is how long a layer download may receive nothing
+	// before the attempt fails (transiently: the next CreateVolume retries
+	// it). Default DefaultRegistryIdleTimeout.
+	RegistryIdleTimeout time.Duration
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -71,6 +78,9 @@ func (c *Config) complete() error {
 	}
 	if c.Prlimit == "" {
 		c.Prlimit = "prlimit"
+	}
+	if c.RegistryIdleTimeout <= 0 {
+		c.RegistryIdleTimeout = DefaultRegistryIdleTimeout
 	}
 	if c.LockTimeout <= 0 {
 		c.LockTimeout = DefaultLockTimeout

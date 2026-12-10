@@ -6,11 +6,13 @@ package ocidisk_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/ocidisk"
@@ -302,4 +304,32 @@ func readDisk(t *testing.T, reference string) ([]byte, error) {
 	}
 	defer func() { _ = rc.Close() }()
 	return io.ReadAll(rc)
+}
+
+// TestOpenStalls: a download that receives nothing for the idle timeout
+// fails with ErrStalled.
+func TestOpenStalls(t *testing.T) {
+	p, err := registry.Push(t.Context(), ocitest.Artifact{
+		Repository: "disks/stall", Tag: "1",
+		LayerMediaType: ocitest.ArtifactType + ".raw", Layer: ocitest.Pattern(4096, 8), VirtualSize: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := opts()
+	o.IdleTimeout = 300 * time.Millisecond
+	art, err := ocidisk.Resolve(t.Context(), p.Reference, "", o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.HoldBlobs()
+	defer registry.ReleaseBlobs()
+	start := time.Now()
+	rc, err := art.Open(t.Context())
+	if err == nil {
+		_ = rc.Close()
+	}
+	if !errors.Is(err, ocidisk.ErrStalled) || time.Since(start) > 5*time.Second {
+		t.Fatalf("Open from a registry that sends nothing = %v after %v, want ErrStalled after 300ms", err, time.Since(start))
+	}
 }
