@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -42,16 +43,42 @@ func (r *Runtime) fenceHosts(id string, addrs []string) ([]string, error) {
 	for _, ref := range refused {
 		r.log.Error("not blocklisting a lost host's address", "volume", id, "addr", ref.addr, "why", ref.why)
 	}
-	for _, cidr := range ranges {
-		r.log.Info("blocklisting a lost host's address range", "volume", id, "range", cidr, "expire", r.cfg.BlocklistDuration)
-		if err := r.cluster.blocklistRange(cidr, r.cfg.BlocklistDuration); err != nil {
-			return nil, err
-		}
+	done, skipped, err := blocklistHostRanges(ranges, func(cidr string) error {
+		r.log.Info("blocklisting a lost host's address", "volume", id, "range", cidr, "expire", r.cfg.BlocklistDuration)
+		return r.cluster.blocklistRange(cidr, r.cfg.BlocklistDuration)
+	})
+	for _, s := range skipped {
+		r.log.Error("not blocklisting a lost host's address: Ceph refused it", "volume", id, "range", s.addr, "why", s.why)
 	}
-	if err := r.cluster.blocklisted(len(ranges)); err != nil {
+	if err != nil {
 		return nil, err
 	}
-	return ranges, nil
+	if err := r.cluster.blocklisted(len(done)); err != nil {
+		return nil, err
+	}
+	return done, nil
+}
+
+// blocklistHostRanges blocklists each range with add, and returns those it
+// blocklisted and those it skipped. A range the monitors refuse as invalid
+// (EINVAL: one they cannot parse, though Go did) is skipped: no retry can
+// blocklist it, and failing would block the recovery for good. Any other
+// error (a monitor unreachable, a timeout) fails, and the Fence is retried.
+func blocklistHostRanges(ranges []string, add func(cidr string) error) ([]string, []refusal, error) {
+	var done []string
+	var skipped []refusal
+	for _, cidr := range ranges {
+		err := add(cidr)
+		switch {
+		case errno(err) == int(syscall.EINVAL):
+			skipped = append(skipped, refusal{cidr, err.Error()})
+		case err != nil:
+			return done, skipped, err
+		default:
+			done = append(done, cidr)
+		}
+	}
+	return done, skipped, nil
 }
 
 // refusal is a host address Fence does not blocklist, and why.

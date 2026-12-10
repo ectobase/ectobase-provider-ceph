@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -216,6 +217,57 @@ func collectAddrvecs(t *testing.T, out []byte, into *[]string) {
 		t.Fatal(err)
 	}
 	walk(v)
+}
+
+// errnoErr is a Ceph error with an errno, as go-ceph returns one.
+type errnoErr int
+
+func (e errnoErr) Error() string  { return fmt.Sprintf("ret=%d", int(e)) }
+func (e errnoErr) ErrorCode() int { return int(e) }
+
+// TestBlocklistHostRanges: a range the monitors refuse as invalid (EINVAL)
+// is skipped, and the others are still blocklisted; any other error fails
+// the Fence, which core retries.
+func TestBlocklistHostRanges(t *testing.T) {
+	var added []string
+	add := func(answers map[string]error) func(string) error {
+		added = nil
+		return func(cidr string) error {
+			added = append(added, cidr)
+			if err := answers[cidr]; err != nil {
+				return fmt.Errorf("mon command osd blocklist: %w", err)
+			}
+			return nil
+		}
+	}
+	done, skipped, err := blocklistHostRanges([]string{"192.0.2.1/32", "192.0.2.2/32", "192.0.2.3/32"},
+		add(map[string]error{"192.0.2.2/32": errnoErr(-int(syscall.EINVAL))}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(done, []string{"192.0.2.1/32", "192.0.2.3/32"}) || !slices.Equal(added, []string{"192.0.2.1/32", "192.0.2.2/32", "192.0.2.3/32"}) {
+		t.Errorf("blocklisted %v (tried %v)", done, added)
+	}
+	if len(skipped) != 1 || skipped[0].addr != "192.0.2.2/32" || skipped[0].why == "" {
+		t.Errorf("skipped %v", skipped)
+	}
+	for _, transient := range []error{errnoErr(-int(syscall.ETIMEDOUT)), errnoErr(-int(syscall.EAGAIN)), errors.New("no errno")} {
+		if _, _, err := blocklistHostRanges([]string{"192.0.2.1/32", "192.0.2.2/32"}, add(map[string]error{"192.0.2.1/32": transient})); err == nil {
+			t.Errorf("%v did not fail", transient)
+		}
+	}
+}
+
+// TestCephRefusesAnInvalidRangeWithEINVAL: the monitors answer EINVAL to
+// a range they cannot parse (the review's ::/0 and 0.0.0.0/0, which Go
+// parses), which is what blocklistHostRanges skips.
+func TestCephRefusesAnInvalidRangeWithEINVAL(t *testing.T) {
+	c, _ := testStore(t)
+	for _, cidr := range []string{"::/0", "0.0.0.0/0"} {
+		if err := c.blocklistRange(cidr, time.Second); errno(err) != int(syscall.EINVAL) {
+			t.Errorf("blocklisting %s: %v, want EINVAL", cidr, err)
+		}
+	}
 }
 
 // blocklistedRanges returns the ranges on the OSD blocklist, as Ceph
