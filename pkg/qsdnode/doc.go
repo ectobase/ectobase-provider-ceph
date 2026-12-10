@@ -7,8 +7,9 @@
 // opens the image with librbd as the attachment's cephx user.
 //
 // Everything lives in the state directory: node.json (the node-tier
-// tracker, the staging requests and the released stagings) and one
-// directory per attachment with ceph.conf, keyring, vhost.sock, qsd.pid and
-// qsd.log. Daemons run in their own process groups and outlive the node
+// tracker, the staging requests and the released stagings) and, under att/,
+// one directory per attachment with ceph.conf, keyring, vhost.sock, qsd.pid
+// and qsd.log. The subdirectory keeps an attachment id from colliding with
+// the node's own files. Daemons run in their own process groups and outlive the node
 // agent, which re-adopts them when it starts.
 package qsdnode

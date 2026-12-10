@@ -47,7 +47,7 @@ func New(opts Options) (*Node, error) {
 	if err := opts.complete(); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(opts.StateDir, 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(opts.StateDir, stagingsDir), 0o700); err != nil {
 		return nil, err
 	}
 	st, err := loadState(opts.StateDir)
@@ -83,13 +83,13 @@ func New(opts Options) (*Node, error) {
 			n.log.Warn("the staging's qemu-storage-daemon is not running; the next Stage restarts it", "attachment", att)
 		}
 	}
-	entries, err := os.ReadDir(opts.StateDir)
+	entries, err := os.ReadDir(filepath.Join(opts.StateDir, stagingsDir))
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range entries {
 		if e.IsDir() && n.stagings[e.Name()] == nil {
-			n.log.Warn("a staging directory without a staging is left alone", "dir", filepath.Join(opts.StateDir, e.Name()))
+			n.log.Warn("a staging directory without a staging is left alone", "dir", filepath.Join(opts.StateDir, stagingsDir, e.Name()))
 		}
 	}
 	return n, nil
@@ -109,7 +109,7 @@ func (n *Node) identity() *identity.Server {
 	}
 }
 
-func (n *Node) dir(att string) string    { return filepath.Join(n.opts.StateDir, att) }
+func (n *Node) dir(att string) string    { return filepath.Join(n.opts.StateDir, stagingsDir, att) }
 func (n *Node) socket(att string) string { return filepath.Join(n.dir(att), socketFile) }
 
 func (n *Node) response(att string) *volumenodev1alpha1.StageResponse {

@@ -62,7 +62,7 @@ func TestStageServesTheVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sock := filepath.Join(dir, att, socketFile)
+	sock := filepath.Join(dir, stagingsDir, att, socketFile)
 	if got := resp.GetDevice().GetVhostUserBlkSocket(); got != sock {
 		t.Fatalf("device socket %q, want %q", got, sock)
 	}
@@ -70,7 +70,7 @@ func TestStageServesTheVolume(t *testing.T) {
 		t.Fatal("Stage without encryption reported decrypted")
 	}
 	for _, f := range []string{keyringFile, confFile} {
-		if fi, err := os.Stat(filepath.Join(dir, att, f)); err != nil || fi.Mode().Perm() != 0o600 {
+		if fi, err := os.Stat(filepath.Join(dir, stagingsDir, att, f)); err != nil || fi.Mode().Perm() != 0o600 {
 			t.Fatalf("%s: %v, want mode 0600", f, err)
 		}
 	}
@@ -92,7 +92,7 @@ func TestStageServesTheVolume(t *testing.T) {
 	if processMatches(pid, sock) {
 		t.Fatal("the daemon survived Unstage")
 	}
-	if _, err := os.Stat(filepath.Join(dir, att)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, stagingsDir, att)); !os.IsNotExist(err) {
 		t.Fatalf("Unstage left the staging's directory: %v", err)
 	}
 	_, err = n.Stage(t.Context(), req)
@@ -129,7 +129,7 @@ func TestRestartReadoptsTheDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for processMatches(pid, filepath.Join(dir, att, socketFile)) {
+	for processMatches(pid, filepath.Join(dir, stagingsDir, att, socketFile)) {
 		if time.Now().After(deadline) {
 			t.Fatal("the killed daemon is still running")
 		}
@@ -196,7 +196,7 @@ func TestFailedStageLeavesNoTrace(t *testing.T) {
 	if _, err := n.Stage(t.Context(), wrong); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Stage with a wrong key = %v, want Unavailable", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, att)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dir, stagingsDir, att)); !os.IsNotExist(err) {
 		t.Fatalf("a failed Stage left its directory: %v", err)
 	}
 	unstageLater(t, n, good)
@@ -234,7 +234,7 @@ func TestPromote(t *testing.T) {
 
 func TestOrphanDirectoriesAreLeftAlone(t *testing.T) {
 	dir := shortDir(t)
-	orphan := filepath.Join(dir, "att-orphan")
+	orphan := filepath.Join(dir, stagingsDir, "att-orphan")
 	if err := os.MkdirAll(orphan, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +344,7 @@ func TestUnstageStopsWithinItsDeadline(t *testing.T) {
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("Unstage took %v, past its 2s deadline", took)
 	}
-	if syscall.Kill(pid, 0) == nil && processMatches(pid, filepath.Join(dir, att, socketFile)) {
+	if syscall.Kill(pid, 0) == nil && processMatches(pid, filepath.Join(dir, stagingsDir, att, socketFile)) {
 		t.Fatal("the daemon survived Unstage")
 	}
 }

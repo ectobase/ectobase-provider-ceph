@@ -21,6 +21,10 @@ import (
 
 // The files of one staging, in <state>/<attachment>/.
 const (
+	// stagingsDir, in the state directory, holds one directory per
+	// staging, apart from the node's own files: an attachment id can be
+	// any valid id, "node.json" too.
+	stagingsDir = "att"
 	confFile    = "ceph.conf"
 	keyringFile = "keyring"
 	socketFile  = "vhost.sock"
