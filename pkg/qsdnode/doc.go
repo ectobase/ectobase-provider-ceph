@@ -10,6 +10,12 @@
 // tracker, the staging requests and the released stagings) and, under att/,
 // one directory per attachment with ceph.conf, keyring, vhost.sock, qsd.pid
 // and qsd.log. The subdirectory keeps an attachment id from colliding with
-// the node's own files. Daemons run in their own process groups and outlive the node
+// the node's own files. node.json holds no credential: the key is only in the
+// staging's keyring, while the staging lives.
+//
+// The default state directory is on /run, a tmpfs: a host reboot clears the
+// node-tier tombstones and active epochs together with the daemons, which
+// die with the host. That is acceptable: no staging survives to be
+// confused, and the central tier's fencing still holds. Daemons run in their own process groups and outlive the node
 // agent, which re-adopts them when it starts.
 package qsdnode

@@ -26,7 +26,11 @@ type nodeState struct {
 	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
 	// Stagings are the live and the pending stagings, by attachment id.
 	Stagings map[string]stagingState `json:"stagings,omitempty"`
-	// Released are the unstaged attachments, for a repeated Promote.
+	// Released are the unstaged attachments, for a repeated Promote and to
+	// keep a released id off other volumes. Like the tracker's tombstones
+	// they are never pruned: they grow by one small entry per attachment
+	// staged since boot, and the state directory on /run (tmpfs) starts
+	// empty at each boot.
 	Released map[string]released `json:"released,omitempty"`
 }
 
