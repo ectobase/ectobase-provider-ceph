@@ -33,6 +33,8 @@ type Node struct {
 
 	opts Options
 	log  *slog.Logger
+	// exe is exeName(opts.QemuStorageDaemon), for adoption.
+	exe string
 
 	mu       sync.Mutex
 	tracker  *subject.Tracker
@@ -50,6 +52,13 @@ func New(opts Options) (*Node, error) {
 	if err := os.MkdirAll(filepath.Join(opts.StateDir, stagingsDir), 0o700); err != nil {
 		return nil, err
 	}
+	// The daemons' command lines name their sockets by the canonical path:
+	// another spelling of the state directory must still adopt them.
+	canonical, err := filepath.EvalSymlinks(opts.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	opts.StateDir = canonical
 	st, err := loadState(opts.StateDir)
 	if err != nil {
 		return nil, err
@@ -57,6 +66,7 @@ func New(opts Options) (*Node, error) {
 	n := &Node{
 		opts:     opts,
 		log:      opts.Log,
+		exe:      exeName(opts.QemuStorageDaemon),
 		tracker:  subject.NewTracker(subject.NodeTier),
 		stagings: map[string]*volumenodev1alpha1.StageRequest{},
 		released: map[string]released{},
@@ -76,7 +86,7 @@ func New(opts Options) (*Node, error) {
 			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
 		}
 		n.stagings[att] = req
-		if d, ok := adopt(n.dir(att)); ok {
+		if d, ok := adopt(n.dir(att), n.exe); ok {
 			n.daemons[att] = d
 			n.log.Info("re-adopted qemu-storage-daemon", "attachment", att, "pid", d.pid)
 		} else {
@@ -213,7 +223,7 @@ func (n *Node) ensureRunning(ctx context.Context, att string, conn rbdconn.Conne
 func (n *Node) stopAndRemove(ctx context.Context, att string) error {
 	d := n.daemons[att]
 	if d == nil {
-		d, _ = adopt(n.dir(att))
+		d, _ = findDaemon(n.dir(att), n.exe)
 	}
 	if d != nil {
 		if err := d.stopCtx(ctx, n.opts.StopTimeout); err != nil {

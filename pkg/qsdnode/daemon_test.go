@@ -77,7 +77,7 @@ func TestDaemonLifecycle(t *testing.T) {
 		t.Fatalf("the daemon's environment is %q (%v), want %q", env, err, want)
 	}
 
-	adopted, ok := adopt(dir)
+	adopted, ok := adopt(dir, qsdExe)
 	if !ok || adopted.pid != d.pid || !adopted.alive() {
 		t.Fatalf("adopt = %+v, %v; want the running daemon", adopted, ok)
 	}
@@ -87,7 +87,7 @@ func TestDaemonLifecycle(t *testing.T) {
 	if d.alive() || adopted.alive() {
 		t.Fatal("the stopped daemon is alive")
 	}
-	if _, ok := adopt(dir); ok {
+	if _, ok := adopt(dir, qsdExe); ok {
 		t.Fatal("adopt found a stopped daemon")
 	}
 }
@@ -111,7 +111,7 @@ func TestAdoptChecksTheCommandLine(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, pidFile), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := adopt(dir); ok {
+	if _, ok := adopt(dir, qsdExe); ok {
 		t.Fatal("adopt took a reused pid for the daemon")
 	}
 }
@@ -162,7 +162,7 @@ func TestDaemonOutlivesItsAgent(t *testing.T) {
 	if !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
 		t.Fatalf("the stand-in agent ended with %v, want SIGKILL: %s", err, out)
 	}
-	d, ok := adopt(dir)
+	d, ok := adopt(dir, qsdExe)
 	if !ok || !d.alive() {
 		t.Fatal("the daemon did not survive its agent")
 	}
@@ -196,5 +196,58 @@ func TestStopFitsTheDeadline(t *testing.T) {
 	}
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("stop took %v, past the caller's 1s deadline", took)
+	}
+}
+
+// qsdExe is the executable name adoption checks in these tests.
+const qsdExe = "qemu-storage-daemon"
+
+// TestFindDaemonWithoutPidfile: an agent that crashed between starting the
+// daemon and writing its pidfile left a daemon that only its command line
+// names; it is found by its socket.
+func TestFindDaemonWithoutPidfile(t *testing.T) {
+	dir, args := newFileStaging(t)
+	d, err := startDaemon(context.Background(), qsdExe, dir, args, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.stop(time.Second) })
+	if err := os.Remove(filepath.Join(dir, pidFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := adopt(dir, qsdExe); ok {
+		t.Fatal("adopt found a daemon without a pidfile")
+	}
+	found, ok := findDaemon(dir, qsdExe)
+	if !ok || found.pid != d.pid {
+		t.Fatalf("findDaemon = %+v, %v; want pid %d", found, ok, d.pid)
+	}
+	if err := found.stop(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := findDaemon(dir, qsdExe); ok {
+		t.Fatal("findDaemon found a stopped daemon")
+	}
+}
+
+// TestAdoptChecksTheExecutable: a live process whose command line names
+// the staging's socket but that is not qemu-storage-daemon is no daemon.
+func TestAdoptChecksTheExecutable(t *testing.T) {
+	dir, _ := newFileStaging(t)
+	sock := filepath.Join(dir, socketFile)
+	impostor := exec.Command("sh", "-c", "sleep 600; :", "sh", "addr.path="+sock)
+	if err := impostor.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = impostor.Process.Kill(); _ = impostor.Wait() })
+	if err := os.WriteFile(filepath.Join(dir, pidFile), []byte(strconv.Itoa(impostor.Process.Pid)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if _, ok := adopt(dir, qsdExe); ok {
+		t.Fatal("adopt took a shell naming the socket for the daemon")
+	}
+	if d, ok := findDaemon(dir, qsdExe); ok {
+		t.Fatalf("findDaemon took pid %d, a shell naming the socket, for the daemon", d.pid)
 	}
 }

@@ -89,7 +89,7 @@ func TestStageServesTheVolume(t *testing.T) {
 			t.Fatalf("Unstage (idempotent): %v", err)
 		}
 	}
-	if processMatches(pid, sock) {
+	if processMatches(pid, sock, qsdExe) {
 		t.Fatal("the daemon survived Unstage")
 	}
 	if _, err := os.Stat(filepath.Join(dir, stagingsDir, att)); !os.IsNotExist(err) {
@@ -129,7 +129,7 @@ func TestRestartReadoptsTheDaemon(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(10 * time.Second)
-	for processMatches(pid, filepath.Join(dir, stagingsDir, att, socketFile)) {
+	for processMatches(pid, filepath.Join(dir, stagingsDir, att, socketFile), qsdExe) {
 		if time.Now().After(deadline) {
 			t.Fatal("the killed daemon is still running")
 		}
@@ -344,7 +344,7 @@ func TestUnstageStopsWithinItsDeadline(t *testing.T) {
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("Unstage took %v, past its 2s deadline", took)
 	}
-	if syscall.Kill(pid, 0) == nil && processMatches(pid, filepath.Join(dir, stagingsDir, att, socketFile)) {
+	if syscall.Kill(pid, 0) == nil && processMatches(pid, filepath.Join(dir, stagingsDir, att, socketFile), qsdExe) {
 		t.Fatal("the daemon survived Unstage")
 	}
 }

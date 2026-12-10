@@ -39,6 +39,8 @@ const (
 type daemon struct {
 	pid int
 	dir string
+	// exe is exeName of the daemon binary, for an adopted daemon.
+	exe string
 	// exited is closed when a daemon this process started has exited; nil
 	// for an adopted one, which is not this process's child.
 	exited chan struct{}
@@ -160,21 +162,40 @@ func (d *daemon) alive() bool {
 			return true
 		}
 	}
-	return processMatches(d.pid, filepath.Join(d.dir, socketFile))
+	return processMatches(d.pid, filepath.Join(d.dir, socketFile), d.exe)
+}
+
+// exeName is the executable name processMatches checks for the daemon
+// binary bin: the base name of the file it resolves to. Only the base name
+// is compared: an upgrade replaces the binary (a new Nix store path, or a
+// deleted file), and the daemons started before it must still be adopted.
+func exeName(bin string) string {
+	if p, err := exec.LookPath(bin); err == nil {
+		bin = p
+	}
+	if p, err := filepath.EvalSymlinks(bin); err == nil {
+		bin = p
+	}
+	return filepath.Base(bin)
 }
 
 // processMatches reports whether pid is alive and is the daemon serving
-// sock: its command line names the socket. A reused pid, or a zombie (empty
-// command line), does not match.
-func processMatches(pid int, sock string) bool {
+// sock: its command line names the socket and its executable is named exe.
+// A reused pid, a zombie (empty command line), or another program naming
+// the socket (a shell, a grep) does not match.
+func processMatches(pid int, sock, exe string) bool {
 	if pid <= 0 || syscall.Kill(pid, 0) != nil {
 		return false
 	}
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil || !bytes.Contains(b, []byte("addr.path="+qemuOpt(sock))) {
+		return false
+	}
+	target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {
 		return false
 	}
-	return bytes.Contains(b, []byte("addr.path="+qemuOpt(sock)))
+	return filepath.Base(strings.TrimSuffix(target, " (deleted)")) == exe
 }
 
 // killWait is how long stop waits for the daemon to exit after SIGKILL.
@@ -221,15 +242,38 @@ func (d *daemon) waitGone(timeout time.Duration) bool {
 	return true
 }
 
-// adopt returns the running daemon of the staging in dir, from its pidfile.
-func adopt(dir string) (*daemon, bool) {
+// adopt returns the running daemon of the staging in dir, from its
+// pidfile; exe is exeName of the daemon binary.
+func adopt(dir, exe string) (*daemon, bool) {
 	b, err := os.ReadFile(filepath.Join(dir, pidFile))
 	if err != nil {
 		return nil, false
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-	if err != nil || !processMatches(pid, filepath.Join(dir, socketFile)) {
+	if err != nil || !processMatches(pid, filepath.Join(dir, socketFile), exe) {
 		return nil, false
 	}
-	return &daemon{pid: pid, dir: dir}, true
+	return &daemon{pid: pid, dir: dir, exe: exe}, true
+}
+
+// findDaemon returns the running daemon of the staging in dir: from its
+// pidfile, or else by scanning /proc for the daemon serving its socket. An
+// agent that crashed between starting a daemon and writing its pidfile left
+// one only the scan finds.
+func findDaemon(dir, exe string) (*daemon, bool) {
+	if d, ok := adopt(dir, exe); ok {
+		return d, true
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, false
+	}
+	sock := filepath.Join(dir, socketFile)
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err == nil && processMatches(pid, sock, exe) {
+			return &daemon{pid: pid, dir: dir, exe: exe}, true
+		}
+	}
+	return nil, false
 }

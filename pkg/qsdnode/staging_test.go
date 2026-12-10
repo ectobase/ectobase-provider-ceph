@@ -66,3 +66,30 @@ func TestSocketPathLimit(t *testing.T) {
 	}
 	waitServing(t, base.StateDir, 0)
 }
+
+// TestAnotherSpellingOfTheStateDirAdopts: the state directory is
+// canonicalized, so a node started with a symlink to it, or with a
+// redundant path, re-adopts the daemons the command lines name by the
+// canonical path.
+func TestAnotherSpellingOfTheStateDirAdopts(t *testing.T) {
+	n, opts := newFakeNode(t)
+	const att = "att-1"
+	if _, err := n.Stage(t.Context(), fakeReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	pid := n.daemonPID(att)
+	link := filepath.Join(shortDir(t), "l")
+	if err := os.Symlink(opts.StateDir, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, spelling := range []string{link, opts.StateDir + "/./"} {
+		o := opts
+		o.StateDir = spelling
+		if got := mustNew(t, o).daemonPID(att); got != pid {
+			t.Fatalf("a node on %s adopted pid %d, want %d", spelling, got, pid)
+		}
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+}
