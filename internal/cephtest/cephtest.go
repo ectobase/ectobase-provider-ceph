@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/testreap"
 )
 
 const (
@@ -59,6 +61,9 @@ type Cluster struct {
 	MonHost string
 
 	container string
+	// unwatch stops the watcher that removes the container and Dir should
+	// the test process die without Stop.
+	unwatch func()
 }
 
 var shared *Cluster
@@ -117,7 +122,8 @@ func StartWith(ctx context.Context, o Options) (*Cluster, error) {
 		}
 		ports[i] = strconv.Itoa(port)
 	}
-	dir, err := os.MkdirTemp("", "cephtest-")
+	ReapOrphans()
+	dir, err := os.MkdirTemp("", testreap.Prefix("cephtest")+"*")
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +132,7 @@ func StartWith(ctx context.Context, o Options) (*Cluster, error) {
 		ConfPath:    filepath.Join(dir, "ceph.conf"),
 		KeyringPath: filepath.Join(dir, "ceph.client.admin.keyring"),
 		Pool:        Pool,
-		container:   fmt.Sprintf("ectobase-cephtest-%d-%s", os.Getpid(), ports[0]),
+		container:   testreap.Prefix(containerKind) + ports[0],
 	}
 	args := []string{"run", "-d", "--rm", "--name", c.container, "--network", "host",
 		"-e", "MON_PORTS=" + strings.Join(ports, " "), "-e", "CEPH_POOL=" + Pool,
@@ -134,6 +140,11 @@ func StartWith(ctx context.Context, o Options) (*Cluster, error) {
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("cephtest: docker run: %w: %s", err, bytes.TrimSpace(out))
+	}
+	// A test timeout panics, past every deferred Stop.
+	if c.unwatch, err = testreap.OnExit("docker rm -f -v " + testreap.Quote(c.container) + " >/dev/null 2>&1; rm -rf " + testreap.Quote(dir)); err != nil {
+		c.Stop()
+		return nil, err
 	}
 	if err := c.waitHealthy(ctx); err != nil {
 		logs := c.logs()
@@ -269,6 +280,9 @@ func (c *Cluster) Stop() {
 	// the way `--rm` does on a normal exit.
 	_ = exec.Command("docker", "rm", "-f", "-v", c.container).Run()
 	_ = os.RemoveAll(c.Dir)
+	if c.unwatch != nil {
+		c.unwatch()
+	}
 }
 
 func (c *Cluster) logs() string {
@@ -306,4 +320,25 @@ func (c *Cluster) StopMon(name string) error {
 		return fmt.Errorf("cephtest: stopping mon.%s: %w: %s", name, err, bytes.TrimSpace(out))
 	}
 	return nil
+}
+
+// containerKind names the test clusters' containers:
+// ectobase-cephtest-<pid>-<port>.
+const containerKind = "ectobase-cephtest"
+
+// ReapOrphans removes the containers and directories of test clusters
+// whose test process is gone (a timeout's panic, a SIGKILL) and whose
+// watcher did not remove them. StartWith calls it.
+func ReapOrphans() {
+	out, err := exec.Command("docker", "ps", "-a", "--filter", "name="+containerKind+"-", "--format", "{{.Names}}").Output()
+	if err == nil {
+		for _, name := range strings.Fields(string(out)) {
+			if testreap.Orphaned(containerKind, name) {
+				_ = exec.Command("docker", "rm", "-f", "-v", name).Run()
+			}
+		}
+	}
+	for _, d := range testreap.OrphanedDirs("cephtest") {
+		_ = os.RemoveAll(d)
+	}
 }

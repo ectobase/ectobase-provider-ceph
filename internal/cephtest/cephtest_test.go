@@ -5,17 +5,41 @@ package cephtest_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ceph/go-ceph/rbd"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 )
 
-func TestMain(m *testing.M) { os.Exit(cephtest.Run(m)) }
+// abandonEnv makes the test binary a test process that starts a cluster,
+// writes its container's name and directory to the file the variable
+// names, and waits to be killed.
+const abandonEnv = "ECTOBASE_CEPHTEST_ABANDON"
+
+func TestMain(m *testing.M) {
+	if out := os.Getenv(abandonEnv); out != "" {
+		c, err := cephtest.Start(context.Background())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(out+".tmp", []byte(c.Container()+"\n"+c.Dir), 0o600); err != nil || os.Rename(out+".tmp", out) != nil {
+			os.Exit(2)
+		}
+		select {}
+	}
+	os.Exit(cephtest.Run(m))
+}
 
 // TestCreateAndRemoveImage is the spec §6 smoke test: go-ceph creates,
 // writes, reads and removes an RBD image on the test cluster.
@@ -109,5 +133,81 @@ func TestVolumesAndUsers(t *testing.T) {
 		t.Fatal("the user opened the image of another namespace")
 	} else if errors.Is(err, rbd.ErrNotFound) {
 		t.Fatalf("the other namespace's image looks missing, not forbidden: %v", err)
+	}
+}
+
+// TestAnAbandonedClusterIsRemoved: a test process that dies without its
+// deferred Stop (a test timeout panics; here SIGKILL) leaves no container
+// and no directory: its watcher removes them.
+func TestAnAbandonedClusterIsRemoved(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "cluster")
+	child := exec.Command(os.Args[0], "-test.run=^$")
+	child.Env = append(os.Environ(), abandonEnv+"="+out)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	var b []byte
+	deadline := time.Now().Add(3 * time.Minute)
+	for {
+		var err error
+		if b, err = os.ReadFile(out); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the abandoned test process started no cluster")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	container, dir, _ := strings.Cut(string(b), "\n")
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	deadline = time.Now().Add(60 * time.Second)
+	for {
+		_, statErr := os.Stat(dir)
+		if exec.Command("docker", "inspect", container).Run() != nil && errors.Is(statErr, os.ErrNotExist) {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = exec.Command("docker", "rm", "-f", "-v", container).Run()
+			t.Fatalf("the killed test process's container %s or directory %s outlived it", container, dir)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// TestReapOrphans: a container and a directory whose test process is gone
+// (and whose watcher too) are removed by the next cluster's start; those of
+// a live process are not.
+func TestReapOrphans(t *testing.T) {
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatal(err)
+	}
+	image := os.Getenv(cephtest.ImageEnv)
+	if image == "" {
+		image = cephtest.DefaultImage
+	}
+	orphan := fmt.Sprintf("ectobase-cephtest-%d-1", dead.Process.Pid)
+	if out, err := exec.Command("docker", "create", "--name", orphan, image).CombinedOutput(); err != nil {
+		t.Fatalf("docker create: %v: %s", err, out)
+	}
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", "-v", orphan).Run() })
+	orphanDir := filepath.Join(os.TempDir(), fmt.Sprintf("cephtest-%d-x", dead.Process.Pid))
+	if err := os.Mkdir(orphanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(orphanDir) })
+	cephtest.ReapOrphans()
+	if exec.Command("docker", "inspect", orphan).Run() == nil {
+		t.Fatalf("the orphaned container %s is still there", orphan)
+	}
+	if _, err := os.Stat(orphanDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the orphaned directory %s is still there (%v)", orphanDir, err)
+	}
+	if exec.Command("docker", "inspect", cephtest.Shared(t).Container()).Run() != nil {
+		t.Fatal("ReapOrphans removed the live test process's cluster")
 	}
 }

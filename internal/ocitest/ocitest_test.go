@@ -7,7 +7,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -135,5 +143,71 @@ func TestHoldBlobs(t *testing.T) {
 	r.ReleaseBlobs()
 	if err := <-done; err != nil {
 		t.Fatalf("the released download failed: %v", err)
+	}
+}
+
+// abandonEnv makes the test binary a test process that starts a registry,
+// writes its pid and directory to the file the variable names, and waits
+// to be killed.
+const abandonEnv = "ECTOBASE_OCITEST_ABANDON"
+
+func TestMain(m *testing.M) {
+	if out := os.Getenv(abandonEnv); out != "" {
+		r, err := ocitest.Start(context.Background())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		if err := os.WriteFile(out+".tmp", fmt.Appendf(nil, "%d\n%s", r.Pid(), r.Dir()), 0o600); err != nil || os.Rename(out+".tmp", out) != nil {
+			os.Exit(2)
+		}
+		select {}
+	}
+	os.Exit(m.Run())
+}
+
+// TestAnAbandonedRegistryIsStopped: a test process that dies without its
+// deferred Close (a test timeout panics; here SIGKILL) leaves no registry
+// running and no directory: its watcher stops and removes them.
+func TestAnAbandonedRegistryIsStopped(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "registry")
+	child := exec.Command(os.Args[0], "-test.run=^$")
+	child.Env = append(os.Environ(), abandonEnv+"="+out)
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	var b []byte
+	deadline := time.Now().Add(time.Minute)
+	for {
+		var err error
+		if b, err = os.ReadFile(out); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the abandoned test process started no registry")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	pidStr, dir, _ := strings.Cut(string(b), "\n")
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	deadline = time.Now().Add(30 * time.Second)
+	for {
+		_, statErr := os.Stat(dir)
+		if syscall.Kill(pid, 0) != nil && errors.Is(statErr, os.ErrNotExist) {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("the killed test process's registry (pid %d) or directory %s outlived it", pid, dir)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }

@@ -22,6 +22,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/testreap"
 )
 
 // Registry is a running registry, reached over plain HTTP at Host through a
@@ -33,6 +35,9 @@ type Registry struct {
 	cmd   *exec.Cmd
 	dir   string
 	proxy *httptest.Server
+	// unwatch stops the watcher that stops the registry and removes dir
+	// should the test process die without Close.
+	unwatch func()
 
 	mu      sync.Mutex
 	held    bool
@@ -61,7 +66,10 @@ func Start(ctx context.Context) (*Registry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ocitest: the distribution registry binary is required (nix develop): %w", err)
 	}
-	dir, err := os.MkdirTemp("", "ocitest-")
+	for _, d := range testreap.OrphanedDirs("ocitest") {
+		_ = os.RemoveAll(d)
+	}
+	dir, err := os.MkdirTemp("", testreap.Prefix("ocitest")+"*")
 	if err != nil {
 		return nil, err
 	}
@@ -94,6 +102,11 @@ http:
 	if err := r.cmd.Start(); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("ocitest: starting the registry: %w", err)
+	}
+	// A test timeout panics, past every deferred Close.
+	if r.unwatch, err = testreap.OnExit(fmt.Sprintf("kill %d; rm -rf %s", r.cmd.Process.Pid, testreap.Quote(dir))); err != nil {
+		r.Close()
+		return nil, err
 	}
 	upstream := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
 	if err := waitUp(ctx, upstream.String()+"/v2/"); err != nil {
@@ -138,6 +151,9 @@ func (r *Registry) Close() {
 		_ = r.cmd.Wait()
 	}
 	_ = os.RemoveAll(r.dir)
+	if r.unwatch != nil {
+		r.unwatch()
+	}
 }
 
 // HoldBlobs makes blob downloads wait until ReleaseBlobs.
