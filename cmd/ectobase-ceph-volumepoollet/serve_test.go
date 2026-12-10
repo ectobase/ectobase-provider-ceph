@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
@@ -21,7 +22,7 @@ func TestMain(m *testing.M) { os.Exit(cephtest.Run(m)) }
 
 // TestServeRuntime: the in-process runtime passes the volumepoollet's own
 // endpoint check over the socket, advertising ceph-rbd and oci-disk, so the
-// pool gets the oci-disk capability.
+// pool gets the oci-disk capability. The socket is 0600 whatever the umask.
 func TestServeRuntime(t *testing.T) {
 	c := cephtest.Shared(t)
 	rt, err := rbdruntime.New(rbdruntime.Config{
@@ -37,11 +38,17 @@ func TestServeRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	conn, stop, err := serveRuntime(rt, "unix://"+filepath.Join(dir, "run", "rt.sock"))
+	old := syscall.Umask(0)
+	sock := filepath.Join(dir, "run", "rt.sock")
+	conn, stop, err := serveRuntime(rt, "unix://"+sock)
+	syscall.Umask(old)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
+	if fi, err := os.Stat(sock); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the runtime socket: %v, %v; want mode 0600", fi.Mode(), err)
+	}
 
 	info, err := volumepoollet.CheckEndpoint(t.Context(), conn)
 	if err != nil {

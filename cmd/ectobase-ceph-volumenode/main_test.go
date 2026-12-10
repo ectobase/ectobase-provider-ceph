@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,8 +19,11 @@ import (
 )
 
 // TestRun: the agent serves a VolumeNode that passes the poollet's endpoint
-// check, and stops when its context ends.
+// check, on a socket of mode 0600 whatever the umask, and stops when its
+// context ends.
 func TestRun(t *testing.T) {
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
 	dir, err := os.MkdirTemp("/tmp", "vn-")
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +56,9 @@ func TestRun(t *testing.T) {
 	}
 	if caps["eri.ectobase.dev/volume-drivers"] != "ceph-rbd" {
 		t.Fatalf("capabilities %v", caps)
+	}
+	if fi, err := os.Stat(strings.TrimPrefix(c.endpoint, "unix://")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the VolumeNode socket: %v, %v; want mode 0600", fi.Mode(), err)
 	}
 	cancel()
 	select {

@@ -12,16 +12,17 @@ import (
 
 	"github.com/ectobase/ectobase/eri/socket"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/ctlsock"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
-// serveRuntime serves rt on the unix socket endpoint and returns a
-// connection to it, and a function that closes both.
+// serveRuntime serves rt on the unix socket endpoint, mode 0600, and
+// returns a connection to it, and a function that closes both.
 func serveRuntime(rt *rbdruntime.Runtime, endpoint string) (*grpc.ClientConn, func(), error) {
 	if err := os.MkdirAll(filepath.Dir(strings.TrimPrefix(endpoint, "unix://")), 0o755); err != nil {
 		return nil, nil, err
 	}
-	lis, err := socket.Listen(endpoint)
+	lis, err := ctlsock.Listen(endpoint)
 	if err != nil {
 		return nil, nil, err
 	}

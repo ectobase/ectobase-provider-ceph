@@ -21,8 +21,7 @@ import (
 
 	"google.golang.org/grpc"
 
-	"github.com/ectobase/ectobase/eri/socket"
-
+	"github.com/ectobase/ectobase-provider-ceph/internal/ctlsock"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/qsdnode"
 )
 
@@ -58,7 +57,7 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 	if err := os.MkdirAll(filepath.Dir(strings.TrimPrefix(c.endpoint, "unix://")), 0o755); err != nil {
 		return err
 	}
-	lis, err := socket.Listen(c.endpoint)
+	lis, err := ctlsock.Listen(c.endpoint)
 	if err != nil {
 		return err
 	}
