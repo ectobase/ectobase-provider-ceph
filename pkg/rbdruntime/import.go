@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
+	"oras.land/oras-go/v2/errdef"
+	"oras.land/oras-go/v2/registry/remote/errcode"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -170,7 +173,7 @@ func (r *Runtime) finishImport(id, reference string, attempt int, ierr error, lo
 		case ierr == nil:
 			rec.Phase, rec.Message, rec.Reason = phaseReady, "", ""
 		case errors.As(ierr, &se):
-			rec.Phase, rec.Message, rec.Reason = phaseFailed, fmt.Sprintf("importing %s: %v", reference, ierr), se.reason
+			rec.Phase, rec.Message, rec.Reason = phaseFailed, fmt.Sprintf("importing %s: %s", reference, publicError(ierr)), se.reason
 		default:
 			// The provider's side failed, or the network: transient, but
 			// counted, so that a source that only ever fails this way still
@@ -179,12 +182,12 @@ func (r *Runtime) finishImport(id, reference string, attempt int, ierr error, lo
 			if rec.FailedAttempts >= r.cfg.MaxImportAttempts {
 				final = true
 				rec.Phase, rec.Reason = phaseFailed, ""
-				rec.Message = fmt.Sprintf("importing %s failed %d attempts; the last: %v", reference, rec.FailedAttempts, ierr)
+				rec.Message = fmt.Sprintf("importing %s failed %d attempts; the last: %s", reference, rec.FailedAttempts, publicError(ierr))
 				break
 			}
 			retry := time.Now().Add(importBackoff(r.cfg.ImportRetryBackoff, rec.FailedAttempts)).UTC().Truncate(time.Second)
 			rec.RetryAfter = &retry
-			rec.Message = fmt.Sprintf("import attempt %d of %s failed: %v; the next CreateVolume retries it, from %s", attempt, reference, ierr, retry.Format(time.RFC3339))
+			rec.Message = fmt.Sprintf("import attempt %d of %s failed: %s; the next CreateVolume retries it, from %s", attempt, reference, publicError(ierr), retry.Format(time.RFC3339))
 		}
 		return l.save(rec)
 	})
@@ -218,7 +221,7 @@ func (r *Runtime) pinResolved(ctx context.Context, id string, attempt int, diges
 // importOnce resolves the source, recreates the image and writes the disk.
 func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage, c claim) error {
 	size := c.size
-	opts := ocidisk.Options{PlainHTTP: r.cfg.PlainHTTPRegistries, IdleTimeout: r.cfg.RegistryIdleTimeout}
+	opts := ocidisk.Options{PlainHTTP: r.cfg.PlainHTTPRegistries, AllowedHosts: r.cfg.AllowedRegistries, IdleTimeout: r.cfg.RegistryIdleTimeout}
 	if a := src.GetRegistryAuth(); a != nil {
 		opts.Auth = &ocidisk.Auth{Username: a.GetUsername(), Password: a.GetPassword(), IdentityToken: a.GetIdentityToken()}
 	}
@@ -635,3 +638,32 @@ func importBackoff(base time.Duration, failed int) time.Duration {
 // framing of incompressible data (gzip and zstd add far less). A raw disk
 // is at most size bytes.
 func maxLayerSize(size int64) int64 { return maxQCOW2Layer(size) + maxQCOW2Layer(size)/64 }
+
+// publicError is what a volume's message says of an import's failure. The
+// tenant names the source, and may name any URL, an internal service's
+// too: so of a source that could not be pulled, or of a network failure,
+// the message says what went wrong, never what the other end answered (its
+// status, headers, body, content type or sizes), which would make the
+// provider an oracle of what it can reach. The log has the details. Of an
+// ectobase disk artifact that is no acceptable disk, and of the provider's
+// own failures, it says all.
+func publicError(err error) string {
+	var se *sourceError
+	var er *errcode.ErrorResponse
+	switch {
+	case errors.Is(err, ocidisk.ErrNotAllowed), errors.Is(err, ocidisk.ErrStalled):
+		return err.Error()
+	case errors.Is(err, ocidisk.ErrTransport):
+		return "the registry could not be reached, or the download was cut off"
+	case !errors.As(err, &se) || se.reason != "":
+		return err.Error()
+	case errors.Is(err, ocidisk.ErrNotDisk):
+		return "it is not an ectobase disk artifact"
+	case errors.Is(err, errdef.ErrNotFound):
+		return "the registry has no such artifact"
+	case errors.As(err, &er) && (er.StatusCode == http.StatusUnauthorized || er.StatusCode == http.StatusForbidden):
+		return "the registry refused access"
+	default:
+		return "it could not be pulled"
+	}
+}

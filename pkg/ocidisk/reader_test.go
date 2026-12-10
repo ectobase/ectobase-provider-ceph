@@ -95,3 +95,23 @@ func TestALostDownloadIsNotInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestHostAllowed(t *testing.T) {
+	allowed := []string{"registry.example.com", "cdn.example.com:443"}
+	for host, want := range map[string]bool{
+		"registry.example.com":      true,
+		"Registry.Example.com:5000": true,
+		"cdn.example.com:443":       true,
+		"cdn.example.com":           false,
+		"cdn.example.com:8443":      false,
+		"evil.example.com":          false,
+		"169.254.169.254":           false,
+	} {
+		if got := hostAllowed(allowed, host); got != want {
+			t.Errorf("hostAllowed(%q) = %v, want %v", host, got, want)
+		}
+	}
+	if !hostAllowed(nil, "anything:1") {
+		t.Error("an empty allowlist refuses")
+	}
+}

@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -110,6 +111,11 @@ type Options struct {
 	PlainHTTP []string
 	// Client is the HTTP client. Default: oras-go's retrying client.
 	Client *http.Client
+	// AllowedHosts, when set, are the only hosts a request may go to:
+	// "host" (any port) or "host:port". Every request is checked: the
+	// reference's registry, a redirect's target (e.g. a blob store), a token
+	// service. Others fail with ErrNotAllowed.
+	AllowedHosts []string
 	// IdleTimeout is how long a layer download may receive nothing before
 	// it fails with ErrStalled. Zero waits forever.
 	IdleTimeout time.Duration
@@ -152,9 +158,18 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 	if target == "" {
 		return nil, fmt.Errorf("reference %q names no tag or digest", reference)
 	}
+	if !hostAllowed(opts.AllowedHosts, ref.Registry) {
+		return nil, &policyError{fmt.Errorf("registry %s is not allowed", ref.Registry)}
+	}
 	hc := opts.Client
 	if hc == nil {
 		hc = retry.DefaultClient
+	}
+	if len(opts.AllowedHosts) > 0 {
+		// Outside the retrying transport: a refusal is not retried.
+		filtered := *hc
+		filtered.Transport = &hostFilter{allowed: opts.AllowedHosts, base: hc.Transport}
+		hc = &filtered
 	}
 	ac := &auth.Client{Client: hc, Cache: auth.NewCache()}
 	if a := opts.Auth; a != nil {
@@ -175,14 +190,14 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 		}
 	}
 	if desc.MediaType != ocispec.MediaTypeImageManifest {
-		return nil, fmt.Errorf("%s resolves to %q, not an OCI image manifest", reference, desc.MediaType)
+		return nil, notDiskf("%s resolves to %q, not an OCI image manifest", reference, desc.MediaType)
 	}
 	var m ocispec.Manifest
 	if err := fetchJSON(ctx, repo, desc, &m); err != nil {
 		return nil, fmt.Errorf("%s: %w", reference, err)
 	}
 	if m.ArtifactType != ArtifactType {
-		return nil, fmt.Errorf("%s: artifact type %q, want %s", reference, m.ArtifactType, ArtifactType)
+		return nil, notDiskf("%s: artifact type %q, want %s", reference, m.ArtifactType, ArtifactType)
 	}
 	// From here on it is an ectobase disk artifact: what is wrong with it
 	// is ErrInvalid.
@@ -231,7 +246,7 @@ func pickManifest(ctx context.Context, repo *remote.Repository, desc ocispec.Des
 	}
 	switch len(found) {
 	case 0:
-		return ocispec.Descriptor{}, fmt.Errorf("the index lists no manifest of artifact type %s", ArtifactType)
+		return ocispec.Descriptor{}, notDiskf("the index lists no manifest of artifact type %s", ArtifactType)
 	case 1:
 	default:
 		return ocispec.Descriptor{}, invalidf("the index lists %d manifests of artifact type %s, want exactly one", len(found), ArtifactType)
@@ -243,14 +258,14 @@ func pickManifest(ctx context.Context, repo *remote.Repository, desc ocispec.Des
 // checked against desc's digest and size.
 func fetchJSON(ctx context.Context, repo *remote.Repository, desc ocispec.Descriptor, v any) error {
 	if desc.Size > maxManifestSize {
-		return fmt.Errorf("manifest %s is %d bytes, more than %d", desc.Digest, desc.Size, maxManifestSize)
+		return notDiskf("manifest %s is more than %d bytes", desc.Digest, maxManifestSize)
 	}
 	b, err := content.FetchAll(ctx, repo, desc)
 	if err != nil {
 		return fmt.Errorf("fetching %s: %w", desc.Digest, transport(err))
 	}
 	if err := json.Unmarshal(b, v); err != nil {
-		return fmt.Errorf("decoding %s: %w", desc.Digest, err)
+		return notDiskf("decoding %s: %w", desc.Digest, err)
 	}
 	return nil
 }
@@ -296,7 +311,7 @@ func (e *transportError) Is(target error) bool { return target == ErrTransport }
 // transport marks err as ErrTransport when the network or the registry's
 // service failed it.
 func transport(err error) error {
-	if err == nil || errors.Is(err, ErrTransport) || !isTransient(err) {
+	if err == nil || errors.Is(err, ErrTransport) || errors.Is(err, ErrNotAllowed) || !isTransient(err) {
 		return err
 	}
 	return &transportError{err}
@@ -305,6 +320,11 @@ func transport(err error) error {
 // isTransient reports whether err is a failure of the network or of the
 // registry's service.
 func isTransient(err error) bool {
+	// An *url.Error is a net.Error whatever its cause: judge the cause.
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
 	var ne net.Error
 	var er *errcode.ErrorResponse
 	switch {
@@ -484,4 +504,67 @@ func (d *diskReader) Close() error {
 	err := d.body.Close()
 	d.stop()
 	return err
+}
+
+// ErrNotDisk is wrapped by the errors that find that what a reference
+// names is no ectobase disk artifact at all: no OCI manifest, another
+// artifact type, a manifest too large or that does not decode. Unlike
+// ErrInvalid, nothing says it was meant to be one.
+var ErrNotDisk = errors.New("not an ectobase disk artifact")
+
+type notDiskError struct{ err error }
+
+func (e *notDiskError) Error() string        { return e.err.Error() }
+func (e *notDiskError) Unwrap() error        { return e.err }
+func (e *notDiskError) Is(target error) bool { return target == ErrNotDisk }
+
+func notDiskf(format string, args ...any) error {
+	return &notDiskError{fmt.Errorf(format, args...)}
+}
+
+// ErrNotAllowed is wrapped by the errors of a request to a host that
+// Options.AllowedHosts does not list.
+var ErrNotAllowed = errors.New("the host is not allowed")
+
+type policyError struct{ err error }
+
+func (e *policyError) Error() string        { return e.err.Error() }
+func (e *policyError) Is(target error) bool { return target == ErrNotAllowed }
+
+// hostFilter refuses every request to a host not in allowed.
+type hostFilter struct {
+	allowed []string
+	base    http.RoundTripper
+}
+
+func (f *hostFilter) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !hostAllowed(f.allowed, req.URL.Host) {
+		return nil, &policyError{fmt.Errorf("host %s is not allowed", req.URL.Host)}
+	}
+	base := f.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return base.RoundTrip(req)
+}
+
+// hostAllowed reports whether host (host or host:port) is in allowed,
+// whose entries are hosts (any port) or host:port. An empty allowed allows
+// every host.
+func hostAllowed(allowed []string, host string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	host = strings.ToLower(host)
+	name := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		name = h
+	}
+	for _, a := range allowed {
+		a = strings.ToLower(a)
+		if a == host || a == name {
+			return true
+		}
+	}
+	return false
 }

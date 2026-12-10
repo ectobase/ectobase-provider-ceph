@@ -7,6 +7,9 @@ import (
 	"bytes"
 	"compress/gzip"
 	"log/slog"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"oras.land/oras-go/v2/content"
@@ -48,7 +51,7 @@ func TestImportRefusesWrongBytes(t *testing.T) {
 		ref := pushLayer(t, "wrong-gzip", "raw", "gzip", layer, 1<<20)
 		serveWrong(t, layer, wrong[:len(wrong)-8])
 		id := newVolumeID(t)
-		expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), "", "the download failed")
+		expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), "", "the download was cut off")
 		if rec := readRecordOf(t, rt, id); rec.FailedAttempts != rt.cfg.MaxImportAttempts {
 			t.Fatalf("%d failed attempts, want %d", rec.FailedAttempts, rt.cfg.MaxImportAttempts)
 		}
@@ -212,4 +215,89 @@ func TestImportRetriesALostDownload(t *testing.T) {
 		rt := newRuntimeWith(t, retryConfig(t, 3))
 		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "gzip")
 	})
+}
+
+// TestImportStaysWithinTheAllowedRegistries: with AllowedRegistries, a
+// source elsewhere FAILS without a request to it, and a redirect (or any
+// other request) to a host not listed is refused: the tenant names the
+// reference, and must not make the provider reach anything else.
+func TestImportStaysWithinTheAllowedRegistries(t *testing.T) {
+	disk := ocitest.Pattern(1<<20, 71)
+	f, err := registry.PushDisk(t.Context(), "disks/egress", disk, "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := strings.Cut(registry.Host, ":")
+	alias := "localhost:" + port // the same registry under another host
+	var reached atomic.Int32
+	registry.Intercept(func(w http.ResponseWriter, req *http.Request, next http.Handler) {
+		if req.Host == alias {
+			reached.Add(1)
+		}
+		if strings.Contains(req.URL.Path, "/blobs/") && req.Host != alias {
+			http.Redirect(w, req, "http://"+alias+req.URL.Path, http.StatusTemporaryRedirect)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+	t.Cleanup(func() { registry.Intercept(nil) })
+	run := func(t *testing.T, allowed []string, reference string) *volumeruntimev1alpha1.VolumeInfo {
+		cfg := retryConfig(t, 2)
+		cfg.AllowedRegistries = allowed
+		cfg.PlainHTTPRegistries = append(cfg.PlainHTTPRegistries, alias)
+		return importOutcome(t, newRuntimeWith(t, cfg), newVolumeID(t), 16<<20, reference)
+	}
+
+	t.Run("a redirect to another host is refused", func(t *testing.T) {
+		reached.Store(0)
+		expectFailed(t, run(t, []string{registry.Host}, f.Reference), "", "not allowed")
+		if n := reached.Load(); n != 0 {
+			t.Fatalf("the import followed the redirect to %s (%d requests)", alias, n)
+		}
+	})
+	t.Run("a redirect to a listed host is followed", func(t *testing.T) {
+		if info := run(t, []string{registry.Host, "localhost"}, f.Reference); info.GetState() != ready {
+			t.Fatalf("the import ended %v %q", info.GetState(), info.GetMessage())
+		}
+	})
+	t.Run("a source in another registry fails", func(t *testing.T) {
+		reached.Store(0)
+		other := alias + "/disks/egress:raw"
+		info := run(t, []string{registry.Host}, other)
+		expectFailed(t, info, "", "not allowed")
+		if n := reached.Load(); n != 0 {
+			t.Fatalf("the import reached the registry not allowed (%d requests)", n)
+		}
+	})
+}
+
+// TestImportMessagesShowNoRemoteDetail: a tenant names any URL as a
+// source, e.g. an internal service's. The volume's message says what went
+// wrong, never what the service answered: no status text, body, type or
+// size. The provider's log has the details.
+func TestImportMessagesShowNoRemoteDetail(t *testing.T) {
+	const secret = "internal-service-secret-detail"
+	registry.Intercept(func(w http.ResponseWriter, req *http.Request, next http.Handler) {
+		if strings.Contains(req.URL.Path, "/manifests/") {
+			w.Header().Set("Content-Type", "text/html")
+			if strings.HasSuffix(req.URL.Path, "/forbidden") {
+				http.Error(w, `{"errors":[{"code":"DENIED","message":"`+secret+`"}]}`, http.StatusForbidden)
+				return
+			}
+			_, _ = w.Write([]byte("<html>" + secret + "</html>"))
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+	t.Cleanup(func() { registry.Intercept(nil) })
+	rt := newRuntimeWith(t, retryConfig(t, 1))
+	for _, tag := range []string{"forbidden", "html"} {
+		info := importOutcome(t, rt, newVolumeID(t), 16<<20, registry.Host+"/internal/service:"+tag)
+		if info.GetState() != failed {
+			t.Fatalf("%s: the import ended %v", tag, info.GetState())
+		}
+		if m := info.GetMessage(); strings.Contains(m, secret) || strings.Contains(m, "text/html") || strings.Contains(m, "403") || strings.Contains(m, "status") {
+			t.Fatalf("%s: the message %q shows what the service answered", tag, info.GetMessage())
+		}
+	}
 }

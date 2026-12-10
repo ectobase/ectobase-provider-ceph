@@ -56,6 +56,12 @@ type Config struct {
 	// PlainHTTPRegistries are registries (host:port) reached over plain
 	// HTTP, e.g. a test registry. Every other registry is reached over HTTPS.
 	PlainHTTPRegistries []string
+	// AllowedRegistries, when set, are the only registries an import may
+	// reach: hosts ("registry.example.com", any port) or host:port. Every
+	// request is checked, redirects (e.g. to a blob store) and token
+	// services included, so list those too. A source elsewhere FAILS. Empty
+	// allows every registry: filter the provider's egress then.
+	AllowedRegistries []string
 	// RegistryIdleTimeout is how long a layer download may receive nothing,
 	// and how long the source's resolution (its manifest, or index and
 	// manifest) may take, before the attempt fails (transiently: the next
