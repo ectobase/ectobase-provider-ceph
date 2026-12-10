@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -96,7 +97,8 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 			if !rec.Source.equal(sourceOf(src)) {
 				return eristatus.Conflict("volume %s exists with another source", id)
 			}
-			importing = rec.Phase == phaseProvisioning
+			// A failed attempt's successor waits for its backoff.
+			importing = rec.Phase == phaseProvisioning && (rec.RetryAfter == nil || !time.Now().Before(*rec.RetryAfter))
 			info = volumeInfo(id, rec)
 			return nil
 		}

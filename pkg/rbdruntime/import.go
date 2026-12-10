@@ -99,10 +99,17 @@ func (r *Runtime) runImport(ctx context.Context, id string, src *volumeruntimev1
 		return
 	}
 	log.Info("importing", "attempt", c.attempt)
-	err = r.importOnce(ctx, id, src, c)
+	actx, cancel := context.WithTimeout(ctx, r.cfg.ImportTimeout)
+	err = r.importOnce(actx, id, src, c)
+	cancel()
 	if ctx.Err() != nil {
 		log.Info("import cancelled", "attempt", c.attempt)
 		return
+	}
+	if errors.Is(actx.Err(), context.DeadlineExceeded) {
+		// Whatever failed last, it failed because the attempt ran out of
+		// time: a transient failure.
+		err = fmt.Errorf("the attempt took longer than %v", r.cfg.ImportTimeout)
 	}
 	r.recoverFrom(err)
 	r.finishImport(id, src.GetReference(), c.attempt, err, log)
@@ -147,6 +154,7 @@ func (r *Runtime) finishImport(id, reference string, attempt int, ierr error, lo
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.LockTimeout+10*time.Second)
 	defer cancel()
 	var se *sourceError
+	final := false
 	err := r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil || rec.Phase != phaseProvisioning || rec.ImportAttempts != attempt {
@@ -158,7 +166,19 @@ func (r *Runtime) finishImport(id, reference string, attempt int, ierr error, lo
 		case errors.As(ierr, &se):
 			rec.Phase, rec.Message, rec.Reason = phaseFailed, fmt.Sprintf("importing %s: %v", reference, ierr), se.reason
 		default:
-			rec.Message = fmt.Sprintf("import attempt %d of %s failed: %v; the next CreateVolume retries it", attempt, reference, ierr)
+			// The provider's side failed, or the network: transient, but
+			// counted, so that a source that only ever fails this way still
+			// ends.
+			rec.FailedAttempts++
+			if rec.FailedAttempts >= r.cfg.MaxImportAttempts {
+				final = true
+				rec.Phase, rec.Reason = phaseFailed, ""
+				rec.Message = fmt.Sprintf("importing %s failed %d attempts; the last: %v", reference, rec.FailedAttempts, ierr)
+				break
+			}
+			retry := time.Now().Add(importBackoff(r.cfg.ImportRetryBackoff, rec.FailedAttempts)).UTC().Truncate(time.Second)
+			rec.RetryAfter = &retry
+			rec.Message = fmt.Sprintf("import attempt %d of %s failed: %v; the next CreateVolume retries it, from %s", attempt, reference, ierr, retry.Format(time.RFC3339))
 		}
 		return l.save(rec)
 	})
@@ -168,7 +188,7 @@ func (r *Runtime) finishImport(id, reference string, attempt int, ierr error, lo
 	case ierr == nil:
 		log.Info("imported", "attempt", attempt)
 	default:
-		log.Warn("import failed", "attempt", attempt, "permanent", se != nil, "error", ierr)
+		log.Warn("import failed", "attempt", attempt, "permanent", se != nil || final, "error", ierr)
 	}
 }
 
@@ -202,8 +222,16 @@ func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev
 	if digest == "" {
 		digest = c.resolved
 	}
-	art, err := ocidisk.Resolve(ctx, src.GetReference(), digest, opts)
+	// The resolution (the manifest, or an index and its manifest) is small:
+	// a registry that sends none of it for RegistryIdleTimeout fails the
+	// attempt, transiently.
+	rctx, cancel := context.WithTimeout(ctx, r.cfg.RegistryIdleTimeout)
+	art, err := ocidisk.Resolve(rctx, src.GetReference(), digest, opts)
+	cancel()
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(rctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("resolving %s: the registry did not answer within %v", src.GetReference(), r.cfg.RegistryIdleTimeout)
+		}
 		return sourceErr(err)
 	}
 	if digest == "" {
@@ -584,4 +612,11 @@ func fill(r io.Reader, buf []byte) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// importBackoff is how long after its failed-th failed attempt a volume's
+// next import attempt may start: base, doubled per failed attempt, at most
+// 32 times base.
+func importBackoff(base time.Duration, failed int) time.Duration {
+	return base << min(max(failed-1, 0), 5)
 }

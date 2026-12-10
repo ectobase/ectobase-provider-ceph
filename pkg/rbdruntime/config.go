@@ -18,6 +18,14 @@ const DefaultLockTimeout = 30 * time.Second
 // DefaultRegistryIdleTimeout: see Config.RegistryIdleTimeout.
 const DefaultRegistryIdleTimeout = 2 * time.Minute
 
+// Import defaults: see Config.ImportTimeout, MaxImportAttempts and
+// ImportRetryBackoff.
+const (
+	DefaultImportTimeout      = 6 * time.Hour
+	DefaultMaxImportAttempts  = 5
+	DefaultImportRetryBackoff = 30 * time.Second
+)
+
 // DefaultBlocklistDuration: see Config.BlocklistDuration. Twice Ceph's
 // default service ticket lifetime (auth_service_ticket_ttl, 1 h).
 const DefaultBlocklistDuration = 2 * time.Hour
@@ -46,9 +54,10 @@ type Config struct {
 	// PlainHTTPRegistries are registries (host:port) reached over plain
 	// HTTP, e.g. a test registry. Every other registry is reached over HTTPS.
 	PlainHTTPRegistries []string
-	// RegistryIdleTimeout is how long a layer download may receive nothing
-	// before the attempt fails (transiently: the next CreateVolume retries
-	// it). Default DefaultRegistryIdleTimeout.
+	// RegistryIdleTimeout is how long a layer download may receive nothing,
+	// and how long the source's resolution (its manifest, or index and
+	// manifest) may take, before the attempt fails (transiently: the next
+	// CreateVolume retries it). Default DefaultRegistryIdleTimeout.
 	RegistryIdleTimeout time.Duration
 	// BlocklistDuration is how long Fence and Unpublish keep a revoked
 	// client's addresses on the OSD blocklist. It must exceed the cluster's
@@ -63,6 +72,16 @@ type Config struct {
 	// off every other volume's daemons on that host, so it is off by
 	// default; the provider's own IP is never blocklisted.
 	FenceBlocklistsHosts bool
+	// ImportTimeout bounds one import attempt, from the source's
+	// resolution to the end of its conversion. Default DefaultImportTimeout.
+	ImportTimeout time.Duration
+	// MaxImportAttempts is how many import attempts may fail before the
+	// volume FAILS. Default DefaultMaxImportAttempts.
+	MaxImportAttempts int
+	// ImportRetryBackoff is how long after a failed attempt the next may
+	// start; it doubles with each failed attempt, up to 32 times. Default
+	// DefaultImportRetryBackoff.
+	ImportRetryBackoff time.Duration
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -98,6 +117,15 @@ func (c *Config) complete() error {
 	}
 	if c.RegistryIdleTimeout <= 0 {
 		c.RegistryIdleTimeout = DefaultRegistryIdleTimeout
+	}
+	if c.ImportTimeout <= 0 {
+		c.ImportTimeout = DefaultImportTimeout
+	}
+	if c.MaxImportAttempts <= 0 {
+		c.MaxImportAttempts = DefaultMaxImportAttempts
+	}
+	if c.ImportRetryBackoff <= 0 {
+		c.ImportRetryBackoff = DefaultImportRetryBackoff
 	}
 	if c.BlocklistDuration <= 0 {
 		c.BlocklistDuration = DefaultBlocklistDuration

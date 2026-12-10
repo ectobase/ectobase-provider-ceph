@@ -4,10 +4,12 @@
 package ocitest
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 // isBlobGet reports whether req downloads a blob.
@@ -118,4 +120,45 @@ func HangManifests(w http.ResponseWriter, req *http.Request, next http.Handler) 
 		return
 	}
 	<-req.Context().Done()
+}
+
+// ThrottleBlobs sends every blob download in pieces of n bytes, one per
+// tick: a download that never idles and takes as long as one likes.
+func ThrottleBlobs(n int, tick time.Duration) Interceptor {
+	return func(w http.ResponseWriter, req *http.Request, next http.Handler) {
+		if !isBlobGet(req) {
+			next.ServeHTTP(w, req)
+			return
+		}
+		next.ServeHTTP(&throttledWriter{ResponseWriter: w, n: n, tick: tick, ctx: req.Context()}, req)
+	}
+}
+
+type throttledWriter struct {
+	http.ResponseWriter
+	n    int
+	tick time.Duration
+	ctx  context.Context
+}
+
+func (t *throttledWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		k := min(t.n, len(p))
+		m, err := t.ResponseWriter.Write(p[:k])
+		written += m
+		if err != nil {
+			return written, err
+		}
+		if fl, ok := t.ResponseWriter.(http.Flusher); ok {
+			fl.Flush()
+		}
+		p = p[k:]
+		select {
+		case <-t.ctx.Done():
+			return written, t.ctx.Err()
+		case <-time.After(t.tick):
+		}
+	}
+	return written, nil
 }

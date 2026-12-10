@@ -617,3 +617,98 @@ func TestDeleteVolumeSparesAnotherProvider(t *testing.T) {
 		t.Fatal("the importer had to reconnect")
 	}
 }
+
+// retryConfig is a test config whose failed imports are retried at once
+// and FAIL after attempts attempts.
+func retryConfig(t testing.TB, attempts int) Config {
+	cfg := testConfig(t)
+	cfg.MaxImportAttempts = attempts
+	cfg.ImportRetryBackoff = 50 * time.Millisecond
+	return cfg
+}
+
+// TestImportOfARegistryThatNeverAnswers: a registry that accepts the
+// connection and never answers must not hold the import forever: the
+// resolution is bounded by RegistryIdleTimeout, the attempt fails, and the
+// volume FAILS once MaxImportAttempts attempts did.
+func TestImportOfARegistryThatNeverAnswers(t *testing.T) {
+	f, err := registry.PushDisk(t.Context(), "disks/hang", ocitest.Pattern(1<<20, 66), "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Intercept(ocitest.HangManifests)
+	t.Cleanup(func() { registry.Intercept(nil) })
+	cfg := retryConfig(t, 2)
+	cfg.RegistryIdleTimeout = 500 * time.Millisecond
+	rt := newRuntimeWith(t, cfg)
+	id := newVolumeID(t)
+	info := importOutcome(t, rt, id, 16<<20, f.Reference)
+	expectFailed(t, info, "", "2 attempts")
+	if rec := readRecordOf(t, rt, id); rec.ImportAttempts != 2 {
+		t.Fatalf("%d attempts, want 2", rec.ImportAttempts)
+	}
+}
+
+// TestImportAttemptsAreBounded: a qcow2 that passes inspection but fails
+// to convert (corrupt compressed clusters) is first taken for the
+// provider's failure and retried, but its attempts count: after
+// MaxImportAttempts the volume FAILS.
+func TestImportAttemptsAreBounded(t *testing.T) {
+	layer, err := ocitest.QCOW2BadCompressedData(t.Context(), 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := pushLayer(t, "bad-compressed", "qcow2", "", layer, 1<<20)
+	rt := newRuntimeWith(t, retryConfig(t, 3))
+	id := newVolumeID(t)
+	info := importOutcome(t, rt, id, 16<<20, ref)
+	expectFailed(t, info, "", "qemu-img convert")
+	if !strings.Contains(info.GetMessage(), "3 attempts") {
+		t.Fatalf("the message %q does not count the attempts", info.GetMessage())
+	}
+	expectNoScratch(t, rt)
+}
+
+// TestImportAttemptDeadline: a download that never idles (a byte at a
+// time) cannot hold an attempt beyond ImportTimeout.
+func TestImportAttemptDeadline(t *testing.T) {
+	f, err := registry.PushDisk(t.Context(), "disks/trickle", ocitest.Pattern(1<<20, 67), "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Intercept(ocitest.ThrottleBlobs(1, 10*time.Millisecond))
+	t.Cleanup(func() { registry.Intercept(nil) })
+	cfg := retryConfig(t, 1)
+	cfg.ImportTimeout = time.Second
+	rt := newRuntimeWith(t, cfg)
+	expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, f.Reference), "", "took longer than 1s")
+}
+
+// TestImportRetryBacksOff: after a failed attempt, a CreateVolume within
+// the backoff starts none.
+func TestImportRetryBacksOff(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.QemuImg = qemuImgWrapper(t, `[ "$1" = convert ] && { echo convert broke >&2; exit 1; }`)
+	cfg.ImportRetryBackoff = time.Hour
+	rt := newRuntimeWith(t, cfg)
+	f, err := registry.PushDisk(t.Context(), "disks/backoff", ocitest.Pattern(1<<20, 68), "qcow2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := newVolumeID(t)
+	deleteLater(t, rt, id)
+	req := createReq(id, 16<<20, ociSourceOf(f.Reference))
+	if _, err := rt.CreateVolume(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	expectRetrying(t, rt, id, "qemu-img")
+	for range 3 {
+		resp, err := rt.CreateVolume(t.Context(), req)
+		if err != nil || resp.GetVolume().GetState() != provisioning {
+			t.Fatalf("CreateVolume within the backoff = %v, %v", resp, err)
+		}
+	}
+	if rec := waitImportEnded(t, rt, id); rec.ImportAttempts != 1 {
+		t.Fatalf("CreateVolume within the backoff started attempt %d", rec.ImportAttempts)
+	}
+}

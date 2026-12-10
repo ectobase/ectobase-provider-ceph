@@ -351,3 +351,27 @@ func MarkCorrupt(qcow2 []byte) []byte {
 	out[79] |= 1 << 1
 	return out
 }
+
+// QCOW2BadCompressedData returns a compressed qcow2 of size bytes whose
+// metadata is sound and whose compressed cluster data is not: `qemu-img
+// info` and `qemu-img check` (which reads only metadata) pass it, and
+// `qemu-img convert` fails to decompress it.
+func QCOW2BadCompressedData(ctx context.Context, size int) ([]byte, error) {
+	b, err := qcow2Of(ctx, func(dir, out string) [][]string {
+		raw := filepath.Join(dir, "disk.raw")
+		line := []byte("an ectobase disk that compresses well\n")
+		if err := os.WriteFile(raw, bytes.Repeat(line, size/len(line)+1)[:size], 0o600); err != nil {
+			return [][]string{{"--error", err.Error()}}
+		}
+		return [][]string{{"convert", "-q", "-f", "raw", "-O", "qcow2", "-c", raw, out}}
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The compressed clusters follow the metadata, at the file's end.
+	n := min(2048, len(b)/4)
+	for i := len(b) - n; i < len(b); i++ {
+		b[i] = 0xff
+	}
+	return b, nil
+}

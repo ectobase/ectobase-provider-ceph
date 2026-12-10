@@ -66,6 +66,12 @@ type record struct {
 	// ImportAttempts counts the imports started; an import writes its
 	// outcome only while it is the latest attempt.
 	ImportAttempts int `json:"importAttempts,omitempty"`
+	// FailedAttempts counts the attempts that failed transiently; at
+	// Config.MaxImportAttempts the volume FAILS. An attempt cut short by
+	// a restart or a delete does not count.
+	FailedAttempts int `json:"failedAttempts,omitempty"`
+	// RetryAfter is when the next attempt may start, after a failed one.
+	RetryAfter *time.Time `json:"retryAfter,omitempty"`
 	// Resolved is the manifest (or index) digest the source's reference
 	// resolved to in the first attempt, when the source pins none: a later
 	// attempt imports it, not what the tag names by then.

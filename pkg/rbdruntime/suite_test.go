@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
@@ -42,7 +43,9 @@ func testConfig(t testing.TB) Config {
 		Pool:                c.Pool,
 		StateDir:            t.TempDir(),
 		PlainHTTPRegistries: []string{registry.Host},
-		Log:                 slog.New(slog.DiscardHandler),
+		// A failed attempt's successor may start at once.
+		ImportRetryBackoff: 100 * time.Millisecond,
+		Log:                slog.New(slog.DiscardHandler),
 	}
 }
 
