@@ -103,6 +103,9 @@ type attachment struct {
 	Mode     subject.Mode `json:"mode"`
 	ReadOnly bool         `json:"readOnly,omitempty"`
 	Released bool         `json:"released,omitempty"`
+	// Pending: a Publish recorded the attachment, and may have made its
+	// user, but did not finish: the tracker has not admitted it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // tracker returns a backend-tier tracker holding the record's subject state

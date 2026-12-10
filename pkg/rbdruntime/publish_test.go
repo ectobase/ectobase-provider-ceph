@@ -5,6 +5,7 @@ package rbdruntime
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/ceph/go-ceph/rbd"
@@ -249,5 +250,33 @@ func TestReleasedAttachmentKeepsAnotherVolumesUser(t *testing.T) {
 	}
 	if !c.UserExists(t, rbdconn.User(att)) {
 		t.Fatal("DeleteVolume of volume one deleted the user of volume two's attachment")
+	}
+}
+
+// TestAFailedPublishLeaksNoUser: a Publish that fails after it created the
+// attachment's user (its final record write fails, e.g. the lock was lost)
+// leaves the attachment in the record, so DeleteVolume revokes the user.
+func TestAFailedPublishLeaksNoUser(t *testing.T) {
+	c := cephtest.Shared(t)
+	rt := newRuntime(t)
+	id := newVolumeID(t)
+	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
+		t.Fatal(err)
+	}
+	att := newAttachmentID()
+	t.Cleanup(func() { _ = c.RemoveUser(rbdconn.User(att)) })
+	rt.afterUser = func() error { return errors.New("the record write failed") }
+	if _, err := rt.Publish(t.Context(), publishReq(att, id, 1, active)); err == nil {
+		t.Fatal("the Publish succeeded despite its failure")
+	}
+	rt.afterUser = nil
+	if !c.UserExists(t, rbdconn.User(att)) {
+		t.Fatal("the failed Publish made no user: the test failed it too early")
+	}
+	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
+		t.Fatal(err)
+	}
+	if c.UserExists(t, rbdconn.User(att)) {
+		t.Fatal("the failed Publish's user outlived its volume")
 	}
 }

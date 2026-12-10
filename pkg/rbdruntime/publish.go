@@ -56,8 +56,21 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 			return err
 		}
 		stored := rec.Attachments[att]
-		if stored != nil && stored.ReadOnly != req.GetReadOnly() {
+		if stored != nil && !stored.Pending && stored.ReadOnly != req.GetReadOnly() {
 			return eristatus.Conflict("attachment %s is already published with read_only=%v", att, stored.ReadOnly)
+		}
+		// The record names the attachment before its user exists, so that
+		// whatever fails after, Unpublish and DeleteVolume find the user.
+		// The tracker's admission is saved only with the user.
+		if stored == nil || stored.Pending {
+			if rec.Attachments == nil {
+				rec.Attachments = map[string]*attachment{}
+			}
+			stored = &attachment{Epoch: req.GetEpoch(), Mode: mode, ReadOnly: req.GetReadOnly(), Pending: true}
+			rec.Attachments[att] = stored
+			if err := l.save(rec); err != nil {
+				return err
+			}
 		}
 		imageID, err := imageID(l.ioctx)
 		if err != nil {
@@ -70,12 +83,12 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if err != nil {
 			return err
 		}
-		if stored == nil {
-			if rec.Attachments == nil {
-				rec.Attachments = map[string]*attachment{}
+		if r.afterUser != nil {
+			if err := r.afterUser(); err != nil {
+				return err
 			}
-			rec.Attachments[att] = &attachment{Epoch: req.GetEpoch(), Mode: mode, ReadOnly: req.GetReadOnly()}
 		}
+		stored.Pending = false
 		rec.setTracker(t, id)
 		if err := l.save(rec); err != nil {
 			return err

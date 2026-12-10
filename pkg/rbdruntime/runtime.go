@@ -30,6 +30,10 @@ type Runtime struct {
 	log       *slog.Logger
 	calls     calls
 	closeOnce sync.Once
+
+	// afterUser, a test hook, runs in Publish once the attachment's user
+	// exists; its error fails the Publish.
+	afterUser func() error
 }
 
 // New connects to Ceph and returns a Runtime. Close it.

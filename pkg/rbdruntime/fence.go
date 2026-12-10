@@ -59,6 +59,13 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 				}
 			}
 		}
+		// A Publish that failed after it made the user: no holder, but a
+		// key.
+		for att, a := range rec.Attachments {
+			if a.Pending && a.Epoch <= upTo {
+				set[att] = true
+			}
+		}
 		if blocked, err = r.fence(l.ioctx, id, set); err != nil {
 			return err
 		}
