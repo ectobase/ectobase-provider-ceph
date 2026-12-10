@@ -108,24 +108,38 @@ fenced user that has a monitor session, watches the image or owns its
 lock is cut off when Fence returns (each OSD applies the blocklist with the
 OSD map the next holder's operations carry). **A lost host** (core's
 reasons `HostLost` and `PoolLost`, which carry the host's storage addresses
-in `host_addresses`): Fence also blocklists each address as a range (`ceph
-osd blocklist range add`, a plain IP as `/32` or `/128`), so every Ceph
-client at the host's storage addresses is cut off, also one with no
-monitor session, watch or lock at the time (a partitioned client whose
-tickets still work), and the other volumes' daemons there. The provider's
-own address and the monitors' are never blocklisted (such an address is
-refused with a logged error; the rest is fenced). Unfence leaves the ranges
-to expire; `ceph osd blocklist range rm <cidr>` readmits a host earlier.
+in `host_addresses`): Fence also blocklists each address (`ceph osd
+blocklist range add`, as a `/32` or `/128`), so every Ceph client at the
+host's storage addresses is cut off, also one with no monitor session,
+watch or lock at the time (a partitioned client whose tickets still work),
+and the other volumes' daemons there. Only single addresses are fenced: a
+plain IP, or a `/32` or `/128`; a wider range, an address outside
+`--storage-cidr` (when set), any address of the provider's host (every
+interface) and any address of a monitor, mgr or OSD (`mon dump`, `mgr
+dump`, `osd dump`) are refused with a logged error, as is an address Ceph
+itself refuses (`EINVAL`), and the rest is fenced. Unfence leaves the
+addresses to expire; `ceph osd blocklist range rm <ip>/32` readmits a host
+earlier. In production, set core's `--storage-address` on every poollet,
+and keep core's `--lost-host-quarantine` (3 h) at least the blocklist
+expiry below ([docs/operations.md](docs/operations.md), *Fencing*).
 **Manual and Migration fences** (a live host; no addresses) cut off the
 fenced holders' sessions, watches and locks only: a client with none of
 these (a hand-written client that dropped its monitor session and neither
 watches nor locks the image) is invisible to them, and keeps its open OSD
 connections and its tickets; `--fence-blocklists-hosts` blocklists the
-whole IP of every fenced client for every reason, or fence at the network.
-Blocklist entries last `--blocklist-duration` (default 2 h 30 min): at least
-twice `auth_service_ticket_ttl` (1 h by default) plus a margin, as an OSD
-accepts a ticket while the rotating secret that sealed it is current or
-previous, up to twice the ttl after its issue.
+whole IP of every fenced client (never the provider host's or a Ceph
+daemon's) for every reason, or fence at the network.
+Blocklist entries last the OSDs' `ms_connection_idle_timeout` plus twice
+the monitors' `auth_service_ticket_ttl`, plus 30 min, read from the
+cluster's configuration database (2 h 45 min with Ceph's defaults), and at
+least `--blocklist-duration` (2 h 30 min). A revoked client can open OSD
+connections while the rotating secret that sealed its ticket is current or
+previous, up to twice the ttl after its issue, and an OSD connection it
+opened stays authorized, the user's deletion notwithstanding, until it has
+been idle for the idle timeout: the ttl alone bounds nothing (on a real
+cluster a fenced client wrote six times the ttl after the Fence). The
+provider logs the expiry (`blocklist expiry`) at startup and when it
+changes.
 
 **qemu-img** parses an untrusted image: it runs under `prlimit` CPU and
 address-space limits, without core dumps, with `PATH` as its only
@@ -253,18 +267,32 @@ Fencing and egress.
   `size + size/16 + 64 MiB` per running import.
 - A Manual or Migration Fence cannot see a client of the fenced user that
   has no monitor session and neither watches nor locks the image (see
-  *Security*); blocklist entries expire after `--blocklist-duration`, when
-  such a client's tickets have expired too and its user is gone. A lost
-  host's Fence cuts off every client at its storage addresses; a host that
-  changed its address while partitioned is fenced at its last reported one.
+  *Security*). A lost host's Fence cuts off every client at its storage
+  addresses; a host that changed its address while partitioned is fenced at
+  its last reported one. A host whose storage address is also a Ceph
+  daemon's (a hyperconverged host running OSDs) is not fenced by address.
+- Blocklist entries expire, then a client that kept an OSD connection busy
+  past the expiry (a hostile one can, with keepalives) is served again; an
+  option set in a daemon's local `ceph.conf` rather than the configuration
+  database is not read (raise `--blocklist-duration` for it).
+- Imports: a registry sending at exactly the throughput floor (1 MiB/s)
+  holds an import slot for `--import-timeout` per attempt, about 30 h over
+  5 attempts.
+- The snapshot reaper removes every snapshot id an image's header names,
+  and a holder can write its header: the pool must hold ectobase volumes
+  only, and is incompatible with snapshot-based mirroring or backup.
+- DeleteVolume drops the volume's record, then removes its namespace: a
+  CreateVolume of the same id in between would see its volume removed by a
+  retried DeleteVolume. Core never reuses a volume id.
 - An attachment's key can snapshot its image and write data objects past
   its end: the provider reaps the snapshots its header names; the pool's
   quota bounds the rest (snapshot ids it does not name, their clones, the
   objects), DeleteVolume removes them. Ceph has no per-namespace quota: a
   pool per tenant class isolates tenants' space.
 - Imports have no per-registry or per-tenant share of
-  `--max-concurrent-imports`: the throughput floor frees a slot a slow
-  registry holds, but a tenant may fill every slot with fast imports.
+  `--max-concurrent-imports` (no per-tenant fairness): the throughput floor
+  frees a slot a slower registry holds, but a tenant may fill every slot
+  with fast imports, or ones at the floor.
 - A killed `qemu-img`'s watch outlives a provider crash for 30 s: a
   DeleteVolume in that time is `IN_USE`.
 - Nothing is migrated from an earlier layout (the record moved out of the
