@@ -20,7 +20,7 @@ import (
 // fenceHosts cuts off every Ceph client at a lost host's addresses (the
 // FenceRequest's host_addresses: core sets them only for the reasons
 // HostLost and PoolLost): each address becomes an OSD blocklist range of
-// that one IP (a /32 or /128) for Config.BlocklistDuration. That catches a
+// that one IP (a /32 or /128) for blocklistExpiry. That catches a
 // client Fence cannot see by its entity: one of the host that had no
 // monitor session, watch or lock at the Fence, but whose tickets still
 // work once it is back (spec §10).
@@ -43,9 +43,14 @@ func (r *Runtime) fenceHosts(id string, addrs []string) ([]string, error) {
 	for _, ref := range refused {
 		r.log.Error("not blocklisting a lost host's address", "volume", id, "addr", ref.addr, "why", ref.why)
 	}
+	exp, err := r.cluster.blocklistExpiry()
+	if err != nil {
+		return nil, err
+	}
 	done, skipped, err := blocklistHostRanges(ranges, func(cidr string) error {
-		r.log.Info("blocklisting a lost host's address", "volume", id, "range", cidr, "expire", r.cfg.BlocklistDuration)
-		return r.cluster.blocklistRange(cidr, r.cfg.BlocklistDuration)
+		r.log.Info("blocklisting a lost host's address", "volume", id, "range", cidr, "expire", exp.Expire,
+			"ms_connection_idle_timeout", exp.IdleTimeout, "auth_service_ticket_ttl", exp.TicketTTL)
+		return r.cluster.blocklistRange(cidr, exp.Expire)
 	})
 	for _, s := range skipped {
 		r.log.Error("not blocklisting a lost host's address: Ceph refused it", "volume", id, "range", s.addr, "why", s.why)

@@ -121,10 +121,14 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 	if len(fenced) == 0 {
 		return nil, nil
 	}
-	expire := r.cfg.BlocklistDuration
+	exp, err := r.cluster.blocklistExpiry()
+	if err != nil {
+		return nil, err
+	}
+	expire := exp.Expire
 	done := map[string]bool{}
 	for att := range fenced {
-		addrs, err := r.cluster.revokeUser(att, id, expire)
+		addrs, err := r.cluster.revokeUser(att, id)
 		if err != nil {
 			return nil, err
 		}
@@ -299,7 +303,7 @@ func hostEntry(addr string, protected []netip.Addr) (string, bool) {
 }
 
 // Unfence lifts the watermark. Deleted users stay deleted; blocklist
-// entries expire after Config.BlocklistDuration.
+// entries expire (blocklistExpiry).
 func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {

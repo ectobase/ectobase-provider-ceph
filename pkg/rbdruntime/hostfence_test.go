@@ -374,7 +374,7 @@ func TestFenceCutsOffALostHostsZombie(t *testing.T) {
 	preload := buildBindShim(t)
 	// Sessions of clients that send nothing for 20 s close: every live
 	// client pings its monitor each 10 s (mon_client_ping_interval).
-	setMonConfig(t, "mon_session_timeout", "20")
+	setConfig(t, "mon", "mon_session_timeout", "20")
 	t.Run("without host_addresses the zombie writes", func(t *testing.T) {
 		t.Parallel()
 		if err := zombie(t, preload, "127.0.0.3", false); err != nil {
@@ -505,9 +505,9 @@ func buildBindShim(t *testing.T) string {
 	return so
 }
 
-// setMonConfig sets the monitors' option name to value until the test
-// ends.
-func setMonConfig(t *testing.T, name, value string) {
+// setConfig sets option name of who (mon, osd, osd.0, ...) to value until
+// the test ends.
+func setConfig(t *testing.T, who, name, value string) {
 	t.Helper()
 	conn := cephtest.Shared(t).Admin(t)
 	run := func(cmd map[string]any) {
@@ -516,8 +516,8 @@ func setMonConfig(t *testing.T, name, value string) {
 			t.Fatalf("%v: %v (%s)", cmd, err, info)
 		}
 	}
-	run(map[string]any{"prefix": "config set", "who": "mon", "name": name, "value": value})
-	t.Cleanup(func() { run(map[string]any{"prefix": "config rm", "who": "mon", "name": name}) })
+	run(map[string]any{"prefix": "config set", "who": who, "name": name, "value": value})
+	t.Cleanup(func() { run(map[string]any{"prefix": "config rm", "who": who, "name": name}) })
 }
 
 // qemuIO is an interactive qemu-io.

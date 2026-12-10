@@ -68,6 +68,12 @@ func New(cfg Config) (*Runtime, error) {
 		log:     cfg.Log,
 		calls:   calls{closing: make(chan struct{})},
 	}
+	// Logs the blocklist expiry at startup (core's --lost-host-quarantine
+	// must be at least as long); a failure is retried at the first
+	// revocation.
+	if _, err := c.blocklistExpiry(); err != nil {
+		r.log.Warn("reading the blocklist expiry", "error", err)
+	}
 	r.reaper = r.startReaper()
 	return r, nil
 }

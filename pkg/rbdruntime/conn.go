@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/ceph/go-ceph/rados"
 )
@@ -31,6 +32,12 @@ type cluster struct {
 	// mu guards cur and the sessions' refs.
 	mu  sync.Mutex
 	cur *session
+
+	// expiryMu guards expiry, the last blocklistExpiry read, and
+	// expiryAt, when it was read.
+	expiryMu sync.Mutex
+	expiry   blocklistExpiry
+	expiryAt time.Time
 
 	// monSessionsHook, a test hook, filters what monitor name answers.
 	monSessionsHook func(name string, ss []monSession) []monSession

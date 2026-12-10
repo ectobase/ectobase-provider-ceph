@@ -217,14 +217,14 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool) (strin
 // blocklists every monitor session of the user, deletes the user, and
 // blocklists any session opened in between. Deleting the user alone ends
 // no session: a client keeps its connections, and the service tickets it
-// holds, which carry its caps. It returns the addresses it blocklisted. A
-// missing user is fine.
-func (c *cluster) revokeUser(attachmentID, ns string, expire time.Duration) ([]string, error) {
-	return c.revokeEntity("client."+rbdconn.User(attachmentID), ns, expire)
+// holds, which carry its caps. The entries last blocklistExpiry. It
+// returns the addresses it blocklisted. A missing user is fine.
+func (c *cluster) revokeUser(attachmentID, ns string) ([]string, error) {
+	return c.revokeEntity("client."+rbdconn.User(attachmentID), ns)
 }
 
 // revokeEntity is revokeUser for any entity name.
-func (c *cluster) revokeEntity(entity, ns string, expire time.Duration) ([]string, error) {
+func (c *cluster) revokeEntity(entity, ns string) ([]string, error) {
 	out, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
 	if errno(err) == int(syscall.ENOENT) {
 		return nil, nil
@@ -242,6 +242,11 @@ func (c *cluster) revokeEntity(entity, ns string, expire time.Duration) ([]strin
 	if !rbdconn.CapsOn(users[0].Caps["osd"], c.pool, ns) {
 		return nil, nil
 	}
+	exp, err := c.blocklistExpiry()
+	if err != nil {
+		return nil, err
+	}
+	expire := exp.Expire
 	done := map[string]bool{}
 	blocklistSessions := func() error {
 		ss, err := c.sessions()

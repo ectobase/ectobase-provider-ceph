@@ -139,7 +139,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		// unknown here may hold a user for another volume.
 		if a := rec.Attachments[att]; a != nil {
 			a.Released = true
-			if _, err := r.cluster.revokeUser(att, id, r.cfg.BlocklistDuration); err != nil {
+			if _, err := r.cluster.revokeUser(att, id); err != nil {
 				return err
 			}
 		}

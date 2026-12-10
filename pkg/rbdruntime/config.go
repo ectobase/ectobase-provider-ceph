@@ -36,7 +36,8 @@ const (
 
 // DefaultBlocklistDuration: see Config.BlocklistDuration. Twice Ceph's
 // default service ticket lifetime (auth_service_ticket_ttl, 1 h), plus a
-// margin of 30 min.
+// margin of 30 min: the expiry before it was read from the cluster. With
+// Ceph's defaults the expiry read is 2 h 45 min.
 const DefaultBlocklistDuration = 2*time.Hour + 30*time.Minute
 
 // DefaultFenceSessionGrace: see Config.FenceSessionGrace.
@@ -83,14 +84,15 @@ type Config struct {
 	// manifest) may take, before the attempt fails (transiently: the next
 	// CreateVolume retries it). Default DefaultRegistryIdleTimeout.
 	RegistryIdleTimeout time.Duration
-	// BlocklistDuration is how long Fence and Unpublish keep a revoked
-	// client's addresses, and Fence a lost host's address ranges, on the
-	// OSD blocklist. It must be at least twice the cluster's
-	// auth_service_ticket_ttl, plus a margin: a revoked client keeps the
-	// service tickets it holds, and their caps, and an OSD accepts a
-	// ticket as long as the rotating service secret that sealed it is
-	// current or previous, up to twice the ttl after its issue (it does
-	// not check the ticket's own expiry). Default DefaultBlocklistDuration.
+	// BlocklistDuration is the least time Fence, Unpublish and an import's
+	// end keep a revoked client's addresses, and Fence a lost host's, on
+	// the OSD blocklist. The time is read from the cluster (blocklistExpiry):
+	// its OSDs' ms_connection_idle_timeout plus twice its monitors'
+	// auth_service_ticket_ttl, plus 30 min, as a revoked client keeps its
+	// service tickets until the rotating secret that sealed them is gone
+	// (twice the ttl) and its open OSD connections until they idle out.
+	// Raise it for options set outside the configuration database (a
+	// daemon's ceph.conf). Default DefaultBlocklistDuration.
 	BlocklistDuration time.Duration
 	// FenceBlocklistsHosts makes Fence also blocklist the whole IP address
 	// (ip:0/0) of every client it blocklists, whatever the fence's reason.

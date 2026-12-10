@@ -218,7 +218,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// watcher, even one of the provider's own entity, may be another
 		// provider's live connection, and is never blocklisted.
 		if rec != nil && rec.ImportAttempts > 0 {
-			if _, err := r.cluster.revokeEntity("client."+importUser(id, rec.ImportAttempts), id, r.cfg.BlocklistDuration); err != nil {
+			if _, err := r.cluster.revokeEntity("client."+importUser(id, rec.ImportAttempts), id); err != nil {
 				return err
 			}
 		}
@@ -234,7 +234,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// the namespace.
 		if rec != nil {
 			for att := range rec.Attachments {
-				if _, err := r.cluster.revokeUser(att, id, r.cfg.BlocklistDuration); err != nil {
+				if _, err := r.cluster.revokeUser(att, id); err != nil {
 					return err
 				}
 			}
