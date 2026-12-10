@@ -106,16 +106,26 @@ judged again after `--fence-session-grace` (10 s): a live holder between
 monitors (a failover) has one again by then, and is spared unless fenced. What this guarantees: every client of the
 fenced user that has a monitor session, watches the image or owns its
 lock is cut off when Fence returns (each OSD applies the blocklist with the
-OSD map the next holder's operations carry). A client with none of these
-(one cut off from the monitors, or a hand-written client that dropped its
-monitor session, that neither watches nor locks the image) is invisible to
-Fence: it keeps its open OSD connections, and its tickets for up to
-`auth_service_ticket_ttl` (default 1 h). Against it, enable
-`--fence-blocklists-hosts` for the recovery of a lost host (every client of
-the fenced addresses' IPs is blocklisted, other volumes' daemons on that
-host too), or fence at the network. Blocklist entries last
-`--blocklist-duration` (default 2 h), longer than the default ticket
-lifetime.
+OSD map the next holder's operations carry). **A lost host** (core's
+reasons `HostLost` and `PoolLost`, which carry the host's storage addresses
+in `host_addresses`): Fence also blocklists each address as a range (`ceph
+osd blocklist range add`, a plain IP as `/32` or `/128`), so every Ceph
+client at the host's storage addresses is cut off, also one with no
+monitor session, watch or lock at the time (a partitioned client whose
+tickets still work), and the other volumes' daemons there. The provider's
+own address and the monitors' are never blocklisted (such an address is
+refused with a logged error; the rest is fenced). Unfence leaves the ranges
+to expire; `ceph osd blocklist range rm <cidr>` readmits a host earlier.
+**Manual and Migration fences** (a live host; no addresses) cut off the
+fenced holders' sessions, watches and locks only: a client with none of
+these (a hand-written client that dropped its monitor session and neither
+watches nor locks the image) is invisible to them, and keeps its open OSD
+connections and its tickets; `--fence-blocklists-hosts` blocklists the
+whole IP of every fenced client for every reason, or fence at the network.
+Blocklist entries last `--blocklist-duration` (default 2 h 30 min): at least
+twice `auth_service_ticket_ttl` (1 h by default) plus a margin, as an OSD
+accepts a ticket while the rotating secret that sealed it is current or
+previous, up to twice the ttl after its issue.
 
 **qemu-img** parses an untrusted image: it runs under `prlimit` CPU and
 address-space limits, without core dumps, with `PATH` as its only
@@ -203,6 +213,17 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
 - `pkg/rbdruntime/security_test.go` attacks the provider with a tenant's
   attachment key: the record, other images and objects, the blocklist, a
   writer without a watch after Fence and Unpublish.
+- `pkg/rbdruntime/hostfence_test.go` runs the lost host's zombie: a
+  qemu-io that read its volume, then froze (SIGSTOP) until its monitor
+  session (`mon_session_timeout`, lowered to 20 s for the test) and its
+  watch were gone, and wrote after the recovery (Fence, Publish at a
+  higher epoch, the new holder writing). Its write lands without
+  `host_addresses` (the control) and fails with them. The zombie reaches
+  the cluster from a loopback address of its own (127.0.0.2; the
+  provider and the monitors are on 127.0.0.1) through an `LD_PRELOAD`
+  shim, `testdata/bindaddr.c`, built with the dev shell's C compiler:
+  librados has no option for its source address. The ranges the tests
+  blocklist are removed when they end.
 - `internal/vhostblk` is a minimal vhost-user-blk frontend that reads and
   writes a staged volume like a hypervisor.
 - `pkg/rbdruntime` and `pkg/qsdnode` run core's conformance suites
@@ -230,10 +251,12 @@ Fencing and egress.
   read-only.
 - A qcow2 import needs scratch space in `--state-dir`: at most
   `size + size/16 + 64 MiB` per running import.
-- Fence cannot see a client of the fenced user that has no monitor session
-  and neither watches nor locks the image (see *Security*); blocklist entries
-  expire after `--blocklist-duration`, when such a client's tickets have
-  expired too and its user is gone.
+- A Manual or Migration Fence cannot see a client of the fenced user that
+  has no monitor session and neither watches nor locks the image (see
+  *Security*); blocklist entries expire after `--blocklist-duration`, when
+  such a client's tickets have expired too and its user is gone. A lost
+  host's Fence cuts off every client at its storage addresses; a host that
+  changed its address while partitioned is fenced at its last reported one.
 - An attachment's key can snapshot its image and write data objects past
   its end: the provider reaps the snapshots its header names; the pool's
   quota bounds the rest (snapshot ids it does not name, their clones, the

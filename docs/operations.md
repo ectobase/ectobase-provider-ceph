@@ -51,7 +51,7 @@ ceph auth get-or-create client.ectobase \
 ```
 
 `mon 'allow *'` is required: `auth get-or-create` with arbitrary caps,
-`auth rm`, `osd blocklist add` and the `sessions` tell command are all
+`auth rm`, `osd blocklist add`, `osd blocklist range add`, `mon dump` and the `sessions` tell command are all
 monitor operations. `osd 'profile rbd pool=<pool>'` covers every namespace
 of the pool, the records' `_ectobase-system` too. (A test runs the provider
 as such a user: `TestTheDocumentedProviderCapsSuffice`.)
@@ -85,8 +85,8 @@ instance).
 | `--max-import-attempts` | `5` | failed attempts before the volume is `FAILED` |
 | `--import-retry-backoff` | `30s` | the wait after a failed attempt, doubled per failed attempt (up to 32 times) |
 | `--max-concurrent-imports` | `4` | imports running at once; more wait, `PROVISIONING` |
-| `--blocklist-duration` | `2h` | how long a revoked client stays on the OSD blocklist; must exceed the cluster's `auth_service_ticket_ttl` (1 h by default) |
-| `--fence-blocklists-hosts` | off | Fence also blocklists the whole IP (`ip:0/0`) of each fenced client (see *Fencing*) |
+| `--blocklist-duration` | `2h30m` | how long a revoked client, and a lost host's address ranges, stay on the OSD blocklist; at least twice the cluster's `auth_service_ticket_ttl` (1 h by default), plus a margin |
+| `--fence-blocklists-hosts` | off | Fence also blocklists the whole IP (`ip:0/0`) of each fenced client, for every reason; a lost host's addresses from core are blocklisted without it (see *Fencing*) |
 | `--fence-session-grace` | `10s` | how long Fence waits before it judges again a watcher or lock owner without a monitor session (*Fencing*) |
 | `--purge-budget` | `20s` | how long one DeleteVolume purges before it answers `Unavailable` (*Deleting a volume*) |
 | `--snapshot-reap-interval` | `10m` | how often every volume's snapshots are removed; negative: only at Publish, Unpublish and Fence (*Snapshots*) |
@@ -224,16 +224,33 @@ I/O fails with `-108`; each OSD refuses it once it has the new OSD map,
 which the next holder's operations carry. Unpublish revokes the same way,
 so a released key's open sessions end too.
 
-**The limit:** a client of a fenced user with no monitor session that
-neither watches nor locks the image (a hand-written client that dropped its
-monitor session, or a host cut off from the monitors but not from the OSDs)
-is invisible to Fence. It keeps its open OSD connections, and can open new
-ones while its tickets last (`auth_service_ticket_ttl`, default 1 h); it can
-renew none. For the recovery of a lost host, `--fence-blocklists-hosts`
-blocklists the whole IP of every address Fence blocklists (never the
-provider's own): every Ceph client on that host is cut off, the other
-volumes' daemons there too. Otherwise fence the host at the network (its
-port, its power) before recovery.
+**A lost host** (reasons `HostLost` and `PoolLost`): core sends the host's
+storage-network addresses in `host_addresses`, and Fence first blocklists
+each as a range (`ceph osd blocklist range add <cidr> <expire>`; a plain IP
+is a `/32` or `/128`) for `--blocklist-duration`, then waits for the OSD map.
+**The guarantee:** when the Fence of a lost host returns, every Ceph client
+at the host's storage addresses is cut off, whatever it holds: also one
+with no monitor session, watch or lock at the time (a partitioned client,
+which can come back with tickets that still work), and every other
+volume's daemons on that host. An address that is, or whose range
+contains, the provider's own (its connection's address) or a monitor's
+(`mon dump`) is never blocklisted: Fence logs an error for it and fences
+everything else. A repeated Fence adds the ranges again (Ceph keeps an
+entry that is listed, with its first expiry). Unfence removes none: the
+host is lost, and the ranges expire. To readmit a recovered host earlier,
+list them (`ceph osd blocklist ls`, the `cidr:` entries) and remove each
+(`ceph osd blocklist range rm <cidr>`), once its clients are gone.
+
+**Manual and Migration fences** run while the host is alive, and core
+sends no addresses for them: they cut off the fenced holders' sessions,
+watches and locks only. **The limit** there: a client of a fenced user with
+no monitor session that neither watches nor locks the image (a
+hand-written client that dropped its monitor session) is invisible to
+Fence. It keeps its open OSD connections, and can open new ones while its
+tickets last; it can renew none. `--fence-blocklists-hosts` blocklists the
+whole IP of every address Fence blocklists (never the provider's own),
+for every reason: every Ceph client on that host is cut off, the other
+volumes' daemons there too. Otherwise fence the host at the network.
 
 **Monitors.** Revocation reads the sessions of the monitors in quorum
 (`quorum_status`): a monitor down or out of quorum serves no client, whose
@@ -248,8 +265,14 @@ between monitors at both reads; that is safe as far as the guarantee
 goes: such a client has no session, and is caught by its watch or lock, or
 not at all, like any client without one.
 
-Blocklist entries last `--blocklist-duration` (default 2 h): longer than a
-ticket issued before the fence lives, and the user is gone, so nothing of
-the fenced client authenticates again. A watcher that is another live
+Blocklist entries last `--blocklist-duration` (default 2 h 30 min): at
+least twice `auth_service_ticket_ttl` (1 h by default) plus a margin. An
+OSD accepts a service ticket as long as the rotating secret that sealed it
+is current or previous, which is up to twice the ttl after its issue (it
+does not check the ticket's own expiry); the user is gone, so nothing of
+the fenced client authenticates again. An OSD connection opened before the
+fence needs no ticket, but an OSD closes one idle for
+`ms_connection_idle_timeout` (15 min). Raise `--blocklist-duration` with
+the cluster's ttl. A watcher that is another live
 client's, even one of the provider's own user, is never blocklisted by
 DeleteVolume; it is `IN_USE`.
