@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -119,6 +120,18 @@ type Options struct {
 	// IdleTimeout is how long a layer download may receive nothing before
 	// it fails with ErrStalled. Zero waits forever.
 	IdleTimeout time.Duration
+	// MinThroughput, in bytes per second, when positive, is the least a
+	// layer download must average over every ThroughputWindow after
+	// ThroughputGrace, else it fails with ErrTooSlow: a registry that sends
+	// a byte now and then never idles, and would hold its import for as long
+	// as it likes.
+	MinThroughput int64
+	// ThroughputWindow is the window MinThroughput is averaged over.
+	// Default one minute.
+	ThroughputWindow time.Duration
+	// ThroughputGrace is how long after the request the first window
+	// starts: a connection's slow start, a blob store's redirect.
+	ThroughputGrace time.Duration
 }
 
 // Artifact is a resolved and validated disk artifact.
@@ -140,6 +153,7 @@ type Artifact struct {
 
 	repo *remote.Repository
 	idle time.Duration
+	rate rate
 }
 
 // Resolve resolves reference (with digest, when set, pinning the manifest),
@@ -219,6 +233,7 @@ func Resolve(ctx context.Context, reference, digest string, opts Options) (*Arti
 	return &Artifact{
 		Reference: reference, Resolved: resolved, Manifest: desc, Layer: m.Layers[0],
 		Format: format, Compression: compression, VirtualSize: size, repo: repo, idle: opts.IdleTimeout,
+		rate: rate{min: opts.MinThroughput, window: opts.ThroughputWindow, grace: opts.ThroughputGrace},
 	}, nil
 }
 
@@ -293,6 +308,11 @@ func invalidf(format string, args ...any) error { return invalid(fmt.Errorf(form
 // also ErrTransport.
 var ErrStalled error = &transportError{errors.New("the registry sent no data for too long")}
 
+// ErrTooSlow: a layer download averaged less than Options.MinThroughput
+// over a window. The download is abandoned; a retry may succeed. It is
+// also ErrTransport.
+var ErrTooSlow error = &transportError{errors.New("the registry sent the layer too slowly (under the minimum throughput)")}
+
 // ErrTransport is wrapped by the errors of the network or the registry's
 // service rather than of the artifact: a connection refused, reset or cut
 // short (a body shorter than its Content-Length), a timeout, a stalled
@@ -342,10 +362,11 @@ func isTransient(err error) bool {
 // Open streams the disk image: the layer, decompressed. Reading it to the
 // end also checks the layer's size and digest; a mismatch is the last read's
 // error. A download that receives nothing for Options.IdleTimeout, from the
-// request on, fails with an error wrapping ErrStalled. Close it.
+// request on, fails with an error wrapping ErrStalled; one under
+// Options.MinThroughput, with ErrTooSlow. Close it.
 func (a *Artifact) Open(ctx context.Context) (io.ReadCloser, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	wd := newWatchdog(a.idle, func() { cancel(ErrStalled) })
+	wd := newWatchdog(a.idle, a.rate, func(cause error) { cancel(cause) })
 	stop := func() { wd.stop(); cancel(nil) }
 	body, err := a.repo.Fetch(ctx, a.Layer)
 	if err != nil {
@@ -382,28 +403,73 @@ func openLayer(ctx context.Context, body io.ReadCloser, layer ocispec.Descriptor
 	return d, nil
 }
 
-// stalled returns ErrStalled for an error caused by the watchdog's cancel.
+// stalled returns the watchdog's cause, ErrStalled or ErrTooSlow, for an
+// error caused by its cancel.
 func stalled(ctx context.Context, err error) error {
-	if errors.Is(context.Cause(ctx), ErrStalled) {
-		return ErrStalled
+	if cause := context.Cause(ctx); errors.Is(cause, ErrStalled) || errors.Is(cause, ErrTooSlow) {
+		return cause
 	}
 	return err
 }
 
-// watchdog calls fire after idle without a kick; a zero idle never fires.
+// rate is a download's throughput floor (Options.MinThroughput).
+type rate struct {
+	min           int64
+	window, grace time.Duration
+}
+
+// watchdog fires ErrStalled after idle without a kick (a zero idle never
+// does), and ErrTooSlow when a window after the grace received less than
+// the floor's bytes (a zero floor never does).
 type watchdog struct {
-	t    *time.Timer
-	idle time.Duration
+	t     *time.Timer
+	idle  time.Duration
+	bytes atomic.Int64
+	done  chan struct{}
+	once  sync.Once
 }
 
-func newWatchdog(idle time.Duration, fire func()) *watchdog {
-	if idle <= 0 {
-		return &watchdog{}
+func newWatchdog(idle time.Duration, r rate, fire func(cause error)) *watchdog {
+	w := &watchdog{idle: idle, done: make(chan struct{})}
+	if idle > 0 {
+		w.t = time.AfterFunc(idle, func() { fire(ErrStalled) })
 	}
-	return &watchdog{t: time.AfterFunc(idle, fire), idle: idle}
+	if r.min > 0 {
+		window := r.window
+		if window <= 0 {
+			window = time.Minute
+		}
+		floor := int64(float64(r.min) * window.Seconds())
+		go func() {
+			select {
+			case <-w.done:
+				return
+			case <-time.After(r.grace):
+			}
+			t := time.NewTicker(window)
+			defer t.Stop()
+			last := w.bytes.Load()
+			for {
+				select {
+				case <-w.done:
+					return
+				case <-t.C:
+				}
+				cur := w.bytes.Load()
+				if cur-last < floor {
+					fire(ErrTooSlow)
+					return
+				}
+				last = cur
+			}
+		}()
+	}
+	return w
 }
 
-func (w *watchdog) kick() {
+// kick records n bytes received.
+func (w *watchdog) kick(n int) {
+	w.bytes.Add(int64(n))
 	if w.t != nil {
 		w.t.Reset(w.idle)
 	}
@@ -413,12 +479,14 @@ func (w *watchdog) stop() {
 	if w.t != nil {
 		w.t.Stop()
 	}
+	w.once.Do(func() { close(w.done) })
 }
 
 // watchedReader kicks the watchdog on every read that returns data, and
-// reports the read the watchdog cut short as ErrStalled. Any other error of
-// the body (a reset, a body shorter than its Content-Length) is a lost
-// download, an ErrTransport, which it remembers.
+// reports the read the watchdog cut short as its cause (ErrStalled,
+// ErrTooSlow). Any other error of the body (a reset, a body shorter than
+// its Content-Length) is a lost download, an ErrTransport, which it
+// remembers.
 type watchedReader struct {
 	r      io.Reader
 	wd     *watchdog
@@ -429,11 +497,11 @@ type watchedReader struct {
 func (w *watchedReader) Read(p []byte) (int, error) {
 	n, err := w.r.Read(p)
 	if n > 0 {
-		w.wd.kick()
+		w.wd.kick(n)
 	}
 	if err != nil && err != io.EOF {
 		w.failed.Store(true)
-		if err = stalled(w.ctx, err); !errors.Is(err, ErrStalled) {
+		if err = stalled(w.ctx, err); !errors.Is(err, ErrStalled) && !errors.Is(err, ErrTooSlow) {
 			err = &transportError{fmt.Errorf("the download failed: %v", err)}
 		}
 	}

@@ -81,7 +81,7 @@ func TestALostDownloadIsNotInvalid(t *testing.T) {
 			if c.compression == CompressionZstd {
 				full = zlayer
 			}
-			rc, err := openLayer(t.Context(), body, content.NewDescriptorFromBytes("", full), c.compression, newWatchdog(0, nil), func() {})
+			rc, err := openLayer(t.Context(), body, content.NewDescriptorFromBytes("", full), c.compression, newWatchdog(0, rate{}, nil), func() {})
 			if err == nil {
 				_, err = io.ReadAll(rc)
 				_ = rc.Close()

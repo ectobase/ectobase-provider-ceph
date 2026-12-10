@@ -773,3 +773,31 @@ func TestImportRefusesAnOversizedLayer(t *testing.T) {
 		t.Fatalf("the import downloaded the oversized layer (%d blob requests)", n)
 	}
 }
+
+// TestSlowDripImportIsRetried: a registry that sends a few bytes now and
+// then never idles, and held an import slot for ImportTimeout (6 h) per
+// attempt. Under ImportMinThroughput the attempt fails transiently, after
+// the grace and a window.
+func TestSlowDripImportIsRetried(t *testing.T) {
+	f, err := registry.PushDisk(t.Context(), "disks/drip", ocitest.Pattern(1<<20, 68), "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Intercept(ocitest.ThrottleBlobs(16, 20*time.Millisecond))
+	t.Cleanup(func() { registry.Intercept(nil) })
+	cfg := testConfig(t)
+	cfg.ImportMinThroughput = 64 << 10
+	cfg.ImportThroughputWindow, cfg.ImportThroughputGrace = 500*time.Millisecond, 500*time.Millisecond
+	rt := newRuntimeWith(t, cfg)
+	id := newVolumeID(t)
+	deleteLater(t, rt, id)
+	req := createReq(id, 16<<20, ociSourceOf(f.Reference))
+	if _, err := rt.CreateVolume(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	expectRetrying(t, rt, id, "too slowly")
+	registry.Intercept(nil)
+	if info := settle(t, rt, req); info.GetState() != ready {
+		t.Fatalf("the retried import ended %v %q", info.GetState(), info.GetMessage())
+	}
+}

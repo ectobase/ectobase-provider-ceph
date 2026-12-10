@@ -222,7 +222,10 @@ func (r *Runtime) pinResolved(ctx context.Context, id string, attempt int, diges
 // importOnce resolves the source, recreates the image and writes the disk.
 func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev1alpha1.OCIImage, c claim) error {
 	size := c.size
-	opts := ocidisk.Options{PlainHTTP: r.cfg.PlainHTTPRegistries, AllowedHosts: r.cfg.AllowedRegistries, IdleTimeout: r.cfg.RegistryIdleTimeout}
+	opts := ocidisk.Options{
+		PlainHTTP: r.cfg.PlainHTTPRegistries, AllowedHosts: r.cfg.AllowedRegistries, IdleTimeout: r.cfg.RegistryIdleTimeout,
+		MinThroughput: max(r.cfg.ImportMinThroughput, 0), ThroughputWindow: r.cfg.ImportThroughputWindow, ThroughputGrace: r.cfg.ImportThroughputGrace,
+	}
 	if a := src.GetRegistryAuth(); a != nil {
 		opts.Auth = &ocidisk.Auth{Username: a.GetUsername(), Password: a.GetPassword(), IdentityToken: a.GetIdentityToken()}
 	}
@@ -645,7 +648,7 @@ func publicError(err error) string {
 	var se *sourceError
 	var er *errcode.ErrorResponse
 	switch {
-	case errors.Is(err, ocidisk.ErrNotAllowed), errors.Is(err, ocidisk.ErrStalled):
+	case errors.Is(err, ocidisk.ErrNotAllowed), errors.Is(err, ocidisk.ErrStalled), errors.Is(err, ocidisk.ErrTooSlow):
 		return err.Error()
 	case errors.Is(err, ocidisk.ErrTransport):
 		return "the registry could not be reached, or the download was cut off"

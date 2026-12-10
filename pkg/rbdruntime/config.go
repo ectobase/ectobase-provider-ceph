@@ -26,6 +26,11 @@ const (
 	DefaultImportRetryBackoff = 30 * time.Second
 	// DefaultMaxConcurrentImports: see Config.MaxConcurrentImports.
 	DefaultMaxConcurrentImports = 4
+	// DefaultImportMinThroughput, DefaultImportThroughputWindow and
+	// DefaultImportThroughputGrace: see Config.ImportMinThroughput.
+	DefaultImportMinThroughput    = 1 << 20
+	DefaultImportThroughputWindow = time.Minute
+	DefaultImportThroughputGrace  = time.Minute
 )
 
 // DefaultBlocklistDuration: see Config.BlocklistDuration. Twice Ceph's
@@ -86,6 +91,16 @@ type Config struct {
 	// off every other volume's daemons on that host, so it is off by
 	// default; the provider's own IP is never blocklisted.
 	FenceBlocklistsHosts bool
+	// ImportMinThroughput, in bytes per second, is the least a layer
+	// download must average over every ImportThroughputWindow after
+	// ImportThroughputGrace, else the attempt fails (transiently): a
+	// registry that sends a byte now and then never idles, and would hold an
+	// import slot for ImportTimeout times MaxImportAttempts. Negative: no
+	// floor. Default DefaultImportMinThroughput (1 MiB/s, over a minute,
+	// after a minute).
+	ImportMinThroughput    int64
+	ImportThroughputWindow time.Duration
+	ImportThroughputGrace  time.Duration
 	// ImportTimeout bounds one import attempt, from the source's
 	// resolution to the end of its conversion. Default DefaultImportTimeout.
 	ImportTimeout time.Duration
@@ -145,6 +160,15 @@ func (c *Config) complete() error {
 	}
 	if c.RegistryIdleTimeout <= 0 {
 		c.RegistryIdleTimeout = DefaultRegistryIdleTimeout
+	}
+	if c.ImportMinThroughput == 0 {
+		c.ImportMinThroughput = DefaultImportMinThroughput
+	}
+	if c.ImportThroughputWindow <= 0 {
+		c.ImportThroughputWindow = DefaultImportThroughputWindow
+	}
+	if c.ImportThroughputGrace <= 0 {
+		c.ImportThroughputGrace = DefaultImportThroughputGrace
 	}
 	if c.ImportTimeout <= 0 {
 		c.ImportTimeout = DefaultImportTimeout

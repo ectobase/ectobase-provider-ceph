@@ -405,3 +405,47 @@ func TestOpenRejectsWrongBytes(t *testing.T) {
 		t.Fatalf("reading a layer of other bytes than its digest = %v, want ErrInvalid", err)
 	}
 }
+
+// TestOpenIsTooSlow: a registry that sends a few bytes now and then never
+// idles; under the throughput floor the download fails with ErrTooSlow,
+// a transport error, after the grace and a window.
+func TestOpenIsTooSlow(t *testing.T) {
+	p, err := registry.Push(t.Context(), ocitest.Artifact{
+		Repository: "disks/drip", Tag: "1",
+		LayerMediaType: ocitest.ArtifactType + ".raw", Layer: ocitest.Pattern(1<<20, 9), VirtualSize: 1 << 20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := opts()
+	o.IdleTimeout = time.Minute
+	o.MinThroughput, o.ThroughputWindow, o.ThroughputGrace = 64<<10, 500*time.Millisecond, 500*time.Millisecond
+	art, err := ocidisk.Resolve(t.Context(), p.Reference, "", o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Intercept(ocitest.ThrottleBlobs(16, 20*time.Millisecond))
+	defer registry.Intercept(nil)
+	start := time.Now()
+	_, err = func() ([]byte, error) {
+		rc, err := art.Open(t.Context())
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rc.Close() }()
+		return io.ReadAll(rc)
+	}()
+	if !errors.Is(err, ocidisk.ErrTooSlow) || !errors.Is(err, ocidisk.ErrTransport) || errors.Is(err, ocidisk.ErrInvalid) || time.Since(start) > 5*time.Second {
+		t.Fatalf("a download at 800 B/s = %v after %v, want ErrTooSlow after about 1s", err, time.Since(start))
+	}
+	// At full speed the same floor passes.
+	registry.Intercept(nil)
+	rc, err := art.Open(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rc.Close() }()
+	if b, err := io.ReadAll(rc); err != nil || len(b) != 1<<20 {
+		t.Fatalf("a fast download under the floor's watch: %d bytes, %v", len(b), err)
+	}
+}
