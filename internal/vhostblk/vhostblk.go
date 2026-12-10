@@ -66,7 +66,15 @@ const (
 	statusUnset = 0xff
 )
 
-// Client is a connected frontend with one request queue.
+// ErrBroken: a read timed out, and the backend may still complete it into
+// the shared memory; the client takes no further reads.
+var ErrBroken = errors.New("vhostblk: a read timed out; the client is broken")
+
+// ErrClosed: the client is closed.
+var ErrClosed = errors.New("vhostblk: the client is closed")
+
+// Client is a connected frontend with one request queue. It is not safe
+// for concurrent use.
 type Client struct {
 	conn       *net.UnixConn
 	mem        []byte
@@ -75,16 +83,18 @@ type Client struct {
 	avail      uint16
 	used       uint16
 	timeout    time.Duration
+	broken     bool
 }
 
 // Dial connects to the vhost-user-blk socket at path and sets up queue 0.
-// timeout bounds each protocol message and each read.
+// timeout bounds the connect, each protocol message and each read.
 func Dial(path string, timeout time.Duration) (*Client, error) {
-	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+	d := net.Dialer{Timeout: timeout}
+	nc, err := d.Dial("unix", path)
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{conn: conn, memFD: -1, kick: -1, call: -1, timeout: timeout}
+	c := &Client{conn: nc.(*net.UnixConn), memFD: -1, kick: -1, call: -1, timeout: timeout}
 	if err := c.setup(); err != nil {
 		_ = c.Close()
 		return nil, err
@@ -158,8 +168,15 @@ func (c *Client) setup() error {
 }
 
 // ReadAt reads len(p) bytes at byte offset off. Both must be multiples of
-// 512, and len(p) at most MaxRead.
+// 512, and len(p) at most MaxRead. After a read times out, every read is
+// ErrBroken; after Close, ErrClosed.
 func (c *Client) ReadAt(p []byte, off int64) (int, error) {
+	if c.mem == nil {
+		return 0, ErrClosed
+	}
+	if c.broken {
+		return 0, ErrBroken
+	}
 	if off%sectorSize != 0 || len(p)%sectorSize != 0 || len(p) == 0 || len(p) > MaxRead {
 		return 0, fmt.Errorf("vhostblk: unaligned or oversized read of %d bytes at %d", len(p), off)
 	}
@@ -191,7 +208,8 @@ func (c *Client) ReadAt(p []byte, off int64) (int, error) {
 			break
 		}
 		if time.Now().After(deadline) {
-			return 0, errors.New("vhostblk: the backend did not complete the read in time")
+			c.broken = true
+			return 0, fmt.Errorf("vhostblk: the backend did not complete the read in time: %w", ErrBroken)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -210,9 +228,14 @@ func (c *Client) desc(i int, addr uint64, length uint32, flags, next uint16) {
 	binary.LittleEndian.PutUint16(d[14:], next)
 }
 
-// Close disconnects; the backend drops the queue.
+// Close disconnects; the backend drops the queue. A second Close does
+// nothing.
 func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
 	err := c.conn.Close()
+	c.conn = nil
 	if c.mem != nil {
 		_ = unix.Munmap(c.mem)
 		c.mem = nil
