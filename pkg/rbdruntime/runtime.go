@@ -27,6 +27,7 @@ type Runtime struct {
 	cluster   *cluster
 	store     *store
 	imports   *imports
+	reaper    *reaper
 	log       *slog.Logger
 	calls     calls
 	closeOnce sync.Once
@@ -59,14 +60,16 @@ func New(cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{
+	r := &Runtime{
 		cfg:     cfg,
 		cluster: c,
 		store:   &store{c: c, timeout: cfg.LockTimeout},
 		imports: newImports(cfg.MaxConcurrentImports),
 		log:     cfg.Log,
 		calls:   calls{closing: make(chan struct{})},
-	}, nil
+	}
+	r.reaper = r.startReaper()
+	return r, nil
 }
 
 // Register installs the VolumeRuntime and Identity services on s.
@@ -83,6 +86,7 @@ func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
 		r.calls.close()
 		r.imports.close()
+		r.reaper.stop()
 		r.cluster.close()
 	})
 }

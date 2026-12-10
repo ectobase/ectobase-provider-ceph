@@ -93,6 +93,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if err := l.save(rec); err != nil {
 			return err
 		}
+		r.reapSnapshots(ctx, id, imageID)
 		resp = &volumeruntimev1alpha1.PublishResponse{Connection: r.connection(id, key).Proto()}
 		return nil
 	})
@@ -143,7 +144,13 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			}
 		}
 		rec.setTracker(t, id)
-		return l.save(rec)
+		if err := l.save(rec); err != nil {
+			return err
+		}
+		if rec.Phase == phaseReady {
+			r.reapImage(ctx, id, func() (string, error) { return imageID(l.ioctx) })
+		}
+		return nil
 	})
 	if err != nil && !errors.Is(err, errNoVolume) {
 		return nil, r.grpcError(err)

@@ -35,6 +35,9 @@ const DefaultBlocklistDuration = 2 * time.Hour
 // DefaultPurgeBudget: see Config.PurgeBudget.
 const DefaultPurgeBudget = 20 * time.Second
 
+// DefaultSnapshotReapInterval: see Config.SnapshotReapInterval.
+const DefaultSnapshotReapInterval = 10 * time.Minute
+
 // Config configures a Runtime.
 type Config struct {
 	// ConfPath is the ceph.conf the provider connects with. Required.
@@ -101,6 +104,12 @@ type Config struct {
 	// next call; a call with a closer deadline purges for three quarters of
 	// the time it has left. Default DefaultPurgeBudget.
 	PurgeBudget time.Duration
+	// SnapshotReapInterval is how often the provider removes every
+	// volume's snapshots, which only a holder can have made (ectobase makes
+	// none) and which pin data in the pool every volume shares; Publish,
+	// Unpublish and Fence remove them too. Negative: only those. Default
+	// DefaultSnapshotReapInterval.
+	SnapshotReapInterval time.Duration
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -151,6 +160,9 @@ func (c *Config) complete() error {
 	}
 	if c.MaxConcurrentImports <= 0 {
 		c.MaxConcurrentImports = DefaultMaxConcurrentImports
+	}
+	if c.SnapshotReapInterval == 0 {
+		c.SnapshotReapInterval = DefaultSnapshotReapInterval
 	}
 	if c.PurgeBudget <= 0 {
 		c.PurgeBudget = DefaultPurgeBudget

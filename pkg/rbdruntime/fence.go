@@ -71,7 +71,13 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		}
 		fenced = slices.Sorted(maps.Keys(set))
 		rec.setTracker(t, id)
-		return l.save(rec)
+		if err := l.save(rec); err != nil {
+			return err
+		}
+		if rec.Phase == phaseReady {
+			r.reapImage(ctx, id, func() (string, error) { return imageID(l.ioctx) })
+		}
+		return nil
 	})
 	if errors.Is(err, errNoVolume) {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
