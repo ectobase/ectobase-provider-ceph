@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
@@ -542,14 +543,7 @@ func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
 // when qemu-img (or prlimit) could not be started at all, any other when it
 // ran and failed. When ctx ends, qemu-img is killed, after onCancel, if set.
 func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, onCancel func(), args ...string) ([]byte, error) {
-	argv := append([]string{
-		fmt.Sprintf("--cpu=%d", int64(cpu/time.Second)),
-		fmt.Sprintf("--as=%d", as),
-		"--core=0",
-		"--", r.cfg.QemuImg,
-	}, args...)
-	cmd := exec.CommandContext(ctx, r.cfg.Prlimit, argv...)
-	cmd.Env = childEnv()
+	cmd := qemuImgCmd(ctx, r.cfg.Prlimit, r.cfg.QemuImg, cpu, as, args...)
 	if onCancel != nil {
 		cmd.Cancel = func() error {
 			onCancel()
@@ -666,4 +660,22 @@ func publicError(err error) string {
 	default:
 		return "it could not be pulled"
 	}
+}
+
+// qemuImgCmd is the command that runs qemuImg with args under prlimit with
+// the CPU-time and address-space limits, without core dumps, with the
+// minimal environment, killed when ctx ends, and when the provider dies
+// (SIGKILL as its parent-death signal, which survives prlimit's exec): an
+// orphan would go on parsing an untrusted image, with the volume open.
+func qemuImgCmd(ctx context.Context, prlimit, qemuImg string, cpu time.Duration, as int64, args ...string) *exec.Cmd {
+	argv := append([]string{
+		fmt.Sprintf("--cpu=%d", int64(cpu/time.Second)),
+		fmt.Sprintf("--as=%d", as),
+		"--core=0",
+		"--", qemuImg,
+	}, args...)
+	cmd := exec.CommandContext(ctx, prlimit, argv...)
+	cmd.Env = childEnv()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	return cmd
 }

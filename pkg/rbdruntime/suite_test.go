@@ -20,7 +20,14 @@ import (
 // registry is the package's OCI registry, next to the cephtest cluster.
 var registry *ocitest.Registry
 
-func TestMain(m *testing.M) { os.Exit(runTests(m)) }
+func TestMain(m *testing.M) {
+	// The stand-in provider of TestQemuImgDiesWithTheProvider needs no
+	// cluster.
+	if script := os.Getenv(qemuImgHelperEnv); script != "" {
+		qemuImgHelperMain(script)
+	}
+	os.Exit(runTests(m))
+}
 
 func runTests(m *testing.M) int {
 	reg, err := ocitest.Start(context.Background())
