@@ -47,3 +47,26 @@ func TestNodeStateRoundTrip(t *testing.T) {
 		t.Fatal("loadState accepted an unknown version")
 	}
 }
+
+// TestWriteFileAtomicSyncsTheDirectory: the rename is made durable by
+// syncing the directory after it.
+func TestWriteFileAtomicSyncsTheDirectory(t *testing.T) {
+	dir := shortDir(t)
+	path := filepath.Join(dir, "f")
+	var synced []string
+	orig := syncDir
+	syncDir = func(d string) error {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("the directory was synced before the rename: %v", err)
+		}
+		synced = append(synced, d)
+		return orig(d)
+	}
+	t.Cleanup(func() { syncDir = orig })
+	if err := writeFileAtomic(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(synced, []string{dir}) {
+		t.Fatalf("synced %v, want [%s]", synced, dir)
+	}
+}

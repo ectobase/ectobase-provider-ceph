@@ -79,7 +79,8 @@ func saveState(dir string, st *nodeState) error {
 	return writeFileAtomic(filepath.Join(dir, stateFile), b, 0o600)
 }
 
-// writeFileAtomic writes path through a temporary file and a rename. The
+// writeFileAtomic writes path through a temporary file, a rename and a sync
+// of the directory, so the new file survives a crash. The
 // file has mode perm exactly: a leftover temporary file of another mode is
 // replaced, not reused.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
@@ -105,5 +106,22 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// syncDir fsyncs directory dir, making a rename in it durable. A variable
+// for tests.
+var syncDir = func(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
