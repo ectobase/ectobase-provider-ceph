@@ -300,3 +300,23 @@ func TestTheNodeStateHoldsNoKey(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestAReleasedAttachmentStaysWithItsVolume: an unstaged attachment id
+// staged again for another volume is CONFLICT, as for its own volume (the
+// tracker's tombstone), before and after a restart.
+func TestAReleasedAttachmentStaysWithItsVolume(t *testing.T) {
+	n, opts := newFakeNode(t)
+	const att = "att-1"
+	if _, err := n.Stage(t.Context(), fakeReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []*Node{n, mustNew(t, opts)} {
+		if _, err := node.Stage(t.Context(), fakeReq(att, "vol-2", 1)); eristatus.Reason(err) != eristatus.ReasonConflict {
+			t.Fatalf("Stage of released attachment %s for another volume = %v, want CONFLICT", att, err)
+		}
+	}
+	waitServing(t, opts.StateDir, 0)
+}

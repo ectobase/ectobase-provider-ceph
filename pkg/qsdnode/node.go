@@ -174,6 +174,11 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 	if stored != nil && stored.req.GetVolumeId() != vol {
 		return nil, eristatus.Conflict("attachment %s already stages volume %s", att, stored.req.GetVolumeId())
 	}
+	if r, ok := n.released[att]; stored == nil && ok && r.VolumeID != vol {
+		// The tracker's tombstone is per volume: the released id must not
+		// come back on another one.
+		return nil, eristatus.Conflict("attachment %s was unstaged from volume %s and can't be staged again", att, r.VolumeID)
+	}
 	if stored == nil && req.GetReadOnly() {
 		// qemu's rbd driver always opens images read-write (Decision 8).
 		return nil, eristatus.Unsupported("staging %s: read-only staging is not supported", att)
