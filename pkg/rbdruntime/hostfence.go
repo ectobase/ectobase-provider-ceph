@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/netip"
 	"slices"
@@ -24,7 +25,7 @@ import (
 // work once it is back (spec §10).
 //
 // An address hostRanges refuses (a range wider than one address, the
-// provider's own or a monitor's, one outside Config.StorageCIDRs) is
+// provider host's or a Ceph daemon's, one outside Config.StorageCIDRs) is
 // logged as an error, and the others are still blocklisted. A repeated
 // Fence adds the ranges again: Ceph keeps an entry that exists, with its
 // first expiry. Unfence removes none: the host is lost, and the ranges
@@ -58,7 +59,8 @@ type refusal struct{ addr, why string }
 
 // hostGuard is what a lost host's address must pass to be fenced.
 type hostGuard struct {
-	// protected are IPs never fenced: the provider's and the cluster's.
+	// protected are IPs never fenced: the provider host's and the
+	// cluster daemons' (protectedIPs).
 	protected []netip.Addr
 	// storage, when set, are the only networks an address may be in
 	// (Config.StorageCIDRs).
@@ -126,7 +128,7 @@ func hostIP(a string) (netip.Addr, error) {
 // check refuses ip if it is protected or outside the storage networks.
 func (g hostGuard) check(ip netip.Addr) error {
 	if slices.Contains(g.protected, ip) {
-		return fmt.Errorf("%s is the provider's or a monitor's", ip)
+		return fmt.Errorf("%s is the provider host's or a Ceph daemon's", ip)
 	}
 	if len(g.storage) > 0 && !slices.ContainsFunc(g.storage, func(p netip.Prefix) bool { return p.Contains(ip) }) {
 		return fmt.Errorf("%s is outside the storage networks %v", ip, g.storage)
@@ -134,45 +136,123 @@ func (g hostGuard) check(ip netip.Addr) error {
 	return nil
 }
 
-// protectedIPs are the IPs no host range may contain: the provider's own
-// (its connection's address, as the cluster sees it) and every monitor's
-// (mon dump). An error fails the Fence: it can prove no range safe.
+// protectedIPs are the IPs never fenced: every address of the provider's
+// host (each interface's, and its connection's as the cluster sees it,
+// which NAT may make another) and every address of the cluster's daemons
+// (clusterIPs): fencing one would cut off the provider, or the Ceph
+// clients a daemon's host runs (the mgr's modules, say). An error fails
+// the Fence: it can prove no address safe.
 func (c *cluster) protectedIPs() ([]netip.Addr, error) {
 	self, err := addrIP(c.addr())
 	if err != nil {
 		return nil, fmt.Errorf("the provider's own address %q: %w", c.addr(), err)
 	}
 	ips := []netip.Addr{self}
-	out, err := c.mon(map[string]any{"prefix": "mon dump", "format": "json"})
+	local, err := localIPs()
 	if err != nil {
 		return nil, err
 	}
-	var dump struct {
-		Mons []struct {
-			Name        string `json:"name"`
-			PublicAddrs struct {
-				Vec []struct {
-					Addr string `json:"addr"`
-				} `json:"addrvec"`
-			} `json:"public_addrs"`
-		} `json:"mons"`
+	ips = append(ips, local...)
+	var dumps [3][]byte
+	for i, prefix := range []string{"mon dump", "mgr dump", "osd dump"} {
+		if dumps[i], err = c.mon(map[string]any{"prefix": prefix, "format": "json"}); err != nil {
+			return nil, err
+		}
 	}
-	if err := json.Unmarshal(out, &dump); err != nil {
+	cluster, err := clusterIPs(dumps[0], dumps[1], dumps[2])
+	if err != nil {
+		return nil, err
+	}
+	return append(ips, cluster...), nil
+}
+
+// localIPs returns the IP of every interface of the provider's host.
+func localIPs() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("the provider host's addresses: %w", err)
+	}
+	var ips []netip.Addr
+	for _, a := range addrs {
+		var ip net.IP
+		switch a := a.(type) {
+		case *net.IPNet:
+			ip = a.IP
+		case *net.IPAddr:
+			ip = a.IP
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			ips = append(ips, addr.Unmap())
+		}
+	}
+	return ips, nil
+}
+
+// clusterIPs returns the IP of every address the cluster maps name for a
+// daemon: each monitor's (mon dump), the active mgr's and its clients'
+// (mgr dump), and each OSD's public, cluster and heartbeat addresses (the
+// osds of osd dump), v1 and v2. An address of type none (a daemon never
+// up) is skipped; mon dump must name a monitor.
+func clusterIPs(monDump, mgrDump, osdDump []byte) ([]netip.Addr, error) {
+	var mons struct {
+		Mons []json.RawMessage `json:"mons"`
+	}
+	if err := json.Unmarshal(monDump, &mons); err != nil {
 		return nil, fmt.Errorf("decoding mon dump: %w", err)
 	}
-	if len(dump.Mons) == 0 {
-		return nil, fmt.Errorf("mon dump names no monitor")
+	if len(mons.Mons) == 0 {
+		return nil, errors.New("mon dump names no monitor")
 	}
-	for _, m := range dump.Mons {
-		for _, a := range m.PublicAddrs.Vec {
-			ip, err := addrIP(a.Addr)
+	var osds struct {
+		OSDs json.RawMessage `json:"osds"`
+	}
+	if err := json.Unmarshal(osdDump, &osds); err != nil {
+		return nil, fmt.Errorf("decoding osd dump: %w", err)
+	}
+	var ips []netip.Addr
+	for _, d := range []struct {
+		what string
+		dump []byte
+	}{{"mon dump", monDump}, {"mgr dump", mgrDump}, {"osd dump", osds.OSDs}} {
+		var v any
+		if err := json.Unmarshal(d.dump, &v); err != nil {
+			return nil, fmt.Errorf("decoding %s: %w", d.what, err)
+		}
+		for _, a := range addrvecs(v) {
+			ip, err := addrIP(a)
 			if err != nil {
-				return nil, fmt.Errorf("mon.%s's address %q: %w", m.Name, a.Addr, err)
+				return nil, fmt.Errorf("an address in %s, %q: %w", d.what, a, err)
 			}
 			ips = append(ips, ip)
 		}
 	}
 	return ips, nil
+}
+
+// addrvecs returns the addr of every entry, but of type none, of every
+// addrvec in a decoded JSON value.
+func addrvecs(v any) []string {
+	var out []string
+	switch v := v.(type) {
+	case map[string]any:
+		if vec, ok := v["addrvec"].([]any); ok {
+			for _, e := range vec {
+				m, _ := e.(map[string]any)
+				a, _ := m["addr"].(string)
+				if typ, _ := m["type"].(string); a != "" && typ != "none" {
+					out = append(out, a)
+				}
+			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(v)) {
+			out = append(out, addrvecs(v[k])...)
+		}
+	case []any:
+		for _, x := range v {
+			out = append(out, addrvecs(x)...)
+		}
+	}
+	return out
 }
 
 // addrIP returns the IP of a Ceph address: [type:]ip:port[/nonce].

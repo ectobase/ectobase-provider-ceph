@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -83,6 +85,137 @@ func refusedAddrs(t *testing.T, refused []refusal) []string {
 		}
 	}
 	return got
+}
+
+// TestClusterIPs: every address of every mon, mgr and OSD, public and
+// cluster, v1 and v2, IPv4 and IPv6, is the cluster's.
+func TestClusterIPs(t *testing.T) {
+	monDump := `{"mons":[
+		{"name":"a","public_addrs":{"addrvec":[{"type":"v2","addr":"10.1.0.1:3300","nonce":0},{"type":"v1","addr":"10.1.0.1:6789","nonce":0}]}},
+		{"name":"b","public_addrs":{"addrvec":[{"type":"v2","addr":"[fd01::2]:3300","nonce":0}]}}]}`
+	mgrDump := `{"active_addrs":{"addrvec":[{"type":"v2","addr":"10.2.0.1:6800","nonce":7},{"type":"v1","addr":"10.2.0.11:6801","nonce":7}]},
+		"active_clients":[{"name":"libcephsqlite","addrvec":[{"type":"v2","addr":"10.2.0.12:0","nonce":9}]}],
+		"standbys":[{"gid":4,"name":"y"}]}`
+	osdDump := `{"osds":[
+		{"osd":0,"public_addrs":{"addrvec":[{"type":"v2","addr":"10.3.0.1:6802","nonce":1},{"type":"v1","addr":"10.3.0.1:6803","nonce":1}]},
+		 "cluster_addrs":{"addrvec":[{"type":"v2","addr":"10.4.0.1:6804","nonce":1}]},
+		 "heartbeat_back_addrs":{"addrvec":[{"type":"v2","addr":"10.4.0.2:6805","nonce":1}]},
+		 "heartbeat_front_addrs":{"addrvec":[{"type":"v2","addr":"10.3.0.2:6806","nonce":1}]}},
+		{"osd":1,"public_addrs":{"addrvec":[{"type":"v2","addr":"[fd03::1]:6802","nonce":1}]},"cluster_addrs":{"addrvec":[{"type":"v2","addr":"[fd04::1]:6804","nonce":1}]}},
+		{"osd":2,"public_addrs":{"addrvec":[]},"cluster_addrs":{"addrvec":[]}}],
+		"blocklist":{"10.9.0.1:0/1":"2026-12-10T10:00:00.000000+0000"}}`
+	ips, err := clusterIPs([]byte(monDump), []byte(mgrDump), []byte(osdDump))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"10.1.0.1", "fd01::2", "10.2.0.1", "10.2.0.11", "10.2.0.12", "10.3.0.1", "10.4.0.1", "10.4.0.2", "10.3.0.2", "fd03::1", "fd04::1"}
+	var got []string
+	for _, ip := range ips {
+		got = append(got, ip.String())
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(slices.Compact(got), want) {
+		t.Fatalf("cluster IPs %v, want %v", got, want)
+	}
+	if _, err := clusterIPs([]byte(`{"mons":[]}`), []byte(mgrDump), []byte(osdDump)); err == nil {
+		t.Fatal("a mon dump without monitors was accepted")
+	}
+}
+
+// TestFenceNeverBlocklistsTheClusterOrTheProvidersHost: a lost host's
+// addresses that are a monitor's (from mon dump), a mgr's or an OSD's, or
+// any of the provider host's own (every interface, not only its
+// connection's 127.0.0.1), are never blocklisted; a documentation address
+// next to them is.
+func TestFenceNeverBlocklistsTheClusterOrTheProvidersHost(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	publishKey(t, rt, id, 1)
+
+	addrs := []string{"192.0.2.30"}
+	removeRangesLater(t, "192.0.2.30/32")
+	admin := cephtest.Shared(t).Admin(t)
+	for _, cmd := range []string{"mon dump", "mgr dump", "osd dump"} {
+		out, info, err := admin.MonCommand(fmt.Appendf(nil, `{"prefix":%q,"format":"json"}`, cmd))
+		if err != nil {
+			t.Fatalf("%s: %v (%s)", cmd, err, info)
+		}
+		var vecs []string
+		collectAddrvecs(t, out, &vecs)
+		if len(vecs) == 0 {
+			t.Fatalf("%s names no address", cmd)
+		}
+		for _, a := range vecs {
+			ip, err := addrIP(a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addrs = append(addrs, ip.String())
+		}
+	}
+	local, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var locals []string
+	for _, a := range local {
+		if p, err := netip.ParsePrefix(a.String()); err == nil {
+			locals = append(locals, p.Addr().String())
+		}
+	}
+	t.Logf("the provider host's addresses: %v", locals)
+	addrs = append(addrs, locals...)
+
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: addrs}); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	ranges := blocklistedRanges(t)
+	if !slices.Contains(ranges, "192.0.2.30:0/32") {
+		t.Errorf("the documentation address is not blocklisted: %v", ranges)
+	}
+	for _, a := range addrs[1:] {
+		ip := netip.MustParseAddr(a)
+		r := netip.AddrPortFrom(ip, 0).String() + "/" + strconv.Itoa(ip.BitLen())
+		if slices.Contains(ranges, r) {
+			t.Errorf("Fence blocklisted %s, the cluster's or the provider host's", r)
+		}
+	}
+	if !probe(t, rt) {
+		t.Fatal("the provider is not ready after the Fence")
+	}
+}
+
+// collectAddrvecs appends every addr of every addrvec in the JSON out.
+func collectAddrvecs(t *testing.T, out []byte, into *[]string) {
+	t.Helper()
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case map[string]any:
+			if vec, ok := v["addrvec"].([]any); ok {
+				for _, e := range vec {
+					if m, ok := e.(map[string]any); ok {
+						if a, ok := m["addr"].(string); ok {
+							*into = append(*into, a)
+						}
+					}
+				}
+			}
+			for _, x := range v {
+				walk(x)
+			}
+		case []any:
+			for _, x := range v {
+				walk(x)
+			}
+		}
+	}
+	var v any
+	if err := json.Unmarshal(out, &v); err != nil {
+		t.Fatal(err)
+	}
+	walk(v)
 }
 
 // blocklistedRanges returns the ranges on the OSD blocklist, as Ceph
