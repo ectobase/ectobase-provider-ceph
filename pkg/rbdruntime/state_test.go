@@ -6,7 +6,9 @@ package rbdruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -189,5 +191,110 @@ func TestImagesAndNamespaces(t *testing.T) {
 	other := newVolumeID(t)
 	if err := c.removeNamespace(other); err != nil {
 		t.Fatalf("removeNamespace of a missing namespace: %v", err)
+	}
+}
+
+// TestWithLockHoldsPastTheLockDuration: a call that runs longer than the
+// cls_lock's duration keeps the lock (it is renewed), so a second client
+// waits for it and no update is lost.
+func TestWithLockHoldsPastTheLockDuration(t *testing.T) {
+	c, a := testStore(t)
+	_, b := testStore(t) // a second rados client
+	id := newNamespace(t, c, a)
+	if err := a.withLock(t.Context(), id, func(l *locked) error { return l.save(&record{Phase: phaseReady}) }); err != nil {
+		t.Fatal(err)
+	}
+	a.duration = time.Second
+	inside := make(chan struct{})
+	errs := make(chan error, 2)
+	go func() {
+		errs <- a.withLock(context.Background(), id, func(l *locked) error {
+			n := l.rec.ImportAttempts
+			close(inside)
+			time.Sleep(3 * a.duration)
+			l.rec.ImportAttempts = n + 1
+			return l.save(l.rec)
+		})
+	}()
+	<-inside
+	errs <- b.withLock(context.Background(), id, func(l *locked) error {
+		l.rec.ImportAttempts++
+		return l.save(l.rec)
+	})
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("an update failed: %v", err)
+		}
+	}
+	var n int
+	_ = b.withLock(t.Context(), id, func(l *locked) error { n = l.rec.ImportAttempts; return nil })
+	if n != 2 {
+		t.Fatalf("two locked increments by two clients counted %d: an update was lost", n)
+	}
+}
+
+// TestSaveRefusesAfterTheLockWasLost: when another client took the lock
+// and wrote the record (here: broke the lock), the holder's save fails
+// instead of overwriting that write.
+func TestSaveRefusesAfterTheLockWasLost(t *testing.T) {
+	c, a := testStore(t)
+	cb, b := testStore(t)
+	id := newNamespace(t, c, a)
+	if err := a.withLock(t.Context(), id, func(l *locked) error { return l.save(&record{Phase: phaseReady}) }); err != nil {
+		t.Fatal(err)
+	}
+	err := a.withLock(t.Context(), id, func(l *locked) error {
+		ioctx, err := cb.ioctx(id)
+		if err != nil {
+			return err
+		}
+		defer ioctx.Destroy()
+		info, err := ioctx.ListLockers(stateObject, lockName)
+		if err != nil || info.NumLockers != 1 {
+			return fmt.Errorf("listing the lockers: %v, %v", info, err)
+		}
+		if _, err := ioctx.BreakLock(stateObject, lockName, info.Clients[0], info.Cookies[0]); err != nil {
+			return err
+		}
+		if err := b.withLock(t.Context(), id, func(l *locked) error {
+			l.rec.Message = "written by b"
+			return l.save(l.rec)
+		}); err != nil {
+			return err
+		}
+		l.rec.Message = "written by a"
+		return l.save(l.rec)
+	})
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("saving after the lock was broken and the record rewritten = %v, want Unavailable", err)
+	}
+	var msg string
+	_ = b.withLock(t.Context(), id, func(l *locked) error { msg = l.rec.Message; return nil })
+	if msg != "written by b" {
+		t.Fatalf("the record says %q: b's update was lost", msg)
+	}
+}
+
+// TestReadRecordRefusesAnotherVersion: a record of another format version
+// is an error, not a record read with fields missing.
+func TestReadRecordRefusesAnotherVersion(t *testing.T) {
+	c, s := testStore(t)
+	id := newNamespace(t, c, s)
+	ioctx, err := c.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	if err := ioctx.WriteFull(stateObject, []byte(`{"version":2,"requested":1,"size":1,"phase":"READY"}`)); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	err = s.withLock(t.Context(), id, func(*locked) error { called = true; return nil })
+	if err == nil || called || !strings.Contains(err.Error(), "version 2") {
+		t.Fatalf("withLock of a version 2 record = %v (fn called: %v), want an error", err, called)
+	}
+	// Clean up the record by hand: the store cannot read it.
+	if err := ioctx.Delete(stateObject); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
@@ -116,42 +118,107 @@ var errNoVolume = errors.New("no such volume")
 type store struct {
 	c       *cluster
 	timeout time.Duration
+	// duration is the cls_lock's duration; 0 is lockDuration.
+	duration time.Duration
 }
 
 // locked is a volume's record, read under the lock.
+//
+// The lock keeps other calls out while this one runs; the record's object
+// version makes that safe even if the lock is lost (a crashed renewal, a
+// broken lock): every write asserts the version this call read or last
+// wrote, so a write by anyone in between fails it instead of being
+// overwritten.
 type locked struct {
 	ioctx *rados.IOContext
 	// rec is nil when the volume has no record.
 	rec     *record
 	dropped bool
+
+	// mu orders writes and lock renewals; ver is the object version this
+	// call last read or wrote (renewing the lock writes the object too).
+	mu  sync.Mutex
+	ver uint64
 }
 
-// save writes rec as the volume's record.
+// errRecordChanged: the record changed since this call read it, i.e. the
+// call lost its lock. The caller retries.
+var errRecordChanged = status.Error(codes.Unavailable, "the volume record changed while this call held its lock (the lock was lost); retry")
+
+// save writes rec as the volume's record, if the record is still the one
+// this call read or last wrote.
 func (l *locked) save(rec *record) error {
 	rec.Version = recordVersion
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
-	if err := l.ioctx.WriteFull(stateObject, b); err != nil {
-		return fmt.Errorf("writing the volume record: %w", err)
+	if err := l.operate("writing", func(op *rados.WriteOp) { op.WriteFull(b) }); err != nil {
+		return err
 	}
 	l.rec = rec
 	return nil
 }
 
-// drop deletes the record; the lock goes with it.
+// drop deletes the record, under the same condition as save; the lock goes
+// with it.
 func (l *locked) drop() error {
-	if err := l.ioctx.Delete(stateObject); err != nil && !errors.Is(err, rados.ErrNotFound) {
-		return fmt.Errorf("deleting the volume record: %w", err)
+	err := l.operate("deleting", func(op *rados.WriteOp) { op.Remove() })
+	if err != nil && !errors.Is(err, rados.ErrNotFound) {
+		return err
 	}
 	l.dropped, l.rec = true, nil
 	return nil
 }
 
-// withLock runs fn with volume id's record under the record's lock. Without
-// the volume's namespace it returns errNoVolume and does not call fn. A lock
-// that stays busy past the store's timeout is Unavailable.
+// operate runs one write on the record object, asserting its version.
+func (l *locked) operate(what string, add func(*rados.WriteOp)) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	op := rados.CreateWriteOp()
+	defer op.Release()
+	op.AssertVersion(l.ver)
+	add(op)
+	if err := op.Operate(l.ioctx, stateObject, rados.OperationNoFlag); err != nil {
+		if e := errno(err); e == int(syscall.ERANGE) || e == int(syscall.EOVERFLOW) {
+			return errRecordChanged
+		}
+		return fmt.Errorf("%s the volume record: %w", what, err)
+	}
+	v, err := l.ioctx.GetLastVersion()
+	if err != nil {
+		return err
+	}
+	l.ver = v
+	return nil
+}
+
+// renew extends the lock, only if this call still holds it, and records
+// the version the renewal wrote. A lost lock is left to the next write's
+// version check.
+func (l *locked) renew(ioctx *rados.IOContext, cookie string, duration time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	flags := byte(lockFlagMustRenew)
+	ret, err := ioctx.LockExclusive(stateObject, lockName, cookie, lockDesc, duration, &flags)
+	if err != nil || ret != 0 {
+		return
+	}
+	if v, err := ioctx.GetLastVersion(); err == nil {
+		l.ver = v
+	}
+}
+
+// lockFlagMustRenew is LIBRADOS_LOCK_FLAG_MUST_RENEW: renew a lock this
+// cookie holds, and fail if it does not hold it (any more).
+const lockFlagMustRenew = 1 << 1
+
+const lockDesc = "ectobase volume record"
+
+// withLock runs fn with volume id's record under the record's lock, which
+// it renews while fn runs. Without the volume's namespace it returns
+// errNoVolume and does not call fn. A lock that stays busy past the store's
+// timeout is Unavailable.
 func (s *store) withLock(ctx context.Context, id string, fn func(*locked) error) error {
 	ok, err := s.c.namespaceExists(id)
 	if err != nil {
@@ -165,8 +232,12 @@ func (s *store) withLock(ctx context.Context, id string, fn func(*locked) error)
 		return err
 	}
 	defer ioctx.Destroy()
+	duration := s.duration
+	if duration <= 0 {
+		duration = lockDuration
+	}
 	cookie := newCookie()
-	if err := s.lock(ctx, ioctx, cookie); err != nil {
+	if err := s.lock(ctx, ioctx, cookie, duration); err != nil {
 		return err
 	}
 	l := &locked{ioctx: ioctx}
@@ -175,19 +246,52 @@ func (s *store) withLock(ctx context.Context, id string, fn func(*locked) error)
 			_, _ = ioctx.Unlock(stateObject, lockName, cookie)
 		}
 	}()
-	if l.rec, err = readRecord(ioctx); err != nil {
+	if l.rec, l.ver, err = readRecord(ioctx); err != nil {
 		return err
 	}
+	stop, err := s.keepRenewing(l, id, cookie, duration)
+	if err != nil {
+		return err
+	}
+	defer stop()
 	return fn(l)
 }
 
-func (s *store) lock(ctx context.Context, ioctx *rados.IOContext, cookie string) error {
+// keepRenewing renews l's lock every third of its duration, on its own I/O
+// context, until stop.
+func (s *store) keepRenewing(l *locked, id, cookie string, duration time.Duration) (stop func(), err error) {
+	ioctx, err := s.c.ioctx(id)
+	if err != nil {
+		return nil, err
+	}
+	done, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		t := time.NewTicker(duration / 3)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				l.renew(ioctx, cookie, duration)
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-exited
+		ioctx.Destroy()
+	}, nil
+}
+
+func (s *store) lock(ctx context.Context, ioctx *rados.IOContext, cookie string, duration time.Duration) error {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	for {
 		// 0: taken. -EBUSY: another cookie holds it (go-ceph returns it with
 		// a nil error). Taking it creates stateObject if needed.
-		ret, err := ioctx.LockExclusive(stateObject, lockName, cookie, "ectobase volume record", lockDuration, nil)
+		ret, err := ioctx.LockExclusive(stateObject, lockName, cookie, lockDesc, duration, nil)
 		if err != nil {
 			return fmt.Errorf("locking the volume record: %w", err)
 		}
@@ -202,31 +306,37 @@ func (s *store) lock(ctx context.Context, ioctx *rados.IOContext, cookie string)
 	}
 }
 
-// readRecord reads the record; an empty or missing object is no record.
-func readRecord(ioctx *rados.IOContext) (*record, error) {
+// readRecord reads the record and the object's version; an empty or
+// missing object is no record.
+func readRecord(ioctx *rados.IOContext) (*record, uint64, error) {
 	st, err := ioctx.Stat(stateObject)
 	if errors.Is(err, rados.ErrNotFound) {
-		return nil, nil
+		return nil, 0, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("reading the volume record: %w", err)
+		return nil, 0, fmt.Errorf("reading the volume record: %w", err)
 	}
-	if st.Size == 0 {
-		return nil, nil
-	}
-	buf := make([]byte, st.Size)
+	// A read, even of an empty object, reports the version.
+	buf := make([]byte, max(st.Size, 1))
 	n, err := ioctx.Read(stateObject, buf, 0)
 	if err != nil {
-		return nil, fmt.Errorf("reading the volume record: %w", err)
+		return nil, 0, fmt.Errorf("reading the volume record: %w", err)
+	}
+	ver, err := ioctx.GetLastVersion()
+	if err != nil {
+		return nil, 0, err
+	}
+	if n == 0 {
+		return nil, ver, nil
 	}
 	var rec record
 	if err := json.Unmarshal(buf[:n], &rec); err != nil {
-		return nil, fmt.Errorf("decoding the volume record: %w", err)
+		return nil, 0, fmt.Errorf("decoding the volume record: %w", err)
 	}
 	if rec.Version != recordVersion {
-		return nil, fmt.Errorf("volume record version %d, want %d", rec.Version, recordVersion)
+		return nil, 0, fmt.Errorf("volume record version %d, want %d", rec.Version, recordVersion)
 	}
-	return &rec, nil
+	return &rec, ver, nil
 }
 
 func newCookie() string {
