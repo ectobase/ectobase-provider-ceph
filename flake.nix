@@ -56,6 +56,7 @@
             pkg-config
             ceph # ceph, rbd, rados CLIs
             qemu # qemu-img, qemu-io, qemu-storage-daemon
+            util-linux # prlimit: qemu-img runs under resource limits
             oras
             distribution # the `registry` binary the OCI tests run
             docker-client

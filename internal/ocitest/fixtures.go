@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/klauspost/compress/zstd"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -244,4 +245,73 @@ func (r *Registry) PushAll(ctx context.Context, repository string, raw []byte) (
 		}
 	}
 	return out, nil
+}
+
+// QCOW2Backed returns an empty qcow2 of size bytes whose backing file is
+// backing, in format raw: a host path, a json: filename or a URL such as
+// nbd://. qemu-img does not open it here (-u). An importer that follows it
+// reads backing's bytes into the volume: the fixture of an attack.
+func QCOW2Backed(ctx context.Context, backing string, size int64) ([]byte, error) {
+	return qcow2Of(ctx, func(dir, out string) [][]string {
+		return [][]string{{"create", "-q", "-f", "qcow2", "-u", "-b", backing, "-F", "raw", out, strconv.FormatInt(size, 10)}}
+	})
+}
+
+// QCOW2DataFile returns an empty qcow2 of size bytes whose external data
+// file is path; raw sets data_file_raw, so the data file is the guest disk
+// itself. `qemu-img create` would truncate path, so the image is created
+// with a scratch data file and then amended to name path.
+func QCOW2DataFile(ctx context.Context, path string, size int64, raw bool) ([]byte, error) {
+	return qcow2Of(ctx, func(dir, out string) [][]string {
+		opts := "data_file=" + filepath.Join(dir, "data")
+		if raw {
+			opts += ",data_file_raw=on"
+		}
+		return [][]string{
+			{"create", "-q", "-f", "qcow2", "-o", opts, out, strconv.FormatInt(size, 10)},
+			{"amend", "-f", "qcow2", "-o", "data_file=" + strings.ReplaceAll(path, ",", ",,"), out},
+		}
+	})
+}
+
+// QCOW2Sparse returns an empty qcow2 of size bytes.
+func QCOW2Sparse(ctx context.Context, size int64) ([]byte, error) {
+	return qcow2Of(ctx, func(dir, out string) [][]string {
+		return [][]string{{"create", "-q", "-f", "qcow2", out, strconv.FormatInt(size, 10)}}
+	})
+}
+
+// qcow2Of runs the qemu-img commands steps returns for a scratch directory
+// and output file, and returns the output file.
+func qcow2Of(ctx context.Context, steps func(dir, out string) [][]string) ([]byte, error) {
+	dir, err := os.MkdirTemp("", "ocitest-qcow2-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	out := filepath.Join(dir, "disk.qcow2")
+	for _, args := range steps(dir, out) {
+		if b, err := exec.CommandContext(ctx, "qemu-img", args...).CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("qemu-img %s: %w: %s", args[0], err, b)
+		}
+	}
+	return os.ReadFile(out)
+}
+
+// ZstdWindow compresses b with zstd in a frame that declares a window of
+// window bytes (a power of two, at most 512 MiB): a decoder needs that much
+// memory whatever b's size.
+func ZstdWindow(b []byte, window int) ([]byte, error) {
+	var buf bytes.Buffer
+	w, err := zstd.NewWriter(&buf, zstd.WithWindowSize(window), zstd.WithSingleSegment(false))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.Write(b); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }

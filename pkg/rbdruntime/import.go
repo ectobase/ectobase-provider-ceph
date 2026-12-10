@@ -216,8 +216,38 @@ func allZero(b []byte) bool {
 	return true
 }
 
-// convertQCOW2 writes the qcow2 disk to a scratch file, checks its virtual
-// size, and converts it into the image with qemu-img (Decision 9).
+// The limits qemu-img runs under. QEMU advises running qemu-img on an
+// untrusted image with CPU-time and address-space limits: a crafted image
+// can make it spin or allocate without bound. util-linux's prlimit sets them
+// (and disables core dumps) and then execs qemu-img, so they hold from its
+// first instruction.
+const (
+	// inspectCPU and inspectAS bound qemu-img info, which reads only the
+	// image's header.
+	inspectCPU = 30 * time.Second
+	inspectAS  = 1 << 30
+	// convertAS bounds qemu-img convert, which also runs librbd and
+	// librados with their threads and caches.
+	convertAS = 4 << 30
+)
+
+// convertCPU bounds qemu-img convert's CPU time for a volume of size bytes:
+// two minutes, plus a second per 16 MiB the disk can hold (decompressing
+// qcow2's compressed clusters at less than 16 MiB/s would be slow even for
+// zlib).
+func convertCPU(size int64) time.Duration {
+	return 2*time.Minute + time.Duration(size/(16<<20))*time.Second
+}
+
+// convertQCOW2 writes the qcow2 disk to a scratch file, inspects it, and
+// converts it into the image with qemu-img (Decision 9).
+//
+// The image is untrusted. A qcow2 can name a backing file or an external
+// data file: a host path (the provider's keyring), a json: filename
+// (another tenant's rbd image) or a URL (nbd, http, ssh), which qemu-img
+// would read into the volume. So qemu-img info, which opens neither, must
+// report none, and convert opens the image with "backing": null as a second
+// guard. The scratch file is pinned to the file protocol.
 func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, virtualSize, size int64) error {
 	f, err := os.CreateTemp(r.cfg.StateDir, "import-"+id+"-*.qcow2")
 	if err != nil {
@@ -231,9 +261,10 @@ func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, v
 	if err != nil {
 		return err
 	}
-	got, err := qcow2VirtualSize(ctx, r.cfg.QemuImg, f.Name())
+	src := qcow2Source(f.Name())
+	got, err := r.inspectQCOW2(ctx, src)
 	if err != nil {
-		return sourceErr(err)
+		return err
 	}
 	if got > size {
 		return tooLarge("the qcow2 disk is %d bytes, larger than the volume's %d", got, size)
@@ -249,33 +280,91 @@ func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, v
 		"user=" + qemuOpt(r.cfg.User),
 		"conf=" + qemuOpt(r.importConf),
 	}, ",")
-	cmd := exec.CommandContext(ctx, r.cfg.QemuImg, "convert", "-n", "--target-is-zero", "-f", "qcow2", "--target-image-opts", f.Name(), target)
-	cmd.Env = childEnv()
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return sourceErr(fmt.Errorf("qemu-img convert: %w: %s", err, bytes.TrimSpace(out)))
+	if _, err := r.qemuImg(ctx, convertCPU(size), convertAS, "convert", "-n", "--target-is-zero", src, "--target-image-opts", target); err != nil {
+		return sourceErr(err)
 	}
 	return nil
+}
+
+// qcow2Source is the json: filename qemu-img opens a scratch qcow2 with:
+// the file protocol, and no backing file whatever the image names. (In
+// --image-opts' dotted syntax, backing=null names a node called "null";
+// only JSON has the null.)
+func qcow2Source(path string) string {
+	b, _ := json.Marshal(map[string]any{
+		"driver":  "qcow2",
+		"file":    map[string]any{"driver": "file", "filename": path},
+		"backing": nil,
+	})
+	return "json:" + string(b)
 }
 
 // qemuOpt escapes a qemu option value: a comma is doubled.
 func qemuOpt(v string) string { return strings.ReplaceAll(v, ",", ",,") }
 
-// qcow2VirtualSize asks qemu-img for a qcow2 file's virtual size; a file
-// that is not qcow2 is an error.
-func qcow2VirtualSize(ctx context.Context, qemuImg, path string) (int64, error) {
-	cmd := exec.CommandContext(ctx, qemuImg, "info", "--output=json", "-f", "qcow2", path)
+// qcow2Info is what qemu-img info --output=json reports that an import
+// checks.
+type qcow2Info struct {
+	Format              string `json:"format"`
+	VirtualSize         int64  `json:"virtual-size"`
+	Encrypted           bool   `json:"encrypted"`
+	BackingFilename     string `json:"backing-filename"`
+	FullBackingFilename string `json:"full-backing-filename"`
+	BackingFormat       string `json:"backing-filename-format"`
+	FormatSpecific      struct {
+		Data map[string]json.RawMessage `json:"data"`
+	} `json:"format-specific"`
+}
+
+// inspectQCOW2 asks qemu-img for the qcow2's virtual size, and refuses a
+// disk that is not a self-contained qcow2: one with a backing file, an
+// external data file, encryption, or marked corrupt.
+func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
+	out, err := r.qemuImg(ctx, inspectCPU, inspectAS, "info", "--output=json", src)
+	if err != nil {
+		return 0, sourceErr(err)
+	}
+	var info qcow2Info
+	if err := json.Unmarshal(out, &info); err != nil {
+		return 0, sourceErr(fmt.Errorf("qemu-img info: %w", err))
+	}
+	data := info.FormatSpecific.Data
+	_, dataFile := data["data-file"]
+	_, dataFileRaw := data["data-file-raw"]
+	switch {
+	case info.Format != "qcow2":
+		return 0, sourceErr(fmt.Errorf("the disk is %q, not qcow2", info.Format))
+	case info.BackingFilename != "" || info.FullBackingFilename != "" || info.BackingFormat != "":
+		return 0, sourceErr(errors.New("the qcow2 disk has a backing file; a disk artifact must be self-contained"))
+	case dataFile || dataFileRaw:
+		return 0, sourceErr(errors.New("the qcow2 disk has an external data file; a disk artifact must be self-contained"))
+	case info.Encrypted:
+		return 0, sourceErr(errors.New("the qcow2 disk is encrypted"))
+	case string(data["corrupt"]) == "true":
+		return 0, sourceErr(errors.New("the qcow2 disk is marked corrupt"))
+	case info.VirtualSize <= 0:
+		return 0, sourceErr(fmt.Errorf("the qcow2 disk has virtual size %d", info.VirtualSize))
+	}
+	return info.VirtualSize, nil
+}
+
+// qemuImg runs qemu-img with args under prlimit with the CPU-time and
+// address-space limits, without core dumps, and with the minimal
+// environment. It returns qemu-img's output.
+func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, args ...string) ([]byte, error) {
+	argv := append([]string{
+		fmt.Sprintf("--cpu=%d", int64(cpu/time.Second)),
+		fmt.Sprintf("--as=%d", as),
+		"--core=0",
+		"--", r.cfg.QemuImg,
+	}, args...)
+	cmd := exec.CommandContext(ctx, r.cfg.Prlimit, argv...)
 	cmd.Env = childEnv()
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return 0, fmt.Errorf("qemu-img info: %w: %s", err, bytes.TrimSpace(stderr.Bytes()))
+		return nil, fmt.Errorf("qemu-img %s: %w: %s", args[0], err, bytes.TrimSpace(stderr.Bytes()))
 	}
-	var info struct {
-		VirtualSize int64 `json:"virtual-size"`
-	}
-	if err := json.Unmarshal(out, &info); err != nil {
-		return 0, fmt.Errorf("qemu-img info: %w", err)
-	}
-	return info.VirtualSize, nil
+	return out, nil
 }

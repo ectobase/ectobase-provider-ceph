@@ -33,6 +33,9 @@ type Config struct {
 	// QemuImg is the qemu-img binary, built with the rbd driver. Default
 	// "qemu-img" from PATH.
 	QemuImg string
+	// Prlimit is util-linux's prlimit, which runs qemu-img under resource
+	// limits: qemu-img parses untrusted images. Default "prlimit" from PATH.
+	Prlimit string
 	// PlainHTTPRegistries are registries (host:port) reached over plain
 	// HTTP, e.g. a test registry. Every other registry is reached over HTTPS.
 	PlainHTTPRegistries []string
@@ -65,6 +68,9 @@ func (c *Config) complete() error {
 	}
 	if c.QemuImg == "" {
 		c.QemuImg = "qemu-img"
+	}
+	if c.Prlimit == "" {
+		c.Prlimit = "prlimit"
 	}
 	if c.LockTimeout <= 0 {
 		c.LockTimeout = DefaultLockTimeout
