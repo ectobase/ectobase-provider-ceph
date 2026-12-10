@@ -60,6 +60,18 @@ func parseFlags(args []string) (*config, error) {
 	fs.StringVar(&c.ceph.StateDir, "state-dir", "/var/lib/ectobase-ceph", "Scratch space for imports: needs room for the largest qcow2 layer.")
 	fs.StringVar(&c.ceph.QemuImg, "qemu-img", "qemu-img", "qemu-img binary with the rbd driver.")
 	fs.DurationVar(&c.ceph.LockTimeout, "lock-timeout", rbdruntime.DefaultLockTimeout, "How long a call waits for a volume's record lock.")
+	fs.StringVar(&c.ceph.Prlimit, "prlimit", "prlimit", "util-linux prlimit, which runs qemu-img under resource limits.")
+	fs.DurationVar(&c.ceph.RegistryIdleTimeout, "registry-idle-timeout", rbdruntime.DefaultRegistryIdleTimeout, "How long a layer download may receive nothing, and a source's resolution may take, before the import attempt fails.")
+	fs.DurationVar(&c.ceph.ImportTimeout, "import-timeout", rbdruntime.DefaultImportTimeout, "How long one import attempt may take.")
+	fs.IntVar(&c.ceph.MaxImportAttempts, "max-import-attempts", rbdruntime.DefaultMaxImportAttempts, "How many import attempts may fail before the volume FAILS.")
+	fs.DurationVar(&c.ceph.ImportRetryBackoff, "import-retry-backoff", rbdruntime.DefaultImportRetryBackoff, "How long after a failed import attempt the next may start; doubled per failed attempt, up to 32 times.")
+	fs.IntVar(&c.ceph.MaxConcurrentImports, "max-concurrent-imports", rbdruntime.DefaultMaxConcurrentImports, "How many imports run at once; more wait.")
+	fs.Func("allowed-registry", "A host (any port) or host:port an import may reach: the registries, their token services and blob stores; repeatable. None: every host (filter the egress then).", func(v string) error {
+		c.ceph.AllowedRegistries = append(c.ceph.AllowedRegistries, v)
+		return nil
+	})
+	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "How long a revoked client stays on the OSD blocklist; longer than the cluster's auth_service_ticket_ttl.")
+	fs.BoolVar(&c.ceph.FenceBlocklistsHosts, "fence-blocklists-hosts", false, "Fence also blocklists each fenced client's whole IP (ip:0/0), cutting off every client of that host: for lost-host recovery.")
 	fs.Func("plain-http-registry", "A registry (host:port) reached over plain HTTP; repeatable.", func(v string) error {
 		c.ceph.PlainHTTPRegistries = append(c.ceph.PlainHTTPRegistries, v)
 		return nil

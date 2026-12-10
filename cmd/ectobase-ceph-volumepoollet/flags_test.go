@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ectobase/ectobase/pkg/volumepoollet"
 
@@ -86,5 +87,38 @@ func TestParseFlagsCoreDefaults(t *testing.T) {
 	}
 	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout {
 		t.Fatalf("ceph defaults %+v", c.ceph)
+	}
+}
+
+// TestParseFlagsImportsAndFencing: the rbdruntime knobs for imports and
+// fencing are flags.
+func TestParseFlagsImportsAndFencing(t *testing.T) {
+	c, err := parseFlags(append(slices.Clone(required),
+		"--prlimit=/usr/bin/prlimit", "--registry-idle-timeout=45s", "--import-timeout=3h",
+		"--max-import-attempts=7", "--import-retry-backoff=1m", "--max-concurrent-imports=2",
+		"--allowed-registry=registry.example.com", "--allowed-registry=cdn.example.com:443",
+		"--blocklist-duration=4h", "--fence-blocklists-hosts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ceph := c.ceph
+	if ceph.Prlimit != "/usr/bin/prlimit" || ceph.RegistryIdleTimeout != 45*time.Second || ceph.ImportTimeout != 3*time.Hour ||
+		ceph.MaxImportAttempts != 7 || ceph.ImportRetryBackoff != time.Minute || ceph.MaxConcurrentImports != 2 ||
+		ceph.BlocklistDuration != 4*time.Hour || !ceph.FenceBlocklistsHosts {
+		t.Fatalf("ceph config %+v", ceph)
+	}
+	if !slices.Equal(ceph.AllowedRegistries, []string{"registry.example.com", "cdn.example.com:443"}) {
+		t.Fatalf("allowed registries %v", ceph.AllowedRegistries)
+	}
+
+	d, err := parseFlags(slices.Clone(required))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ceph.Prlimit != "prlimit" || d.ceph.RegistryIdleTimeout != rbdruntime.DefaultRegistryIdleTimeout ||
+		d.ceph.ImportTimeout != rbdruntime.DefaultImportTimeout || d.ceph.MaxImportAttempts != rbdruntime.DefaultMaxImportAttempts ||
+		d.ceph.ImportRetryBackoff != rbdruntime.DefaultImportRetryBackoff || d.ceph.MaxConcurrentImports != rbdruntime.DefaultMaxConcurrentImports ||
+		d.ceph.BlocklistDuration != rbdruntime.DefaultBlocklistDuration || d.ceph.FenceBlocklistsHosts || d.ceph.AllowedRegistries != nil {
+		t.Fatalf("ceph defaults %+v", d.ceph)
 	}
 }
