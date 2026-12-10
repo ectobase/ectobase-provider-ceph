@@ -5,6 +5,9 @@ package rbdruntime
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -85,4 +88,24 @@ func TestCloseWaitsForInFlightCalls(t *testing.T) {
 	}
 	_, err = rt.CreateVolume(t.Context(), createReq(newVolumeID(t), 16<<20, nil))
 	expectCode(t, err, codes.Unavailable, "a call after Close")
+}
+
+// TestNewRemovesLeftoverScratch: a crash in the middle of a qcow2 import
+// leaves its scratch file; the next New removes it, and nothing else.
+func TestNewRemovesLeftoverScratch(t *testing.T) {
+	cfg := testConfig(t)
+	leftover := filepath.Join(cfg.StateDir, "import-vol-1-123.qcow2")
+	kept := filepath.Join(cfg.StateDir, "notes.qcow2")
+	for _, p := range []string{leftover, kept} {
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newRuntimeWith(t, cfg)
+	if _, err := os.Stat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the leftover scratch file is still there (%v)", err)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatalf("New removed another file: %v", err)
+	}
 }

@@ -43,6 +43,17 @@ func New(cfg Config) (*Runtime, error) {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, err
 	}
+	// Scratch files of imports a crash interrupted: those imports restart
+	// from scratch.
+	leftovers, err := filepath.Glob(filepath.Join(cfg.StateDir, "import-*.qcow2"))
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range leftovers {
+		if err := os.Remove(p); err != nil {
+			return nil, fmt.Errorf("removing a leftover import scratch file: %w", err)
+		}
+	}
 	c, err := dialCluster(cfg)
 	if err != nil {
 		return nil, err
