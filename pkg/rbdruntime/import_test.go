@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 )
 
@@ -483,5 +485,135 @@ func TestStalledDownloadIsRetried(t *testing.T) {
 	registry.ReleaseBlobs()
 	if info := settle(t, rt, req); info.GetState() != ready {
 		t.Fatalf("the retried import ended %v %q", info.GetState(), info.GetMessage())
+	}
+}
+
+// TestQemuImgActsAsItsOwnUser: qemu-img parses an untrusted image, so it
+// never gets the provider's keyring: each import's convert runs as a user
+// of its own, whose caps cover the volume's image only, with a keyring
+// (0600) and a conf of its own; the user is gone after the import.
+func TestQemuImgActsAsItsOwnUser(t *testing.T) {
+	out := t.TempDir()
+	cfg := testConfig(t)
+	cfg.QemuImg = qemuImgWrapper(t, `[ "$1" = convert ] && for a; do case "$a" in driver=rbd,*)
+	conf=$(echo "$a" | tr ',' '\n' | sed -n 's/^conf=//p')
+	echo "$a" | tr ',' '\n' | sed -n 's/^user=//p' > "`+out+`/user"
+	cp "$conf" "`+out+`/conf"
+	keyring=$(sed -n 's/^keyring = //p' "$conf")
+	cp "$keyring" "`+out+`/keyring"
+	stat -c %a "$keyring" > "`+out+`/keyring-mode"
+	stat -c %a "$(dirname "$keyring")" > "`+out+`/dir-mode"
+esac; done`)
+	rt := newRuntimeWith(t, cfg)
+	f, err := registry.PushDisk(t.Context(), "disks/own-user", ocitest.Pattern(1<<20, 64), "qcow2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := newVolumeID(t)
+	if info := importOutcome(t, rt, id, 16<<20, f.Reference); info.GetState() != ready {
+		t.Fatalf("the import ended %v %q", info.GetState(), info.GetMessage())
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatalf("qemu-img convert's %s: %v", name, err)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	user, conf, keyring := read("user"), read("conf"), read("keyring")
+	if user == cfg.User || user == "" {
+		t.Fatalf("qemu-img ran as %q, the provider's user", user)
+	}
+	provider, err := os.ReadFile(cfg.KeyringPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(conf, cfg.KeyringPath) || strings.Contains(keyring, keyOf(provider)) {
+		t.Fatal("qemu-img got the provider's keyring")
+	}
+	if !strings.Contains(keyring, "[client."+user+"]") {
+		t.Fatalf("qemu-img's keyring is not its user's: %q", strings.SplitN(keyring, "\n", 2)[0])
+	}
+	if m := read("keyring-mode"); m != "600" {
+		t.Fatalf("qemu-img's keyring has mode %s, want 600", m)
+	}
+	if m := read("dir-mode"); m != "700" {
+		t.Fatalf("qemu-img's directory has mode %s, want 700", m)
+	}
+	if cephtest.Shared(t).UserExists(t, user) {
+		t.Fatalf("the import's user %s outlived the import", user)
+	}
+	expectNoScratch(t, rt)
+}
+
+// keyOf is the key in a keyring.
+func keyOf(keyring []byte) string {
+	_, key, _ := strings.Cut(string(keyring), "key = ")
+	key, _, _ = strings.Cut(key, "\n")
+	return strings.TrimSpace(key)
+}
+
+// TestDeleteVolumeSparesAnotherProvider: two providers on one pool act as
+// one cephx user. One's DeleteVolume of a volume the other is importing
+// must not blocklist the other's connection (its own entity, but not its
+// own import): it answers IN_USE, and the other keeps working.
+func TestDeleteVolumeSparesAnotherProvider(t *testing.T) {
+	f, err := registry.PushDisk(t.Context(), "disks/two-providers", ocitest.Pattern(6<<20, 65), "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalled, release := make(chan struct{}, 1), make(chan struct{})
+	registry.Intercept(ocitest.StallBlobsAfter(5<<20, stalled, release))
+	t.Cleanup(func() { registry.Intercept(nil) })
+	t.Cleanup(func() { close(release) })
+
+	importer, other := newRuntime(t), newRuntime(t)
+	id := newVolumeID(t)
+	deleteLater(t, importer, id)
+	req := createReq(id, 16<<20, ociSourceOf(f.Reference))
+	if _, err := importer.CreateVolume(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	ioctx, err := other.cluster.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	// The raw import writes through the importer's own connection: it
+	// watches the image, and has written its first 4 MiB when the download
+	// stalls.
+	select {
+	case <-stalled:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the download never stalled")
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		ws, err := other.cluster.watchers(ioctx.IOContext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ws) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the import never opened the image")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	addr := importer.cluster.addr()
+	_, err = other.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id})
+	expectReason(t, err, eristatus.ReasonInUse, "DeleteVolume of a volume another provider imports")
+	if slices.Contains(blocklisted(t), addr) {
+		t.Fatalf("the other provider's DeleteVolume blocklisted the importer's connection %s", addr)
+	}
+	registry.Intercept(nil)
+	close(release)
+	release = make(chan struct{})
+	if info := settle(t, importer, req); info.GetState() != ready {
+		t.Fatalf("the import ended %v %q", info.GetState(), info.GetMessage())
+	}
+	if importer.cluster.addr() != addr {
+		t.Fatal("the importer had to reconnect")
 	}
 }

@@ -40,6 +40,19 @@ type Registry struct {
 	waiting atomic.Int32
 	// blobs are the bodies served instead of the stored blobs, by digest.
 	blobs map[string]servedBlob
+	// intercept, when set, handles every request in place of the proxy.
+	intercept Interceptor
+}
+
+// Interceptor handles a request to the registry in place of the proxy, e.g.
+// to inject a fault; next is the proxy.
+type Interceptor func(w http.ResponseWriter, req *http.Request, next http.Handler)
+
+// Intercept makes f handle every request until Intercept(nil).
+func (r *Registry) Intercept(f Interceptor) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.intercept = f
 }
 
 // Start starts a registry. Close it.
@@ -88,7 +101,7 @@ http:
 		return nil, err
 	}
 	rp := httputil.NewSingleHostReverseProxy(upstream)
-	r.proxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	proxy := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/blobs/") {
 			r.gate(req.Context())
 			if b, ok := r.override(req.URL.Path); ok {
@@ -99,6 +112,16 @@ http:
 			}
 		}
 		rp.ServeHTTP(w, req)
+	})
+	r.proxy = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		f := r.intercept
+		r.mu.Unlock()
+		if f != nil {
+			f(w, req, proxy)
+			return
+		}
+		proxy(w, req)
 	}))
 	r.Host = strings.TrimPrefix(r.proxy.URL, "http://")
 	return r, nil

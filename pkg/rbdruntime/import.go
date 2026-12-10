@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -123,6 +124,13 @@ func (r *Runtime) claimImport(ctx context.Context, id, reference string) (c clai
 		if rec == nil || rec.Phase != phaseProvisioning {
 			return nil
 		}
+		// The previous attempt's user, if a crash left it: no qemu-img of
+		// a superseded attempt writes on.
+		if rec.ImportAttempts > 0 {
+			if _, err := r.cluster.revokeEntity("client."+importUser(id, rec.ImportAttempts), id, r.cfg.BlocklistDuration); err != nil {
+				return err
+			}
+		}
 		rec.ImportAttempts++
 		if rec.ImportAttempts > 1 {
 			rec.Message = fmt.Sprintf("importing %s (attempt %d)", reference, rec.ImportAttempts)
@@ -224,7 +232,7 @@ func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev
 	defer func() { _ = disk.Close() }()
 	switch art.Format {
 	case ocidisk.FormatQCOW2:
-		return r.convertQCOW2(ctx, id, sourceReader{disk}, art.VirtualSize, size)
+		return r.convertQCOW2(ctx, ioctx.IOContext, id, c.attempt, sourceReader{disk}, art.VirtualSize, size)
 	default:
 		return writeRaw(ioctx.IOContext, sourceReader{disk}, art.VirtualSize)
 	}
@@ -309,12 +317,23 @@ func convertCPU(size int64) time.Duration {
 // would read into the volume. So qemu-img info, which opens neither, must
 // report none, and convert opens the image with "backing": null as a second
 // guard. The scratch file is pinned to the file protocol.
-func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, virtualSize, size int64) error {
-	f, err := os.CreateTemp(r.cfg.StateDir, "import-"+id+"-*.qcow2")
+//
+// qemu-img convert never gets the provider's keyring: it runs as the
+// attempt's own cephx user (importUser), whose caps cover the volume's image
+// only, with a keyring and a conf of its own in the import's directory
+// (0700, the files 0600). The user is revoked when the convert ends, and,
+// before qemu-img is killed, when the import is cancelled: its sessions are
+// blocklisted, so its watch on the image goes at once, and nothing else is.
+func (r *Runtime) convertQCOW2(ctx context.Context, ioctx *rados.IOContext, id string, attempt int, disk io.Reader, virtualSize, size int64) error {
+	dir, err := os.MkdirTemp(r.cfg.StateDir, "import-"+id+"-*")
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.Remove(f.Name()) }()
+	defer func() { _ = os.RemoveAll(dir) }()
+	f, err := os.OpenFile(filepath.Join(dir, "disk.qcow2"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
 	limit := maxQCOW2Layer(size)
 	n, err := io.Copy(f, io.LimitReader(disk, limit+1))
 	if cerr := f.Close(); err == nil {
@@ -337,20 +356,72 @@ func (r *Runtime) convertQCOW2(ctx context.Context, id string, disk io.Reader, v
 	if got != virtualSize {
 		return invalidf("the qcow2 disk is %d bytes, its annotation says %d", got, virtualSize)
 	}
+
+	user := importUser(id, attempt)
+	conf, err := r.importIdentity(ioctx, dir, id, user)
+	if err != nil {
+		return err
+	}
+	revoke := func() {
+		if _, err := r.cluster.revokeEntity("client."+user, id, r.cfg.BlocklistDuration); err != nil {
+			r.log.Error("revoking the import's user", "volume", id, "user", user, "error", err)
+		}
+	}
+	defer revoke()
 	target := strings.Join([]string{
 		"driver=rbd",
 		"pool=" + qemuOpt(r.cfg.Pool),
 		"namespace=" + qemuOpt(id),
 		"image=" + ImageName,
-		"user=" + qemuOpt(r.cfg.User),
-		"conf=" + qemuOpt(r.importConf),
+		"user=" + qemuOpt(user),
+		"conf=" + qemuOpt(conf),
 	}, ",")
-	if _, err := r.qemuImg(ctx, convertCPU(size), convertAS, "convert", "-n", "--target-is-zero", src, "--target-image-opts", target); err != nil {
+	if _, err := r.qemuImg(ctx, convertCPU(size), convertAS, revoke, "convert", "-n", "--target-is-zero", src, "--target-image-opts", target); err != nil {
 		// The disk passed inspection: a failure here is the provider's or
 		// Ceph's, and the next attempt may succeed.
 		return err
 	}
 	return nil
+}
+
+// importUser is the cephx user, without "client.", of import attempt
+// attempt of volume id. It is no attachment's: those are "ecto-<id>".
+func importUser(id string, attempt int) string {
+	return fmt.Sprintf("ectoimport.%s.%d", id, attempt)
+}
+
+// importIdentity creates the import's user with an attachment's caps on
+// the volume's fresh image, writes its keyring and a conf naming it into
+// dir, and returns the conf. A user left by this attempt number with
+// other caps (a crashed provider's, before the image was recreated) is
+// revoked and made anew.
+func (r *Runtime) importIdentity(ioctx *rados.IOContext, dir, id, user string) (string, error) {
+	imageID, err := imageID(ioctx)
+	if err != nil {
+		return "", err
+	}
+	entity := "client." + user
+	key, err := r.cluster.ensureEntity(entity, id, imageID, false)
+	if errors.Is(err, errCapsConflict) {
+		if _, err = r.cluster.revokeEntity(entity, id, r.cfg.BlocklistDuration); err == nil {
+			key, err = r.cluster.ensureEntity(entity, id, imageID, false)
+		}
+	}
+	if err != nil {
+		return "", fmt.Errorf("creating the import's user: %w", err)
+	}
+	keyring, conf := filepath.Join(dir, "keyring"), filepath.Join(dir, "ceph.conf")
+	if err := os.WriteFile(keyring, fmt.Appendf(nil, "[%s]\n\tkey = %s\n", entity, key), 0o600); err != nil {
+		return "", err
+	}
+	// The user may not blocklist (rbdconn.Caps), so its librbd must not try
+	// to when it breaks a lock.
+	body := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nauth_client_required = cephx\nkeyring = %s\nrbd_blocklist_on_break_lock = false\n",
+		r.cluster.fsid, r.cluster.monHost, keyring)
+	if err := os.WriteFile(conf, []byte(body), 0o600); err != nil {
+		return "", err
+	}
+	return conf, nil
 }
 
 // qcow2Source is the json: filename qemu-img opens a scratch qcow2 with:
@@ -388,7 +459,7 @@ type qcow2Info struct {
 // external data file, encryption, marked corrupt, or with metadata that
 // qemu-img check finds corrupt.
 func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
-	out, err := r.qemuImg(ctx, inspectCPU, inspectAS, "info", "--output=json", src)
+	out, err := r.qemuImg(ctx, inspectCPU, inspectAS, nil, "info", "--output=json", src)
 	if err != nil {
 		return 0, inspectErr(err)
 	}
@@ -416,7 +487,7 @@ func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
 	// check reads all the metadata: a disk whose tables point past its end
 	// or overlap would otherwise convert, silently, to zeros. Exit status 3
 	// is leaked clusters only, which is harmless.
-	if _, err := r.qemuImg(ctx, inspectCPU, inspectAS, "check", "--output=json", src); err != nil {
+	if _, err := r.qemuImg(ctx, inspectCPU, inspectAS, nil, "check", "--output=json", src); err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != 3 {
 			return 0, inspectErr(err)
@@ -428,9 +499,9 @@ func (r *Runtime) inspectQCOW2(ctx context.Context, src string) (int64, error) {
 // qemuImg runs qemu-img with args under prlimit with the CPU-time and
 // address-space limits, without core dumps, and with the minimal
 // environment. It returns qemu-img's output. An error is a *cannotRunError
-// when qemu-img (or prlimit) could not be started at all, a
-// *qemuImgFailedError when it ran and failed.
-func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, args ...string) ([]byte, error) {
+// when qemu-img (or prlimit) could not be started at all, any other when it
+// ran and failed. When ctx ends, qemu-img is killed, after onCancel, if set.
+func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, onCancel func(), args ...string) ([]byte, error) {
 	argv := append([]string{
 		fmt.Sprintf("--cpu=%d", int64(cpu/time.Second)),
 		fmt.Sprintf("--as=%d", as),
@@ -439,6 +510,12 @@ func (r *Runtime) qemuImg(ctx context.Context, cpu time.Duration, as int64, args
 	}, args...)
 	cmd := exec.CommandContext(ctx, r.cfg.Prlimit, argv...)
 	cmd.Env = childEnv()
+	if onCancel != nil {
+		cmd.Cancel = func() error {
+			onCancel()
+			return cmd.Process.Kill()
+		}
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

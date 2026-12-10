@@ -23,16 +23,13 @@ import (
 type Runtime struct {
 	volumeruntimev1alpha1.UnimplementedVolumeRuntimeServer
 
-	cfg     Config
-	cluster *cluster
-	store   *store
-	imports *imports
-	// importConf is the ceph.conf qemu-img imports with: the cluster and
-	// the provider's keyring.
-	importConf string
-	log        *slog.Logger
-	calls      calls
-	closeOnce  sync.Once
+	cfg       Config
+	cluster   *cluster
+	store     *store
+	imports   *imports
+	log       *slog.Logger
+	calls     calls
+	closeOnce sync.Once
 }
 
 // New connects to Ceph and returns a Runtime. Close it.
@@ -43,14 +40,14 @@ func New(cfg Config) (*Runtime, error) {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	// Scratch files of imports a crash interrupted: those imports restart
-	// from scratch.
-	leftovers, err := filepath.Glob(filepath.Join(cfg.StateDir, "import-*.qcow2"))
+	// The directories (scratch file, keyring, conf) of imports a crash
+	// interrupted: those imports restart from scratch.
+	leftovers, err := filepath.Glob(filepath.Join(cfg.StateDir, "import-*"))
 	if err != nil {
 		return nil, err
 	}
 	for _, p := range leftovers {
-		if err := os.Remove(p); err != nil {
+		if err := os.RemoveAll(p); err != nil {
 			return nil, fmt.Errorf("removing a leftover import scratch file: %w", err)
 		}
 	}
@@ -58,20 +55,13 @@ func New(cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	conf := filepath.Join(cfg.StateDir, "import.conf")
-	body := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nauth_client_required = cephx\nkeyring = %s\n", c.fsid, c.monHost, cfg.KeyringPath)
-	if err := os.WriteFile(conf, []byte(body), 0o600); err != nil {
-		c.close()
-		return nil, err
-	}
 	return &Runtime{
-		cfg:        cfg,
-		cluster:    c,
-		store:      &store{c: c, timeout: cfg.LockTimeout},
-		imports:    newImports(),
-		importConf: conf,
-		log:        cfg.Log,
-		calls:      calls{closing: make(chan struct{})},
+		cfg:     cfg,
+		cluster: c,
+		store:   &store{c: c, timeout: cfg.LockTimeout},
+		imports: newImports(),
+		log:     cfg.Log,
+		calls:   calls{closing: make(chan struct{})},
 	}, nil
 }
 

@@ -170,8 +170,12 @@ func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
 // imageID in namespace ns (rbdconn.Caps), or returns the key of the one that
 // exists with the same caps (spec §3). Its errors never contain the key.
 func (c *cluster) ensureUser(attachmentID, ns, imageID string, readOnly bool) (string, error) {
+	return c.ensureEntity("client."+rbdconn.User(attachmentID), ns, imageID, readOnly)
+}
+
+// ensureEntity is ensureUser for any entity name.
+func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool) (string, error) {
 	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, readOnly)
-	entity := "client." + rbdconn.User(attachmentID)
 	out, err := c.mon(map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": entity,
@@ -202,7 +206,11 @@ func (c *cluster) ensureUser(attachmentID, ns, imageID string, readOnly bool) (s
 // holds, which carry its caps. It returns the addresses it blocklisted. A
 // missing user is fine.
 func (c *cluster) revokeUser(attachmentID, ns string, expire time.Duration) ([]string, error) {
-	entity := "client." + rbdconn.User(attachmentID)
+	return c.revokeEntity("client."+rbdconn.User(attachmentID), ns, expire)
+}
+
+// revokeEntity is revokeUser for any entity name.
+func (c *cluster) revokeEntity(entity, ns string, expire time.Duration) ([]string, error) {
 	out, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
 	if errno(err) == int(syscall.ENOENT) {
 		return nil, nil
