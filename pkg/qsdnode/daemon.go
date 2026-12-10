@@ -56,7 +56,10 @@ func writeFiles(o *Options, dir, attachmentID string, c rbdconn.Connection) erro
 		return err
 	}
 	keyring := fmt.Sprintf("[client.%s]\n\tkey = %s\n", rbdconn.User(attachmentID), c.Key)
-	conf := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nauth_client_required = cephx\nkeyring = %s\n",
+	// The attachment's key may not blocklist (rbdconn.Caps): librbd breaks
+	// a dead owner's exclusive lock without blocklisting it, and the
+	// provider's Fence blocklists a fenced one.
+	conf := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nauth_client_required = cephx\nkeyring = %s\nrbd_blocklist_on_break_lock = false\n",
 		c.FSID, c.MonHost, filepath.Join(dir, keyringFile))
 	if err := writeFileAtomic(filepath.Join(dir, keyringFile), []byte(keyring), 0o600); err != nil {
 		return err

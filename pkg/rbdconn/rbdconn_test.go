@@ -87,3 +87,31 @@ func TestIDsAndUsers(t *testing.T) {
 		}
 	}
 }
+
+func TestCaps(t *testing.T) {
+	mon, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", false)
+	if mon != "allow r" {
+		t.Fatalf("mon caps %q", mon)
+	}
+	want := `allow pool=volumes namespace="" object_prefix rbd_info class rbd metadata_list, ` +
+		"allow rx pool=volumes namespace=vol-1 object_prefix rbd_directory, " +
+		"allow rx pool=volumes namespace=vol-1 object_prefix rbd_id.disk, " +
+		"allow rwx pool=volumes namespace=vol-1 object_prefix rbd_header.1a2b3c, " +
+		"allow rwx pool=volumes namespace=vol-1 object_prefix rbd_data.1a2b3c., " +
+		"allow rwx pool=volumes namespace=vol-1 object_prefix rbd_object_map.1a2b3c"
+	if osd != want {
+		t.Fatalf("osd caps\n%s\nwant\n%s", osd, want)
+	}
+	_, ro := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", true)
+	if strings.Contains(ro, "rw") {
+		t.Fatalf("read-only osd caps grant writes: %s", ro)
+	}
+	for ns, on := range map[string]bool{"vol-1": true, "vol-": false, "vol-10": false, "": false} {
+		if got := rbdconn.CapsOn(osd, "volumes", ns); got != on {
+			t.Errorf("CapsOn(%q) = %v, want %v", ns, got, on)
+		}
+	}
+	if rbdconn.CapsOn(osd, "other", "vol-1") {
+		t.Error("CapsOn names another pool")
+	}
+}

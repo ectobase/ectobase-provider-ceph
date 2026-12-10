@@ -12,6 +12,8 @@ import (
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 // Image is the image of a test volume, as the provider names it.
@@ -105,15 +107,16 @@ func (c *Cluster) WriteImage(t testing.TB, ns string, data []byte) {
 }
 
 // NewUser creates cephx user client.<name> with the caps the provider gives
-// an attachment on namespace ns, and returns its key. The user is removed
-// when the test ends.
+// an attachment of namespace ns's image (rbdconn.Caps), and returns its key.
+// The user is removed when the test ends.
 func (c *Cluster) NewUser(t testing.TB, name, ns string) string {
 	t.Helper()
 	conn := c.Admin(t)
+	mon, osd := rbdconn.Caps(c.Pool, ns, Image, c.ImageID(t, ns), false)
 	cmd, err := json.Marshal(map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": "client." + name,
-		"caps":   []string{"mon", "profile rbd", "osd", fmt.Sprintf("profile rbd pool=%s namespace=%s", c.Pool, ns)},
+		"caps":   []string{"mon", mon, "osd", osd},
 		"format": "json",
 	})
 	if err != nil {
@@ -161,4 +164,25 @@ func (c *Cluster) UserExists(t testing.TB, name string) bool {
 		t.Fatalf("auth get client.%s: %v", name, err)
 	}
 	return true
+}
+
+// ImageID returns the RBD image id of namespace ns's image.
+func (c *Cluster) ImageID(t testing.TB, ns string) string {
+	t.Helper()
+	ioctx, err := c.Admin(t).OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	ioctx.SetNamespace(ns)
+	img, err := rbd.OpenImageReadOnly(ioctx, Image, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatalf("opening %s/%s: %v", ns, Image, err)
+	}
+	defer func() { _ = img.Close() }()
+	id, err := img.GetId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

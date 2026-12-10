@@ -217,19 +217,16 @@ func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
 	return out, nil
 }
 
-// ensureUser creates attachment id's cephx user with caps on namespace ns,
-// or returns the key of the one that exists with the same caps (spec §3).
-// Its errors never contain the key.
-func (c *cluster) ensureUser(attachmentID, ns string, readOnly bool) (string, error) {
-	profile := "profile rbd"
-	if readOnly {
-		profile = "profile rbd-read-only"
-	}
+// ensureUser creates attachment id's cephx user with caps on the image
+// imageID in namespace ns (rbdconn.Caps), or returns the key of the one that
+// exists with the same caps (spec §3). Its errors never contain the key.
+func (c *cluster) ensureUser(attachmentID, ns, imageID string, readOnly bool) (string, error) {
+	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, readOnly)
 	entity := "client." + rbdconn.User(attachmentID)
 	out, err := c.mon(map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": entity,
-		"caps":   []string{"mon", "profile rbd", "osd", fmt.Sprintf("%s pool=%s namespace=%s", profile, c.pool, ns)},
+		"caps":   []string{"mon", mon, "osd", osd},
 		"format": "json",
 	})
 	if errno(err) == int(syscall.EINVAL) {
@@ -267,7 +264,7 @@ func (c *cluster) removeUser(attachmentID, ns string) error {
 	if err := json.Unmarshal(out, &users); err != nil || len(users) != 1 {
 		return fmt.Errorf("auth get %s: an answer without exactly one user", entity)
 	}
-	if !strings.HasSuffix(users[0].Caps["osd"], fmt.Sprintf(" pool=%s namespace=%s", c.pool, ns)) {
+	if !rbdconn.CapsOn(users[0].Caps["osd"], c.pool, ns) {
 		return nil
 	}
 	_, err = c.mon(map[string]any{"prefix": "auth rm", "entity": entity})
@@ -320,4 +317,19 @@ func (c *cluster) sessions() (map[int64]string, error) {
 func (c *cluster) blocklist(addr string) error {
 	_, err := c.mon(map[string]any{"prefix": "osd blocklist", "blocklistop": "add", "addr": addr})
 	return err
+}
+
+// imageID returns the RBD image id of the volume image in ioctx's
+// namespace: an attachment's caps name its objects by it.
+func imageID(ioctx *rados.IOContext) (string, error) {
+	img, err := rbd.OpenImageReadOnly(ioctx, ImageName, rbd.NoSnapshot)
+	if err != nil {
+		return "", fmt.Errorf("opening the image: %w", err)
+	}
+	defer func() { _ = img.Close() }()
+	id, err := img.GetId()
+	if err != nil {
+		return "", fmt.Errorf("reading the image's id: %w", err)
+	}
+	return id, nil
 }

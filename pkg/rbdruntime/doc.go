@@ -15,6 +15,6 @@
 //
 // A sourced volume is imported asynchronously from an OCI disk artifact
 // (package ocidisk). Each attachment gets its own cephx user
-// client.ecto-<attachment> whose caps cover only the volume's namespace;
-// Fence deletes the fenced holders' users and blocklists their sessions.
+// client.ecto-<attachment> whose caps cover only the objects of its
+// volume's image, and no monitor command but reads (rbdconn.Caps). Fence deletes the fenced holders' users and blocklists their sessions.
 package rbdruntime

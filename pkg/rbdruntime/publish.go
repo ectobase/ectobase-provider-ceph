@@ -59,7 +59,11 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if stored != nil && stored.ReadOnly != req.GetReadOnly() {
 			return eristatus.Conflict("attachment %s is already published with read_only=%v", att, stored.ReadOnly)
 		}
-		key, err := r.cluster.ensureUser(att, id, req.GetReadOnly())
+		imageID, err := imageID(l.ioctx)
+		if err != nil {
+			return err
+		}
+		key, err := r.cluster.ensureUser(att, id, imageID, req.GetReadOnly())
 		if errors.Is(err, errCapsConflict) {
 			return eristatus.Conflict("attachment %s is already published elsewhere: %v", att, err)
 		}

@@ -29,7 +29,7 @@ func TestWriteFilesAndArgs(t *testing.T) {
 	}
 	for f, want := range map[string]string{
 		keyringFile: "[client.ecto-att-1]\n\tkey = " + key + "\n",
-		confFile:    "keyring = " + filepath.Join(dir, keyringFile) + "\n",
+		confFile:    "keyring = " + filepath.Join(dir, keyringFile) + "\nrbd_blocklist_on_break_lock = false\n",
 	} {
 		p := filepath.Join(dir, f)
 		fi, err := os.Stat(p)

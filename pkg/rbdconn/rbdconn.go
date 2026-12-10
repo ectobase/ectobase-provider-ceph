@@ -98,3 +98,43 @@ func Parse(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 	}
 	return c, nil
 }
+
+// Caps returns the cephx caps of an attachment of image, whose RBD image id
+// is imageID, in namespace ns of pool, as the mon and osd cap strings.
+//
+// The OSD caps cover the objects librbd needs to open, read, write and
+// watch that one image, and nothing else of the namespace: the pool-level
+// rbd metadata (only its metadata_list method), the namespace's RBD
+// directory (librbd asserts the namespace exists) and the image's id
+// object, read-only; its header, data and object-map objects, read-write
+// (watch, exclusive lock and object map updates are class calls on them).
+// So the key cannot create images, nor raw objects of other names, nor reach
+// anything the provider keeps elsewhere.
+//
+// The mon caps are 'allow r': no 'profile rbd', whose 'osd blocklist'
+// command would let a key blocklist any address. The attachment's librbd
+// therefore must not blocklist a lock owner it breaks
+// (rbd_blocklist_on_break_lock = false): the provider's Fence does.
+//
+// A read-only attachment gets the same objects read-only.
+func Caps(pool, ns, image, imageID string, readOnly bool) (mon, osd string) {
+	rw := "rwx"
+	if readOnly {
+		rw = "rx"
+	}
+	at := fmt.Sprintf("pool=%s namespace=%s object_prefix", pool, ns)
+	grants := []string{
+		fmt.Sprintf(`allow pool=%s namespace="" object_prefix rbd_info class rbd metadata_list`, pool),
+		fmt.Sprintf("allow rx %s rbd_directory", at),
+		fmt.Sprintf("allow rx %s rbd_id.%s", at, image),
+		fmt.Sprintf("allow %s %s rbd_header.%s", rw, at, imageID),
+		fmt.Sprintf("allow %s %s rbd_data.%s.", rw, at, imageID),
+		fmt.Sprintf("allow %s %s rbd_object_map.%s", rw, at, imageID),
+	}
+	return "allow r", strings.Join(grants, ", ")
+}
+
+// CapsOn reports whether osd caps given by Caps are on namespace ns of pool.
+func CapsOn(osd, pool, ns string) bool {
+	return strings.Contains(osd, fmt.Sprintf(" pool=%s namespace=%s object_prefix ", pool, ns))
+}

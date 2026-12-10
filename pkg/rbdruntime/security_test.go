@@ -4,11 +4,13 @@
 package rbdruntime
 
 import (
+	"bytes"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
+	"github.com/ceph/go-ceph/rbd"
 
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
@@ -80,4 +82,120 @@ func TestTenantCannotReachTheRecord(t *testing.T) {
 	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
 		t.Fatalf("Fence after the tenant's attempts: %v", err)
 	}
+}
+
+// TestTenantKeyReachesOnlyItsImage: an attachment's key opens, reads,
+// writes and watches its volume's image, and nothing else: no other image,
+// no raw object outside the image's, no RBD directory, no other volume and
+// no monitor command that changes the cluster (an OSD blocklist entry, e.g.
+// IP:0/0, would cut off every client).
+func TestTenantKeyReachesOnlyItsImage(t *testing.T) {
+	c := cephtest.Shared(t)
+	rt := newRuntime(t)
+	id, other := newReadyVolume(t, rt), newReadyVolume(t, rt)
+	_, conn := tenant(t, rt, id)
+	ioctx := tenantIOContext(t, conn, id)
+
+	img, err := rbd.OpenImage(ioctx, ImageName, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatalf("the tenant can't open its image: %v", err)
+	}
+	data := bytes.Repeat([]byte{0x6b}, 64<<10)
+	if _, err := img.WriteAt(data, 1<<20); err != nil {
+		t.Fatalf("the tenant can't write its image: %v", err)
+	}
+	got := make([]byte, len(data))
+	if _, err := img.ReadAt(got, 1<<20); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("the tenant can't read its image back: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := rbd.NewRbdImageOptions()
+	defer opts.Destroy()
+	if err := rbd.CreateImage(ioctx, "other", 1<<20, opts); !isEPERM(err) {
+		t.Fatalf("the tenant's CreateImage = %v, want EPERM", err)
+	}
+	for _, oid := range []string{"junk", "rbd_directory", "rbd_id.other", "rbd_header.0123456789ab"} {
+		if err := ioctx.WriteFull(oid, []byte("x")); !isEPERM(err) {
+			t.Fatalf("the tenant's write of the raw object %s = %v, want EPERM", oid, err)
+		}
+	}
+	if _, err := ioctx.Read(recordPrefix+id, make([]byte, 1), 0); !isEPERM(err) {
+		t.Fatalf("the tenant's read of an object of another name = %v, want EPERM", err)
+	}
+	if err := tenantIOContext(t, conn, other).WriteFull("rbd_directory", []byte("x")); !isEPERM(err) {
+		t.Fatalf("the tenant's write in another volume = %v, want EPERM", err)
+	}
+	if _, err := rbd.OpenImage(tenantIOContext(t, conn, other), ImageName, rbd.NoSnapshot); !isEPERM(err) {
+		t.Fatalf("the tenant's open of another volume's image = %v, want EPERM", err)
+	}
+	_, info, err := conn.MonCommand([]byte(`{"prefix":"osd blocklist","blocklistop":"add","addr":"192.0.2.1:0/0"}`))
+	if errno(err) != int(syscall.EACCES) {
+		t.Fatalf("the tenant's osd blocklist add = %v (%s), want EACCES", err, info)
+	}
+	_, info, err = conn.MonCommand([]byte(`{"prefix":"auth get-or-create","entity":"client.tenant-made"}`))
+	if errno(err) != int(syscall.EACCES) {
+		_ = c.RemoveUser("tenant-made")
+		t.Fatalf("the tenant's auth get-or-create = %v (%s), want EACCES", err, info)
+	}
+}
+
+// TestReadOnlyKeyCannotWrite: a read-only publish's key reads its image
+// and cannot change it.
+func TestReadOnlyKeyCannotWrite(t *testing.T) {
+	c := cephtest.Shared(t)
+	rt := newRuntime(t)
+	id, att := newReadyVolume(t, rt), newAttachmentID()
+	req := publishReq(att, id, 1, active)
+	req.ReadOnly = true
+	resp, err := publish(t, rt, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := rbdconn.Parse(resp.GetConnection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := c.ConnectAs(rbdconn.User(att), key.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Shutdown)
+	ioctx := tenantIOContext(t, conn, id)
+	img, err := rbd.OpenImageReadOnly(ioctx, ImageName, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatalf("a read-only key can't open its image read-only: %v", err)
+	}
+	if _, err := img.ReadAt(make([]byte, 4096), 0); err != nil {
+		t.Fatalf("a read-only key can't read its image: %v", err)
+	}
+	_ = img.Close()
+	imageID := imageIDOf(t, id)
+	if err := ioctx.WriteFull("rbd_data."+imageID+".0000000000000000", []byte("x")); !isEPERM(err) {
+		t.Fatalf("a read-only key's write of a data object = %v, want EPERM", err)
+	}
+}
+
+// imageIDOf is the RBD image id of volume id's image.
+func imageIDOf(t testing.TB, id string) string {
+	t.Helper()
+	c := cephtest.Shared(t)
+	ioctx, err := c.Admin(t).OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	ioctx.SetNamespace(id)
+	img, err := rbd.OpenImageReadOnly(ioctx, ImageName, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = img.Close() }()
+	imageID, err := img.GetId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return imageID
 }
