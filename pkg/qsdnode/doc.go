@@ -16,6 +16,7 @@
 // The default state directory is on /run, a tmpfs: a host reboot clears the
 // node-tier tombstones and active epochs together with the daemons, which
 // die with the host. That is acceptable: no staging survives to be
-// confused, and the central tier's fencing still holds. Daemons run in their own process groups and outlive the node
-// agent, which re-adopts them when it starts.
+// confused, and the central tier's fencing still holds. Daemons run in
+// their own process groups and outlive the node agent, which re-adopts them
+// when it starts.
 package qsdnode

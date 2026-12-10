@@ -19,7 +19,7 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
-// The files of one staging, in <state>/<attachment>/.
+// The files of one staging, in <state>/att/<attachment>/.
 const (
 	// stagingsDir, in the state directory, holds one directory per
 	// staging, apart from the node's own files: an attachment id can be
