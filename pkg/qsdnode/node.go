@@ -5,6 +5,8 @@ package qsdnode
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -43,10 +45,12 @@ type Node struct {
 	daemons  map[string]*daemon
 }
 
-// staging is a live or pending staging (stagingState).
+// staging is a live or pending staging (stagingState): the request without
+// its credential, and the credential's digest.
 type staging struct {
-	req     *volumenodev1alpha1.StageRequest
-	pending bool
+	req       *volumenodev1alpha1.StageRequest
+	keySHA256 string
+	pending   bool
 }
 
 // New returns the Node of opts.StateDir, restoring its state and
@@ -91,7 +95,7 @@ func New(opts Options) (*Node, error) {
 		if err := proto.Unmarshal(s.Request, req); err != nil {
 			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
 		}
-		n.stagings[att] = &staging{req: req, pending: s.Pending}
+		n.stagings[att] = &staging{req: req, keySHA256: s.KeySHA256, pending: s.Pending}
 		if s.Pending {
 			n.log.Warn("a crash interrupted the staging; the next Stage restarts it, an Unstage removes it", "attachment", att)
 			continue
@@ -179,7 +183,7 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 		return nil, err
 	}
 	if stored != nil {
-		if !grant.Same(stored.req, req) {
+		if bare, digest := withoutKey(req); !grant.Same(stored.req, bare) || digest != stored.keySHA256 {
 			return nil, eristatus.Conflict("attachment %s is already staged with different content", att)
 		}
 		if err := n.ensureRunning(ctx, att, conn); err != nil {
@@ -208,7 +212,8 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 			n.log.Warn("saving the node state after a failed Stage; the staging stays pending", "attachment", att, "error", err)
 		}
 	}
-	s := &staging{req: proto.CloneOf(req), pending: true}
+	bare, digest := withoutKey(req)
+	s := &staging{req: bare, keySHA256: digest, pending: true}
 	n.stagings[att] = s
 	if err := n.persist(); err != nil {
 		delete(n.stagings, att)
@@ -371,7 +376,18 @@ func (n *Node) persist() error {
 		if err != nil {
 			return err
 		}
-		st.Stagings[att] = stagingState{Request: b, Pending: s.pending}
+		st.Stagings[att] = stagingState{Request: b, KeySHA256: s.keySHA256, Pending: s.pending}
 	}
 	return saveState(n.opts.StateDir, st)
+}
+
+// withoutKey returns a copy of req without the connection's credential,
+// and the credential's hex SHA-256.
+func withoutKey(req *volumenodev1alpha1.StageRequest) (*volumenodev1alpha1.StageRequest, string) {
+	bare := proto.CloneOf(req)
+	sum := sha256.Sum256(bare.GetConnection().GetCredential())
+	if bare.GetConnection() != nil {
+		bare.Connection.Credential = nil
+	}
+	return bare, hex.EncodeToString(sum[:])
 }

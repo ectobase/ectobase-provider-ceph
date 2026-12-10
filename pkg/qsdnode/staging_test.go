@@ -5,6 +5,7 @@ package qsdnode
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,10 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
 )
 
 // TestStagingsLiveApartFromTheNodeState: an attachment id may be any valid
@@ -244,5 +249,54 @@ func TestAPendingStagingAfterACrash(t *testing.T) {
 	waitServing(t, opts.StateDir, 0)
 	if _, err := os.Stat(n.dir(att)); !os.IsNotExist(err) {
 		t.Fatalf("Unstage of a pending staging left its directory: %v", err)
+	}
+}
+
+// TestTheNodeStateHoldsNoKey: the credential lives only in the staging's
+// keyring (ERI spec §7); node.json keeps a digest of it, so a restarted
+// node still tells a repeated Stage from one with another key.
+func TestTheNodeStateHoldsNoKey(t *testing.T) {
+	n, opts := newFakeNode(t)
+	const att = "att-1"
+	req := fakeReq(att, "vol-1", 1)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(opts.StateDir, stateFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, enc := range []string{fakeKey, base64.StdEncoding.EncodeToString([]byte(fakeKey))} {
+		if strings.Contains(string(raw), enc) {
+			t.Fatalf("%s holds the key: %s", stateFile, raw)
+		}
+	}
+	st, err := loadState(opts.StateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := &volumenodev1alpha1.StageRequest{}
+	if err := proto.Unmarshal(st.Stagings[att].Request, stored); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored.GetConnection().GetCredential()) != 0 {
+		t.Fatal("the stored request holds the credential")
+	}
+	if stored.GetConnection().GetHandle() != req.GetConnection().GetHandle() {
+		t.Fatalf("the stored request lost its connection: %v", stored)
+	}
+
+	for _, node := range []*Node{n, mustNew(t, opts)} {
+		if _, err := node.Stage(t.Context(), req); err != nil {
+			t.Fatalf("a repeated Stage: %v", err)
+		}
+		other := proto.CloneOf(req)
+		other.Connection.Credential = []byte("AQBanotherkeyanotherkeyanotherkeyanoth==")
+		if _, err := node.Stage(t.Context(), other); eristatus.Reason(err) != eristatus.ReasonConflict {
+			t.Fatalf("a repeated Stage with another key = %v, want CONFLICT", err)
+		}
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq(att, "vol-1", 1)); err != nil {
+		t.Fatal(err)
 	}
 }

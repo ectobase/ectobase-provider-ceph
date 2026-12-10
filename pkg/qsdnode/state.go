@@ -32,8 +32,13 @@ type nodeState struct {
 
 // stagingState is one staging.
 type stagingState struct {
-	// Request is the StageRequest, as deterministic protobuf bytes.
+	// Request is the StageRequest without its credential, as deterministic
+	// protobuf bytes. The credential is kept only where the staging needs
+	// it, in its keyring (ERI spec §7).
 	Request []byte `json:"request"`
+	// KeySHA256 is the hex SHA-256 of the credential, so a repeated Stage
+	// with another key is still told apart after a restart.
+	KeySHA256 string `json:"keySHA256"`
 	// Pending is set before the staging's daemon starts and cleared once
 	// it serves: a pending staging is one a crash may have interrupted. Its
 	// daemon, if any, is not adopted: the next Stage restarts it, an
