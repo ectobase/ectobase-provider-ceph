@@ -5,9 +5,9 @@ package ocitest
 
 import (
 	"bytes"
-	"encoding/binary"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"maps"
