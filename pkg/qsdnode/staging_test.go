@@ -473,3 +473,94 @@ func TestSocketGroup(t *testing.T) {
 		t.Fatal("New accepted an unknown socket group")
 	}
 }
+
+// TestAFailedStageIsUndone: a Stage whose daemon fails leaves no grant, no
+// staging and no directory, so another attachment takes the volume at the
+// same epoch.
+func TestAFailedStageIsUndone(t *testing.T) {
+	opts := fakeOptions(t)
+	failing := filepath.Join(shortDir(t), "qemu-storage-daemon")
+	body := "#!/bin/sh\ncase \"$*\" in *att-fail*) echo cannot open the image >&2; exit 1 ;; esac\nexec " + opts.QemuStorageDaemon + " \"$@\"\n"
+	if err := os.WriteFile(failing, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts.QemuStorageDaemon = failing
+	n := mustNew(t, opts)
+	if _, err := n.Stage(t.Context(), fakeReq("att-fail", "vol-1", 1)); status.Code(err) != codes.Unavailable {
+		t.Fatalf("a Stage whose daemon fails = %v, want Unavailable", err)
+	}
+	if s, known := n.tracker.Snapshot("vol-1"); known {
+		t.Fatalf("the failed Stage left the volume's tracker state %+v", s)
+	}
+	if _, err := os.Stat(n.dir("att-fail")); !os.IsNotExist(err) {
+		t.Fatalf("the failed Stage left its directory: %v", err)
+	}
+	if st, err := loadState(opts.StateDir); err != nil || len(st.Stagings) != 0 || len(st.Subjects) != 0 {
+		t.Fatalf("the node state after a failed Stage: %+v, %v", st, err)
+	}
+	if _, err := n.Stage(t.Context(), fakeReq("att-ok", "vol-1", 1)); err != nil {
+		t.Fatalf("another attachment at the same epoch after a failed Stage: %v", err)
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq("att-ok", "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestUnstageSurvivesARestart: what Unstage recorded (the staging gone, the
+// attachment tombstoned, the volume's epoch) is on disk.
+func TestUnstageSurvivesARestart(t *testing.T) {
+	n, opts := newFakeNode(t)
+	if _, err := n.Stage(t.Context(), fakeReq("att-a", "vol-1", 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq("att-a", "vol-1", 2)); err != nil {
+		t.Fatal(err)
+	}
+	restarted := mustNew(t, opts)
+	if _, err := restarted.Stage(t.Context(), fakeReq("att-a", "vol-1", 2)); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Stage of the unstaged attachment after a restart = %v, want CONFLICT", err)
+	}
+	if _, err := restarted.Stage(t.Context(), fakeReq("att-b", "vol-1", 1)); eristatus.Reason(err) != eristatus.ReasonStaleEpoch {
+		t.Fatalf("Stage below the volume's epoch after a restart = %v, want STALE_EPOCH", err)
+	}
+	waitServing(t, opts.StateDir, 0)
+}
+
+// TestPromoteAfterUnstageAndRestart: a repeated Promote of an unstaged
+// attachment answers as before, after a restart too.
+func TestPromoteAfterUnstageAndRestart(t *testing.T) {
+	n, opts := newFakeNode(t)
+	promote := &volumenodev1alpha1.PromoteRequest{AttachmentId: "att-a", VolumeId: "vol-1", Epoch: 1}
+	if _, err := n.Stage(t.Context(), fakeReq("att-a", "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Promote(t.Context(), promote); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq("att-a", "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mustNew(t, opts).Promote(t.Context(), promote); err != nil {
+		t.Fatalf("a repeated Promote after Unstage and a restart: %v", err)
+	}
+}
+
+// TestPromoteChecksVolumeAndEpoch: a Promote must name the volume and the
+// epoch the attachment stages.
+func TestPromoteChecksVolumeAndEpoch(t *testing.T) {
+	n, _ := newFakeNode(t)
+	if _, err := n.Stage(t.Context(), fakeReq("att-a", "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []*volumenodev1alpha1.PromoteRequest{
+		{AttachmentId: "att-a", VolumeId: "vol-1", Epoch: 2},
+		{AttachmentId: "att-a", VolumeId: "vol-2", Epoch: 1},
+	} {
+		if _, err := n.Promote(t.Context(), p); eristatus.Reason(err) != eristatus.ReasonConflict {
+			t.Fatalf("Promote(%v) = %v, want CONFLICT", p, err)
+		}
+	}
+	if _, err := n.Unstage(t.Context(), unstageReq("att-a", "vol-1", 1)); err != nil {
+		t.Fatal(err)
+	}
+}

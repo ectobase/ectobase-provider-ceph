@@ -4,8 +4,10 @@
 package qsdnode
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -95,10 +97,15 @@ func TestDaemonLifecycle(t *testing.T) {
 func TestStartDaemonFailure(t *testing.T) {
 	dir, _ := newFileStaging(t)
 	args := fileArgs(dir, filepath.Join(dir, "missing.raw"))
-	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, 10*time.Second, nil)
+	// A daemon that exits is noticed at once, long before the timeout.
+	start := time.Now()
+	d, err := startDaemon(context.Background(), "qemu-storage-daemon", dir, args, time.Minute, nil)
 	if err == nil {
 		_ = d.stop(time.Second)
 		t.Fatal("a daemon for a missing file started")
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("a daemon that exited took %v to be noticed", took)
 	}
 	if !strings.Contains(err.Error(), "missing.raw") {
 		t.Fatalf("the error does not carry the daemon's log: %v", err)
@@ -123,6 +130,7 @@ func TestStopEscalatesToSIGKILL(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 	d := &daemon{pid: cmd.Process.Pid, dir: t.TempDir(), exited: make(chan struct{})}
 	go func() { _ = cmd.Wait(); close(d.exited) }()
 	time.Sleep(100 * time.Millisecond)
@@ -180,6 +188,7 @@ func TestStopFitsTheDeadline(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
 	d := &daemon{pid: cmd.Process.Pid, dir: t.TempDir(), exited: make(chan struct{})}
 	go func() { _ = cmd.Wait(); close(d.exited) }()
 	time.Sleep(100 * time.Millisecond)
@@ -236,10 +245,11 @@ func TestAdoptChecksTheExecutable(t *testing.T) {
 	dir, _ := newFileStaging(t)
 	sock := filepath.Join(dir, socketFile)
 	impostor := exec.Command("sh", "-c", "sleep 600; :", "sh", "addr.path="+sock)
+	impostor.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := impostor.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = impostor.Process.Kill(); _ = impostor.Wait() })
+	t.Cleanup(func() { _ = syscall.Kill(-impostor.Process.Pid, syscall.SIGKILL); _ = impostor.Wait() })
 	if err := os.WriteFile(filepath.Join(dir, pidFile), []byte(strconv.Itoa(impostor.Process.Pid)+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -272,4 +282,75 @@ func TestStopWithAnExpiredDeadline(t *testing.T) {
 	if d.alive() {
 		t.Fatal("the process survived stop")
 	}
+}
+
+// startGroup starts script in its own process group, as a daemon, and
+// returns it with the pid its child wrote to the file "child".
+func startGroup(t *testing.T, script string) (*daemon, int) {
+	t.Helper()
+	dir := t.TempDir()
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	d := &daemon{pid: cmd.Process.Pid, dir: dir, exited: make(chan struct{})}
+	go func() { _ = cmd.Wait(); close(d.exited) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		b, err := os.ReadFile(filepath.Join(dir, "child"))
+		if pid, perr := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && perr == nil {
+			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			return d, pid
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the script's child did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// gone reports whether pid has exited (a zombie counts), within a moment.
+func gone(pid int) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil || bytes.Contains(st, []byte(") Z ")) {
+			return true
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return false
+}
+
+// TestStopSignalsTheProcessGroup: SIGTERM and SIGKILL go to the daemon's
+// whole process group, its children too.
+func TestStopSignalsTheProcessGroup(t *testing.T) {
+	t.Run("SIGTERM", func(t *testing.T) {
+		// The leader ignores SIGTERM and waits for its child, which
+		// does not: SIGTERM to the group ends both, without SIGKILL.
+		d, child := startGroup(t, `sleep 600 & echo $! > child; trap "" TERM; wait; exit 0`)
+		start := time.Now()
+		if err := d.stop(30 * time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if took := time.Since(start); took > 5*time.Second {
+			t.Fatalf("stop took %v: SIGTERM did not reach the child", took)
+		}
+		if !gone(child) {
+			t.Fatal("the child survived")
+		}
+	})
+	t.Run("SIGKILL", func(t *testing.T) {
+		// Leader and child ignore SIGTERM: SIGKILL to the group ends both.
+		d, child := startGroup(t, `trap "" TERM; sleep 600 & echo $! > child; wait`)
+		if err := d.stop(300 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		if !gone(child) {
+			t.Fatal("the child survived SIGKILL")
+		}
+	})
 }

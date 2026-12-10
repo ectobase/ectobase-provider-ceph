@@ -344,7 +344,6 @@ func TestUnstageStopsWithinItsDeadline(t *testing.T) {
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("Unstage took %v, past its 2s deadline", took)
 	}
-	if syscall.Kill(pid, 0) == nil && processMatches(pid, filepath.Join(dir, stagingsDir, att, socketFile), qsdExe) {
-		t.Fatal("the daemon survived Unstage")
-	}
+	// The script and the daemon it runs: the whole process group is gone.
+	waitServing(t, dir, 0)
 }

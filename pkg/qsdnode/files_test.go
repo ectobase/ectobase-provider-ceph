@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
@@ -75,5 +76,20 @@ func TestOptionsDefaults(t *testing.T) {
 	if !filepath.IsAbs(o.StateDir) || o.QemuStorageDaemon != "qemu-storage-daemon" ||
 		o.StartTimeout != DefaultStartTimeout || o.StopTimeout != DefaultStopTimeout || o.Log == nil {
 		t.Fatalf("completed options %+v", o)
+	}
+}
+
+// TestWriteFilesCreatesTheDirectory: the staging directory writeFiles
+// creates is 0700, the agent's alone, whatever the umask.
+func TestWriteFilesCreatesTheDirectory(t *testing.T) {
+	dir := filepath.Join(shortDir(t), "att-1")
+	old := syscall.Umask(0)
+	defer syscall.Umask(old)
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "vol-1", Image: "disk", MonHost: "m", FSID: "f", Key: "k"}
+	if err := writeFiles(&Options{}, dir, "att-1", c); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("the staging directory: %v, %v; want mode 0700", fi.Mode().Perm(), err)
 	}
 }
