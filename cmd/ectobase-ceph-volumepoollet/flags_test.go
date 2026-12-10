@@ -4,6 +4,7 @@
 package main
 
 import (
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -126,5 +127,30 @@ func TestParseFlagsImportsAndFencing(t *testing.T) {
 		d.ceph.SnapshotReapInterval != rbdruntime.DefaultSnapshotReapInterval || d.ceph.ImportMinThroughput != rbdruntime.DefaultImportMinThroughput ||
 		d.ceph.ImportThroughputWindow != rbdruntime.DefaultImportThroughputWindow || d.ceph.ImportThroughputGrace != rbdruntime.DefaultImportThroughputGrace {
 		t.Fatalf("ceph defaults %+v", d.ceph)
+	}
+}
+
+// TestParseFlagsStorageCIDR: --storage-cidr is repeatable, takes IPv4 and
+// IPv6 networks, and refuses anything else; none by default.
+func TestParseFlagsStorageCIDR(t *testing.T) {
+	c, err := parseFlags(append(slices.Clone(required), "--storage-cidr=10.20.0.0/16", "--storage-cidr=fd20::/64"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []netip.Prefix{netip.MustParsePrefix("10.20.0.0/16"), netip.MustParsePrefix("fd20::/64")}
+	if !slices.Equal(c.ceph.StorageCIDRs, want) {
+		t.Fatalf("storage CIDRs %v, want %v", c.ceph.StorageCIDRs, want)
+	}
+	for _, bad := range []string{"10.20.0.0", "10.20.0.0/33", "storage", "10.20.0.1/16"} {
+		if _, err := parseFlags(append(slices.Clone(required), "--storage-cidr="+bad)); err == nil {
+			t.Errorf("--storage-cidr=%s was accepted", bad)
+		}
+	}
+	d, err := parseFlags(slices.Clone(required))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ceph.StorageCIDRs != nil {
+		t.Fatalf("default storage CIDRs %v", d.ceph.StorageCIDRs)
 	}
 }

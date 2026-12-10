@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -72,6 +73,17 @@ func parseFlags(args []string) (*config, error) {
 	})
 	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "How long a revoked client, and a lost host's address ranges, stay on the OSD blocklist; at least twice the cluster's auth_service_ticket_ttl, plus a margin.")
 	fs.BoolVar(&c.ceph.FenceBlocklistsHosts, "fence-blocklists-hosts", false, "Fence also blocklists each fenced client's whole IP (ip:0/0), cutting off every client of that host, for every fence reason (a lost host's addresses from core are blocklisted without it).")
+	fs.Func("storage-cidr", "A storage network (CIDR) of the hosts; repeatable. When set, a lost host's Fence blocklists only its addresses inside one; others are logged and skipped. None: any single address.", func(v string) error {
+		p, err := netip.ParsePrefix(v)
+		if err != nil {
+			return err
+		}
+		if p != p.Masked() {
+			return fmt.Errorf("%s has host bits set; the network is %s", v, p.Masked())
+		}
+		c.ceph.StorageCIDRs = append(c.ceph.StorageCIDRs, p)
+		return nil
+	})
 	fs.DurationVar(&c.ceph.FenceSessionGrace, "fence-session-grace", rbdruntime.DefaultFenceSessionGrace, "How long Fence waits before it judges again a client of the image without a monitor session (a live holder may be between monitors).")
 	fs.DurationVar(&c.ceph.PurgeBudget, "purge-budget", rbdruntime.DefaultPurgeBudget, "How long one DeleteVolume purges before it answers Unavailable and leaves the rest to the next call.")
 	fs.DurationVar(&c.ceph.SnapshotReapInterval, "snapshot-reap-interval", rbdruntime.DefaultSnapshotReapInterval, "How often every volume's snapshots (a holder's: ectobase makes none) are removed; negative: only at Publish, Unpublish and Fence.")
