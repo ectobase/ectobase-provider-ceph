@@ -59,7 +59,7 @@ func New(cfg Config) (*Runtime, error) {
 		cfg:     cfg,
 		cluster: c,
 		store:   &store{c: c, timeout: cfg.LockTimeout},
-		imports: newImports(),
+		imports: newImports(cfg.MaxConcurrentImports),
 		log:     cfg.Log,
 		calls:   calls{closing: make(chan struct{})},
 	}, nil
@@ -124,10 +124,12 @@ func (c *calls) close() {
 	c.wg.Wait()
 }
 
-// imports are the imports running in this process, by volume id.
+// imports are the imports running or queued in this process, by volume
+// id. At most cap(slots) run at once; the others wait for a slot.
 type imports struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
+	slots   chan struct{}
 	mu      sync.Mutex
 	running map[string]*importRun
 	wg      sync.WaitGroup
@@ -138,14 +140,15 @@ type importRun struct {
 	done   chan struct{}
 }
 
-func newImports() *imports {
+func newImports(concurrency int) *imports {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &imports{ctx: ctx, cancel: cancel, running: map[string]*importRun{}}
+	return &imports{ctx: ctx, cancel: cancel, slots: make(chan struct{}, max(concurrency, 1)), running: map[string]*importRun{}}
 }
 
-// start runs run for volume id, unless an import of id runs already or the
-// set is closed. The import leaves the set only after run returns, that is
-// after its final write.
+// start runs run for volume id, once a slot is free, unless an import of
+// id runs or waits already or the set is closed. The import leaves the set
+// only after run returns, that is after its final write; a queued one
+// cancelled before it ran leaves it without running.
 func (im *imports) start(id string, run func(ctx context.Context)) {
 	im.mu.Lock()
 	defer im.mu.Unlock()
@@ -160,7 +163,12 @@ func (im *imports) start(id string, run func(ctx context.Context)) {
 		defer im.wg.Done()
 		defer close(ir.done)
 		defer cancel()
-		run(ctx)
+		select {
+		case im.slots <- struct{}{}:
+			run(ctx)
+			<-im.slots
+		case <-ctx.Done():
+		}
 		im.mu.Lock()
 		if im.running[id] == ir {
 			delete(im.running, id)

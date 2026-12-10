@@ -248,6 +248,12 @@ func (r *Runtime) importOnce(ctx context.Context, id string, src *volumeruntimev
 	if art.VirtualSize > size {
 		return tooLarge("the disk is %d bytes, larger than the volume's %d", art.VirtualSize, size)
 	}
+	// The download reads the layer up to its descriptor's size, and no
+	// further; but that size is the tenant's, and bytes that decompress to
+	// nothing (zstd skippable frames, empty gzip members) never idle.
+	if limit := maxLayerSize(size); art.Layer.Size > limit {
+		return tooLarge("the layer is more than %d bytes, more than a %d-byte volume's disk can take", limit, size)
+	}
 	ioctx, err := r.cluster.ioctx(id)
 	if err != nil {
 		return err
@@ -623,3 +629,9 @@ func fill(r io.Reader, buf []byte) (int, error) {
 func importBackoff(base time.Duration, failed int) time.Duration {
 	return base << min(max(failed-1, 0), 5)
 }
+
+// maxLayerSize bounds the layer of a volume of size bytes, compressed or
+// not: a qcow2 of it at its largest (maxQCOW2Layer), plus 1/64 for the
+// framing of incompressible data (gzip and zstd add far less). A raw disk
+// is at most size bytes.
+func maxLayerSize(size int64) int64 { return maxQCOW2Layer(size) + maxQCOW2Layer(size)/64 }

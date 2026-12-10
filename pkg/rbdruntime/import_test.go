@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -710,5 +711,65 @@ func TestImportRetryBacksOff(t *testing.T) {
 	}
 	if rec := waitImportEnded(t, rt, id); rec.ImportAttempts != 1 {
 		t.Fatalf("CreateVolume within the backoff started attempt %d", rec.ImportAttempts)
+	}
+}
+
+// TestImportsRunAtMostMaxConcurrent: imports beyond MaxConcurrentImports
+// wait, their volumes PROVISIONING, without an attempt, until one ends.
+func TestImportsRunAtMostMaxConcurrent(t *testing.T) {
+	f, err := registry.PushDisk(t.Context(), "disks/concurrent", ocitest.Pattern(1<<20, 70), "raw", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	cfg.MaxConcurrentImports = 1
+	rt := newRuntimeWith(t, cfg)
+	holdBlobs(t)
+	first, second := newVolumeID(t), newVolumeID(t)
+	reqs := map[string]*volumeruntimev1alpha1.CreateVolumeRequest{}
+	for _, id := range []string{first, second} {
+		deleteLater(t, rt, id)
+		reqs[id] = createReq(id, 16<<20, ociSourceOf(f.Reference))
+		if _, err := rt.CreateVolume(t.Context(), reqs[id]); err != nil {
+			t.Fatal(err)
+		}
+		waitHeld(t)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if n := registry.HeldRequests(); n != 1 {
+		t.Fatalf("%d downloads run, want 1", n)
+	}
+	if rec := readRecordOf(t, rt, second); rec.Phase != phaseProvisioning || rec.ImportAttempts != 0 {
+		t.Fatalf("the queued import's volume is %s after %d attempts, want PROVISIONING without one", rec.Phase, rec.ImportAttempts)
+	}
+	registry.ReleaseBlobs()
+	for id, req := range reqs {
+		if info := settle(t, rt, req); info.GetState() != ready {
+			t.Fatalf("volume %s's import ended %v %q", id, info.GetState(), info.GetMessage())
+		}
+	}
+}
+
+// TestImportRefusesAnOversizedLayer: the layer's descriptor names its
+// size, and the download reads no more; but the descriptor comes from the
+// tenant. A layer larger than any disk of the volume, with its metadata and
+// compression, can be (zstd skippable frames, empty gzip members: bytes
+// that decompress to nothing, which no idle timeout stops) is
+// SOURCE_TOO_LARGE before it is downloaded.
+func TestImportRefusesAnOversizedLayer(t *testing.T) {
+	const size = 16 << 20
+	ref := pushLayer(t, "skippable", "raw", "zstd", ocitest.ZstdSkippable(int(maxLayerSize(size))+1), 1<<20)
+	var blobs atomic.Int32
+	registry.Intercept(func(w http.ResponseWriter, req *http.Request, next http.Handler) {
+		if strings.Contains(req.URL.Path, "/blobs/") {
+			blobs.Add(1)
+		}
+		next.ServeHTTP(w, req)
+	})
+	t.Cleanup(func() { registry.Intercept(nil) })
+	rt := newRuntime(t)
+	expectFailed(t, importOutcome(t, rt, newVolumeID(t), size, ref), eristatus.ReasonSourceTooLarge, "layer")
+	if n := blobs.Load(); n != 0 {
+		t.Fatalf("the import downloaded the oversized layer (%d blob requests)", n)
 	}
 }

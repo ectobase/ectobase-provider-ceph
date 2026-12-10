@@ -5,6 +5,7 @@ package ocitest
 
 import (
 	"bytes"
+	"encoding/binary"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -374,4 +375,14 @@ func QCOW2BadCompressedData(ctx context.Context, size int) ([]byte, error) {
 		b[i] = 0xff
 	}
 	return b, nil
+}
+
+// ZstdSkippable returns n bytes (at least 8) of zstd that decompress to
+// nothing: one skippable frame (RFC 8878 §3.1.2). A decoder reads it all
+// and outputs no byte.
+func ZstdSkippable(n int) []byte {
+	out := make([]byte, n)
+	binary.LittleEndian.PutUint32(out[0:], 0x184d2a50)
+	binary.LittleEndian.PutUint32(out[4:], uint32(n-8))
+	return out
 }

@@ -24,6 +24,8 @@ const (
 	DefaultImportTimeout      = 6 * time.Hour
 	DefaultMaxImportAttempts  = 5
 	DefaultImportRetryBackoff = 30 * time.Second
+	// DefaultMaxConcurrentImports: see Config.MaxConcurrentImports.
+	DefaultMaxConcurrentImports = 4
 )
 
 // DefaultBlocklistDuration: see Config.BlocklistDuration. Twice Ceph's
@@ -82,6 +84,9 @@ type Config struct {
 	// start; it doubles with each failed attempt, up to 32 times. Default
 	// DefaultImportRetryBackoff.
 	ImportRetryBackoff time.Duration
+	// MaxConcurrentImports bounds the imports that run at once; more wait,
+	// their volumes PROVISIONING. Default DefaultMaxConcurrentImports.
+	MaxConcurrentImports int
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -129,6 +134,9 @@ func (c *Config) complete() error {
 	}
 	if c.BlocklistDuration <= 0 {
 		c.BlocklistDuration = DefaultBlocklistDuration
+	}
+	if c.MaxConcurrentImports <= 0 {
+		c.MaxConcurrentImports = DefaultMaxConcurrentImports
 	}
 	if c.LockTimeout <= 0 {
 		c.LockTimeout = DefaultLockTimeout

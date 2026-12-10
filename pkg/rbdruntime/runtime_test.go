@@ -27,7 +27,7 @@ import (
 func TestImportsCloseRacesStart(t *testing.T) {
 	var late atomic.Int32
 	for range 2000 {
-		im := newImports()
+		im := newImports(4)
 		var closed atomic.Bool
 		var wg sync.WaitGroup
 		wg.Go(func() {
