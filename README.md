@@ -18,32 +18,111 @@ Both pass core's ERI conformance suites against a real Ceph cluster.
 ## Layout on Ceph
 
 - One RADOS pool per VolumePool (`--ceph-pool`), with the rbd application.
+  Give it a quota (`ceph osd pool set-quota`): see *Security* below.
 - One RBD namespace per Volume, named by its id, holding the image `disk`.
-  The namespace is the volume's cephx isolation boundary.
-- The RADOS object `ectobase.state` in the namespace: the volume's record as
-  JSON (first size, source, import state, attachments, ERI epoch tracker),
-  changed only under its `cls_lock`.
-- One cephx user per attachment, `client.ecto-<attachment>`, with
-  `mon 'profile rbd' osd 'profile rbd pool=<pool> namespace=<volume>'`
-  (`profile rbd-read-only` for a read-only publish).
+- The volume's record (first size, source, import state, attachments, ERI
+  epoch tracker) is the RADOS object `volume.<id>` in the provider's own
+  namespace `_ectobase-system` of the pool, as JSON, changed only under its
+  `cls_lock`. No attachment's key reaches it; no volume id can name that
+  namespace.
+- One cephx user per attachment, `client.ecto-<attachment>`, whose caps
+  cover the objects of its volume's image and nothing else (below), and,
+  during a qcow2 import, one per import attempt,
+  `client.ectoimport.<volume>.<attempt>`, with the same caps, for
+  `qemu-img`.
+
+## Security
+
+A tenant's attachment key reaches a host's `qemu-storage-daemon`; a
+compromised host, or a guest that breaks out of the daemon, has it. So the
+key is scoped to one image:
+
+```
+mon 'allow r'
+osd 'allow pool=<pool> namespace="" object_prefix rbd_info class rbd metadata_list,
+     allow rx pool=<pool> namespace=<volume> object_prefix rbd_directory,
+     allow rx pool=<pool> namespace=<volume> object_prefix rbd_id.disk,
+     allow rwx pool=<pool> namespace=<volume> object_prefix rbd_header.<image id>,
+     allow rwx pool=<pool> namespace=<volume> object_prefix rbd_data.<image id>.,
+     allow rwx pool=<pool> namespace=<volume> object_prefix rbd_object_map.<image id>'
+```
+
+(`rx` instead of `rwx` for a read-only publish.) It opens, reads, writes and
+watches its image; it cannot create images, raw objects of other names,
+reach the record, another volume, or any monitor command that changes the
+cluster (no `osd blocklist`: `profile rbd` would let it blocklist any
+address, `IP:0/0` too). The staging's `ceph.conf` sets
+`rbd_blocklist_on_break_lock = false`: two daemons of a migration hand the
+image's exclusive lock over on request, and a dead owner's lock is broken
+once its watch timed out (30 s) without blocklisting it; the provider's
+Fence blocklists.
+
+What the caps cannot refuse, and what bounds it:
+- **Snapshots.** The monitors allow unmanaged-snap operations to any client
+  with a write grant on the pool, and the header is writable (watch, lock).
+  A tenant can snapshot its own image; DeleteVolume removes every snapshot.
+  The snapshot ids are pool-wide, so the pool must hold ectobase volumes
+  only.
+- **Data objects past the image's end** (`rbd_data.<id>.<any>`): bounded by
+  the pool's quota; DeleteVolume removes every object of the namespace.
+
+**Fence and Unpublish revoke a key**: they blocklist the address of every
+monitor session of the user, delete the user, and blocklist any session
+opened in between (deleting a user ends no session: a client keeps its
+connections and the service tickets it holds, which carry its caps). Fence
+also blocklists every watcher of the image that is a fenced attachment's
+or has no monitor session left, and the image's lock owner under the same
+rule, whose lock it breaks. What this guarantees: every client of the
+fenced user that has a monitor session, watches the image or owns its
+lock is cut off when Fence returns (each OSD applies the blocklist with the
+OSD map the next holder's operations carry). A client with none of these
+(one cut off from the monitors, or a hand-written client that dropped its
+monitor session, that neither watches nor locks the image) is invisible to
+Fence: it keeps its open OSD connections, and its tickets for up to
+`auth_service_ticket_ttl` (default 1 h). Against it, enable
+`--fence-blocklists-hosts` for the recovery of a lost host (every client of
+the fenced addresses' IPs is blocklisted, other volumes' daemons on that
+host too), or fence at the network. Blocklist entries last
+`--blocklist-duration` (default 2 h), longer than the default ticket
+lifetime.
+
+**qemu-img** parses an untrusted image: it runs under `prlimit` CPU and
+address-space limits, without core dumps, with `PATH` as its only
+environment, as its import's own cephx user (its keyring 0600 in a 0700
+directory of its own; the provider's keyring is never named to it), and
+dies with the provider. Running it under a separate uid or in a sandbox
+(e.g. a systemd unit with `DynamicUser`, or bubblewrap) is a further
+recommendation.
+
+**Egress.** A tenant names the source's reference, so the provider fetches
+what it names. Restrict it with `--allowed-registry` (every request is
+checked, redirects and token services included), or filter the provider's
+egress; the volume's message never shows what the remote answered.
 
 ## Imports
 
 A disk artifact comes from a tenant, so the import treats it as hostile. A
 qcow2 is written to a bounded scratch file, inspected with `qemu-img info`
 and `qemu-img check` under resource limits (util-linux `prlimit`), and
-converted with its backing file pinned to none. A volume whose import fails
-because of its source ends `FAILED`:
+converted with its backing file pinned to none. A layer larger than any disk
+of the volume can take is refused before its download. At most
+`--max-concurrent-imports` run at once; the others wait, `PROVISIONING`.
+
+A volume whose import fails because of its source ends `FAILED`:
 
 | Reason | When |
 |---|---|
-| `SOURCE_TOO_LARGE` | the disk (by its annotation, its qcow2 header, or the qcow2 layer's size) does not fit the volume |
-| `SOURCE_INVALID` | the source was read and is no acceptable disk: a qcow2 with a backing or external data file, encrypted, marked corrupt or refused by `qemu-img info`/`check`; a layer that does not decompress, ends early or does not match its digest; a disk of another size than its annotation; a malformed manifest of the ectobase artifact type |
-| none | the source cannot be pulled: an unknown reference, an unreachable or refusing registry, an artifact of another type |
+| `SOURCE_TOO_LARGE` | the disk (by its annotation, its qcow2 header, the qcow2 layer's size, or the layer's descriptor) does not fit the volume |
+| `SOURCE_INVALID` | the source was read and is no acceptable disk: a qcow2 with a backing or external data file, encrypted, marked corrupt or refused by `qemu-img info`/`check`; a layer that does not decompress or does not match its digest or size; a disk of another size than its annotation; a malformed manifest of the ectobase artifact type |
+| none | the source cannot be pulled: an unknown reference, a refusing registry, a registry not in `--allowed-registry`, an artifact of another type; or its import attempts ran out |
 
-A failure on the provider's side (Ceph, a `qemu-img` that cannot start, a
-stalled download) leaves the volume `PROVISIONING`; the next CreateVolume
-retries it. Registry credentials are never stored or logged.
+A failure on the provider's side or the network's (Ceph, a `qemu-img` that
+cannot start, a `convert` after the disk passed inspection, a stalled,
+reset or cut-off download, a registry that does not answer within
+`--registry-idle-timeout`, an attempt longer than `--import-timeout`) leaves
+the volume `PROVISIONING`; a CreateVolume after `--import-retry-backoff`
+(doubling) retries it. After `--max-import-attempts` failed attempts the
+volume is `FAILED`. Registry credentials are never stored or logged.
 
 ## Development
 
@@ -83,12 +162,18 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   each container and its volume is removed when the package ends.
 - The OCI tests run the CNCF distribution registry (`internal/ocitest`) and
   push raw and qcow2 fixtures, plain, gzip and zstd, and hostile ones
-  (backing and data files, encryption, corruption, wrong bytes).
-- `internal/vhostblk` is a minimal vhost-user-blk frontend that reads a staged
-  volume like a hypervisor.
+  (backing and data files, encryption, corruption, wrong bytes, zstd
+  skippable frames). Its proxy injects faults: stalled, reset and cut-off
+  downloads, manifests never answered, redirects.
+- `pkg/rbdruntime/security_test.go` attacks the provider with a tenant's
+  attachment key: the record, other images and objects, the blocklist, a
+  writer without a watch after Fence and Unpublish.
+- `internal/vhostblk` is a minimal vhost-user-blk frontend that reads and
+  writes a staged volume like a hypervisor.
 - `pkg/rbdruntime` and `pkg/qsdnode` run core's conformance suites
   (`TestConformance`); `test/endtoend` imports a qcow2+zstd disk, publishes,
-  stages and reads it through vhost-user-blk.
+  stages and reads it through vhost-user-blk, and runs a volume across two
+  hosts (migration, Promote, Fence, a re-stage).
 - A whole `make test` takes a few minutes.
 - A Ceph version bump in nixpkgs changes the image tag: update
   `CEPH_TEST_IMAGE` in the Makefile and `cephtest.DefaultImage`, and the
@@ -97,8 +182,9 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
 ## Deployment
 
 See [docs/operations.md](docs/operations.md): flags, the provider's cephx
-caps, host requirements, and the volume node's systemd unit
-([deploy/systemd](deploy/systemd/ectobase-ceph-volumenode.service)).
+caps, host requirements, the volume node's systemd unit
+([deploy/systemd](deploy/systemd/ectobase-ceph-volumenode.service)),
+Fencing and egress.
 
 ## Known gaps
 
@@ -109,8 +195,16 @@ caps, host requirements, and the volume node's systemd unit
   read-only.
 - A qcow2 import needs scratch space in `--state-dir`: at most
   `size + size/16 + 64 MiB` per running import.
-- Blocklist entries expire after Ceph's default hour; a fenced client has no
-  key by then, so it cannot authenticate again.
+- Fence cannot see a client of the fenced user that has no monitor session
+  and neither watches nor locks the image (see *Security*); blocklist entries
+  expire after `--blocklist-duration`, when such a client's tickets have
+  expired too and its user is gone.
+- An attachment's key can snapshot its image and write data objects past
+  its end: the pool's quota bounds them, DeleteVolume removes them.
+- A killed `qemu-img`'s watch outlives a provider crash for 30 s: a
+  DeleteVolume in that time is `IN_USE`.
+- Nothing is migrated from an earlier layout (the record moved out of the
+  volume's namespace): nothing was deployed.
 - Record updates are serialized per volume by its `cls_lock`.
 - The volume node's tombstones and active epochs reset on a host reboot
   (its state is on `/run`); until then they are never pruned.

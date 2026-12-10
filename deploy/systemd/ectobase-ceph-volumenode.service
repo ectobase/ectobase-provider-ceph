@@ -14,6 +14,16 @@
 # --socket-group (e.g. --socket-group=kvm): the state and staging
 # directories are then 0710 and the sockets 0660, all of that group, and the
 # agent must be a member of the group. The keyrings stay 0600 either way.
+# The VolumeNode socket (--endpoint) is 0600: only the agent's user (and
+# root) may connect, so core's poollet must run as one of them.
+#
+# Neither the agent nor qemu-storage-daemon needs root. Running them as a
+# dedicated user is recommended: a daemon parses what a guest sends over
+# vhost-user. Create the user in the hypervisor's group, uncomment the
+# User=, Group=, RuntimeDirectory= and the second ExecStart= lines below,
+# and keep --state-dir under /run/ectobase, which RuntimeDirectory= gives to
+# the user (RuntimeDirectoryPreserve=yes keeps it, and the daemons' sockets,
+# across a restart of the agent).
 #
 # The state directory is on /run (tmpfs): a reboot clears the node's state,
 # and the daemons die with the host. The node-tier tombstones and active
@@ -26,6 +36,12 @@ Wants=network-online.target
 
 [Service]
 ExecStart=/usr/bin/ectobase-ceph-volumenode
+# As a dedicated user, sharing the sockets with the hypervisor's group:
+# User=ectobase-volumenode
+# Group=kvm
+# RuntimeDirectory=ectobase
+# RuntimeDirectoryPreserve=yes
+# ExecStart=
 # ExecStart=/usr/bin/ectobase-ceph-volumenode --socket-group=kvm
 KillMode=process
 Restart=always
