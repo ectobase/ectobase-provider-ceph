@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -283,20 +284,26 @@ func TestFenceBlocklistsHostsButNotItsOwn(t *testing.T) {
 	newReadyVolume(t, rt)
 }
 
+// TestHostEntry: a fenced client's host is blocklisted whole unless its IP
+// is protected: the provider host's or a Ceph daemon's (an OSD's, say, on
+// a host that runs both).
 func TestHostEntry(t *testing.T) {
+	protected := []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.50"), netip.MustParseAddr("fd00::50")}
 	for _, c := range []struct {
-		addr, self, want string
-		ok               bool
+		addr, want string
+		ok         bool
 	}{
-		{"10.0.0.7:0/1234", "10.0.0.1:0/99", "10.0.0.7:0/0", true},
-		{"10.0.0.1:0/1234", "10.0.0.1:0/99", "", false},
-		{"[fd00::7]:0/1234", "10.0.0.1:0/99", "[fd00::7]:0/0", true},
-		{"garbage", "10.0.0.1:0/99", "", false},
-		{bareAddr("v1:10.0.0.7:0/1"), "10.0.0.1:0/99", "10.0.0.7:0/0", true},
+		{"10.0.0.7:0/1234", "10.0.0.7:0/0", true},
+		{"10.0.0.1:0/1234", "", false},
+		{"10.0.0.50:0/1234", "", false},
+		{"[fd00::50]:0/1234", "", false},
+		{"[fd00::7]:0/1234", "[fd00::7]:0/0", true},
+		{"garbage", "", false},
+		{bareAddr("v1:10.0.0.7:0/1"), "10.0.0.7:0/0", true},
 	} {
-		got, ok := hostEntry(c.addr, c.self)
+		got, ok := hostEntry(c.addr, protected)
 		if got != c.want || ok != c.ok {
-			t.Errorf("hostEntry(%q, %q) = %q, %v; want %q, %v", c.addr, c.self, got, ok, c.want, c.ok)
+			t.Errorf("hostEntry(%q) = %q, %v; want %q, %v", c.addr, got, ok, c.want, c.ok)
 		}
 	}
 }

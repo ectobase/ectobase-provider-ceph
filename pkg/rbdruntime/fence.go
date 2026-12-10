@@ -8,7 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -115,7 +115,8 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 // session by then is blocklisted only if it is a fenced attachment's.
 //
 // With Config.FenceBlocklistsHosts, every IP blocklisted is also
-// blocklisted as a whole (ip:0/0), except the provider's own.
+// blocklisted as a whole (ip:0/0), except the provider host's and the Ceph
+// daemons' (protectedIPs).
 func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]bool) ([]string, error) {
 	if len(fenced) == 0 {
 		return nil, nil
@@ -211,11 +212,15 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 		}
 	}
 
-	if r.cfg.FenceBlocklistsHosts {
+	if r.cfg.FenceBlocklistsHosts && len(done) > 0 {
+		protected, err := r.cluster.protectedIPs()
+		if err != nil {
+			return nil, err
+		}
 		for _, addr := range slices.Sorted(maps.Keys(done)) {
-			host, ok := hostEntry(addr, r.cluster.addr())
+			host, ok := hostEntry(addr, protected)
 			if !ok {
-				r.log.Warn("not blocklisting the provider's own host", "volume", id, "addr", addr)
+				r.log.Warn("not blocklisting the host of a fenced client: it is the provider's host or a Ceph daemon's", "volume", id, "addr", addr)
 				continue
 			}
 			if err := block(host, "the host of "+addr); err != nil {
@@ -283,21 +288,14 @@ func imageLockers(ioctx *rados.IOContext) (string, []imageClient, error) {
 }
 
 // hostEntry returns the blocklist entry of every client of addr's IP
-// (ip:0/0), and false when that is self's IP, the provider's own.
-func hostEntry(addr, self string) (string, bool) {
-	ip := func(a string) string {
-		a, _, _ = strings.Cut(a, "/")
-		host, _, err := net.SplitHostPort(a)
-		if err != nil {
-			return ""
-		}
-		return host
-	}
-	h := ip(addr)
-	if h == "" || h == ip(self) {
+// (ip:0/0), and false when that IP is protected (protectedIPs: the
+// provider host's or a Ceph daemon's) or addr does not parse.
+func hostEntry(addr string, protected []netip.Addr) (string, bool) {
+	ip, err := addrIP(addr)
+	if err != nil || slices.Contains(protected, ip) {
 		return "", false
 	}
-	return net.JoinHostPort(h, "0") + "/0", true
+	return netip.AddrPortFrom(ip, 0).String() + "/0", true
 }
 
 // Unfence lifts the watermark. Deleted users stay deleted; blocklist
