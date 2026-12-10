@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -99,6 +100,12 @@ type Config struct {
 	// blocklisted as ranges: fenceHosts) covers the recovery of a lost host
 	// without it.
 	FenceBlocklistsHosts bool
+	// StorageCIDRs, when set, are the networks a lost host's addresses
+	// (FenceRequest.host_addresses) must be in to be blocklisted: the
+	// hosts' storage networks. An address outside every one is logged and
+	// skipped. Empty: any address (that is a single IP, and neither the
+	// provider's nor the cluster's).
+	StorageCIDRs []netip.Prefix
 	// ImportMinThroughput, in bytes per second, is the least a layer
 	// download must average over every ImportThroughputWindow after
 	// ImportThroughputGrace, else the attempt fails (transiently): a
@@ -165,6 +172,12 @@ func (c *Config) complete() error {
 	}
 	if c.User == "" {
 		c.User = "admin"
+	}
+	for i, p := range c.StorageCIDRs {
+		if !p.IsValid() {
+			return fmt.Errorf("rbdruntime config: StorageCIDRs[%d] is not a valid prefix", i)
+		}
+		c.StorageCIDRs[i] = p.Masked()
 	}
 	if c.QemuImg == "" {
 		c.QemuImg = "qemu-img"

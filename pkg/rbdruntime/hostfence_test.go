@@ -27,25 +27,54 @@ import (
 )
 
 func TestHostRanges(t *testing.T) {
-	protected := []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("fd00::1")}
+	g := hostGuard{protected: []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("fd00::1")}}
 	ranges, refused := hostRanges([]string{
 		"10.0.0.7", "10.0.0.7", // twice: one range
-		"10.0.1.0/24",
+		"10.0.0.9/32", // a /32 is the plain IP
 		"fd00::7",
+		"2001:db8::10/128",
+		"::ffff:10.0.0.8",     // IPv4-mapped: as IPv4
+		"::ffff:10.0.0.7/128", // likewise, and a duplicate
+		"10.0.0.1",            // the provider's or a monitor's own
+		"10.0.0.1/32",
+		"10.0.1.0/24", // wider than one address
+		"127.0.0.4/30",
 		"2001:db8::/64",
-		"::ffff:10.0.0.8", // IPv4-mapped: as IPv4
-		"10.0.0.1",        // the provider's or a monitor's own
-		"10.0.0.0/8",      // contains it
-		"fd00::/64",       // contains fd00::1
 		"0.0.0.0/0",
+		"::/0",
+		"0.0.0.0", // unspecified
+		"::",
+		"224.0.0.1", // multicast
+		"fe80::1%eth0",
 		"not-an-address",
 		"10.0.0.9/33",
-	}, protected)
-	want := []string{"10.0.0.7/32", "10.0.1.0/24", "fd00::7/128", "2001:db8::/64", "10.0.0.8/32"}
+	}, g)
+	want := []string{"10.0.0.7/32", "10.0.0.9/32", "fd00::7/128", "2001:db8::10/128", "10.0.0.8/32"}
 	if !slices.Equal(ranges, want) {
 		t.Errorf("ranges = %v, want %v", ranges, want)
 	}
-	wantRefused := []string{"10.0.0.1", "10.0.0.0/8", "fd00::/64", "0.0.0.0/0", "not-an-address", "10.0.0.9/33"}
+	wantRefused := []string{"10.0.0.1", "10.0.0.1/32", "10.0.1.0/24", "127.0.0.4/30", "2001:db8::/64", "0.0.0.0/0", "::/0",
+		"0.0.0.0", "::", "224.0.0.1", "fe80::1%eth0", "not-an-address", "10.0.0.9/33"}
+	if got := refusedAddrs(t, refused); !slices.Equal(got, wantRefused) {
+		t.Errorf("refused = %v, want %v", got, wantRefused)
+	}
+}
+
+// TestHostRangesWithinTheStorageCIDRs: with storage CIDRs, an address
+// outside every one is refused.
+func TestHostRangesWithinTheStorageCIDRs(t *testing.T) {
+	g := hostGuard{storage: []netip.Prefix{netip.MustParsePrefix("10.20.0.0/16"), netip.MustParsePrefix("fd20::/64")}}
+	ranges, refused := hostRanges([]string{"10.20.3.4", "10.21.0.1", "fd20::5", "fd21::5", "192.0.2.1", "::ffff:10.20.9.9"}, g)
+	if want := []string{"10.20.3.4/32", "fd20::5/128", "10.20.9.9/32"}; !slices.Equal(ranges, want) {
+		t.Errorf("ranges = %v, want %v", ranges, want)
+	}
+	if got, want := refusedAddrs(t, refused), []string{"10.21.0.1", "fd21::5", "192.0.2.1"}; !slices.Equal(got, want) {
+		t.Errorf("refused = %v, want %v", got, want)
+	}
+}
+
+func refusedAddrs(t *testing.T, refused []refusal) []string {
+	t.Helper()
 	var got []string
 	for _, r := range refused {
 		got = append(got, r.addr)
@@ -53,13 +82,7 @@ func TestHostRanges(t *testing.T) {
 			t.Errorf("refusal of %s gives no reason", r.addr)
 		}
 	}
-	if !slices.Equal(got, wantRefused) {
-		t.Errorf("refused = %v, want %v", got, wantRefused)
-	}
-	// A CIDR with host bits set is taken as its network.
-	if ranges, _ := hostRanges([]string{"192.0.2.77/24"}, protected); !slices.Equal(ranges, []string{"192.0.2.0/24"}) {
-		t.Errorf("ranges of 192.0.2.77/24 = %v, want [192.0.2.0/24]", ranges)
-	}
+	return got
 }
 
 // blocklistedRanges returns the ranges on the OSD blocklist, as Ceph
@@ -112,23 +135,25 @@ func removeRangesLater(t testing.TB, cidrs ...string) {
 
 // TestFenceNeverBlocklistsTheProviderOrTheMonitors: the provider and the
 // monitors of the test cluster are on 127.0.0.1. A lost host's addresses
-// that are, or contain, theirs are refused; the others are blocklisted,
-// again on a repeated Fence; and the provider still works.
+// that are theirs are refused, and so is every range wider than one
+// address (the review's 127.0.0.4/30 cut off a healthy client at
+// 127.0.0.6); the single addresses are blocklisted, again on a repeated
+// Fence; and the provider still works.
 func TestFenceNeverBlocklistsTheProviderOrTheMonitors(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	publishKey(t, rt, id, 1)
-	removeRangesLater(t, "192.0.2.10/32", "2001:db8::/64")
+	removeRangesLater(t, "192.0.2.10/32", "2001:db8::10/128")
 	for range 2 {
 		_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{
 			VolumeId: id, UpToEpoch: 1, Reason: "HostLost",
-			HostAddresses: []string{"127.0.0.1", "127.0.0.0/8", "0.0.0.0/0", "192.0.2.10", "2001:db8::/64"},
+			HostAddresses: []string{"127.0.0.1", "127.0.0.0/8", "0.0.0.0/0", "::/0", "127.0.0.4/30", "198.51.100.0/24", "2001:db8::/64", "192.0.2.10", "2001:db8::10"},
 		})
 		if err != nil {
 			t.Fatalf("Fence: %v", err)
 		}
 		ranges := blocklistedRanges(t)
-		for _, want := range []string{"192.0.2.10:0/32", "[2001:db8::]:0/64"} {
+		for _, want := range []string{"192.0.2.10:0/32", "[2001:db8::10]:0/128"} {
 			if !slices.Contains(ranges, want) {
 				t.Errorf("range %s is not blocklisted: %v", want, ranges)
 			}
@@ -136,6 +161,9 @@ func TestFenceNeverBlocklistsTheProviderOrTheMonitors(t *testing.T) {
 		for _, r := range ranges {
 			if strings.HasPrefix(r, "127.") || strings.HasPrefix(r, "0.0.0.0") {
 				t.Fatalf("Fence blocklisted the provider's and the monitors' addresses: %s", r)
+			}
+			if !strings.HasSuffix(r, "/32") && !strings.HasSuffix(r, "/128") {
+				t.Fatalf("Fence blocklisted a range wider than one address: %s", r)
 			}
 		}
 	}

@@ -5,9 +5,11 @@ package rbdruntime
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,17 +17,18 @@ import (
 
 // fenceHosts cuts off every Ceph client at a lost host's addresses (the
 // FenceRequest's host_addresses: core sets them only for the reasons
-// HostLost and PoolLost): each address becomes an OSD blocklist range (a
-// plain IP a /32 or /128) for Config.BlocklistDuration. That catches a
+// HostLost and PoolLost): each address becomes an OSD blocklist range of
+// that one IP (a /32 or /128) for Config.BlocklistDuration. That catches a
 // client Fence cannot see by its entity: one of the host that had no
 // monitor session, watch or lock at the Fence, but whose tickets still
 // work once it is back (spec §10).
 //
-// An address that is, or whose range contains, the provider's own or a
-// monitor's is refused, logged as an error, and the others are still
-// blocklisted. A repeated Fence adds the ranges again: Ceph keeps an entry
-// that exists, with its first expiry. Unfence removes none: the host is
-// lost, and the ranges expire. It returns the ranges it blocklisted.
+// An address hostRanges refuses (a range wider than one address, the
+// provider's own or a monitor's, one outside Config.StorageCIDRs) is
+// logged as an error, and the others are still blocklisted. A repeated
+// Fence adds the ranges again: Ceph keeps an entry that exists, with its
+// first expiry. Unfence removes none: the host is lost, and the ranges
+// expire. It returns the ranges it blocklisted.
 func (r *Runtime) fenceHosts(id string, addrs []string) ([]string, error) {
 	if len(addrs) == 0 {
 		return nil, nil
@@ -34,7 +37,7 @@ func (r *Runtime) fenceHosts(id string, addrs []string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	ranges, refused := hostRanges(addrs, protected)
+	ranges, refused := hostRanges(addrs, hostGuard{protected: protected, storage: r.cfg.StorageCIDRs})
 	for _, ref := range refused {
 		r.log.Error("not blocklisting a lost host's address", "volume", id, "addr", ref.addr, "why", ref.why)
 	}
@@ -53,59 +56,82 @@ func (r *Runtime) fenceHosts(id string, addrs []string) ([]string, error) {
 // refusal is a host address Fence does not blocklist, and why.
 type refusal struct{ addr, why string }
 
-// hostRanges returns the blocklist range of each address (a plain IP or a
-// CIDR; a plain IP is a /32 or /128, an IPv4-mapped one IPv4), once each
-// and in order, and refuses the addresses that do not parse or whose range
-// contains one of protected.
-func hostRanges(addrs []string, protected []netip.Addr) ([]string, []refusal) {
+// hostGuard is what a lost host's address must pass to be fenced.
+type hostGuard struct {
+	// protected are IPs never fenced: the provider's and the cluster's.
+	protected []netip.Addr
+	// storage, when set, are the only networks an address may be in
+	// (Config.StorageCIDRs).
+	storage []netip.Prefix
+}
+
+// hostRanges returns the blocklist range of each address that passes g,
+// once each and in order: a plain IP (or a /32 or /128, which is one) as a
+// /32 or /128, an IPv4-mapped one as IPv4. It refuses the others: an
+// address that does not parse, a range wider than one address (core sends
+// single IPs; a wider one would cut off the healthy hosts in it), an
+// unspecified, multicast or zoned address, one of g.protected, or one
+// outside every g.storage network.
+func hostRanges(addrs []string, g hostGuard) ([]string, []refusal) {
 	var ranges []string
 	var refused []refusal
-	seen := map[netip.Prefix]bool{}
+	seen := map[netip.Addr]bool{}
 	for _, a := range addrs {
-		p, err := hostPrefix(a)
+		ip, err := hostIP(a)
+		if err == nil {
+			err = g.check(ip)
+		}
 		if err != nil {
 			refused = append(refused, refusal{a, err.Error()})
 			continue
 		}
-		if i := indexContained(p, protected); i >= 0 {
-			refused = append(refused, refusal{a, fmt.Sprintf("its range %s contains %s, the provider's or a monitor's", p, protected[i])})
-			continue
-		}
-		if !seen[p] {
-			seen[p] = true
-			ranges = append(ranges, p.String())
+		if !seen[ip] {
+			seen[ip] = true
+			ranges = append(ranges, netip.PrefixFrom(ip, ip.BitLen()).String())
 		}
 	}
 	return ranges, refused
 }
 
-// hostPrefix parses a plain IP or a CIDR into its masked prefix.
-func hostPrefix(a string) (netip.Prefix, error) {
+// hostIP parses a lost host's address: a plain IP, or a /32 or /128
+// prefix. An IPv4-mapped IPv6 address is its IPv4 address.
+func hostIP(a string) (netip.Addr, error) {
+	var ip netip.Addr
 	if strings.Contains(a, "/") {
 		p, err := netip.ParsePrefix(a)
 		if err != nil {
-			return netip.Prefix{}, fmt.Errorf("not an IP or a CIDR: %w", err)
+			return netip.Addr{}, fmt.Errorf("not an IP: %w", err)
 		}
-		if p.Addr().Is4In6() && p.Bits() >= 96 {
-			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		if p.Bits() != p.Addr().BitLen() {
+			return netip.Addr{}, fmt.Errorf("a range wider than one address (/%d): only single IPs are fenced", p.Bits())
 		}
-		return p.Masked(), nil
+		ip = p.Addr()
+	} else {
+		var err error
+		if ip, err = netip.ParseAddr(a); err != nil {
+			return netip.Addr{}, fmt.Errorf("not an IP: %w", err)
+		}
 	}
-	ip, err := netip.ParseAddr(a)
-	if err != nil {
-		return netip.Prefix{}, fmt.Errorf("not an IP or a CIDR: %w", err)
+	switch {
+	case ip.Zone() != "":
+		return netip.Addr{}, errors.New("a zoned address")
+	case ip.IsUnspecified():
+		return netip.Addr{}, errors.New("the unspecified address")
+	case ip.IsMulticast():
+		return netip.Addr{}, errors.New("a multicast address")
 	}
-	ip = ip.Unmap().WithZone("")
-	return netip.PrefixFrom(ip, ip.BitLen()), nil
+	return ip.Unmap(), nil
 }
 
-func indexContained(p netip.Prefix, ips []netip.Addr) int {
-	for i, ip := range ips {
-		if p.Contains(ip.Unmap()) {
-			return i
-		}
+// check refuses ip if it is protected or outside the storage networks.
+func (g hostGuard) check(ip netip.Addr) error {
+	if slices.Contains(g.protected, ip) {
+		return fmt.Errorf("%s is the provider's or a monitor's", ip)
 	}
-	return -1
+	if len(g.storage) > 0 && !slices.ContainsFunc(g.storage, func(p netip.Prefix) bool { return p.Contains(ip) }) {
+		return fmt.Errorf("%s is outside the storage networks %v", ip, g.storage)
+	}
+	return nil
 }
 
 // protectedIPs are the IPs no host range may contain: the provider's own
