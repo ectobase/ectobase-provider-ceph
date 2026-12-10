@@ -352,3 +352,55 @@ func mustCompress(t testing.TB, b []byte) []byte {
 	}
 	return out
 }
+
+// TestDeleteVolumeDuringAQCOW2Convert: cancelling an import kills qemu-img,
+// whose watch on the image would linger for osd_client_watch_timeout (30
+// s). DeleteVolume still succeeds at once: an import is never IN_USE.
+func TestDeleteVolumeDuringAQCOW2Convert(t *testing.T) {
+	real, err := exec.LookPath("qemu-img")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := testConfig(t)
+	// A slow convert: 64 KiB/s.
+	cfg.QemuImg = qemuImgWrapper(t, `[ "$1" = convert ] && { shift; exec `+real+` convert -r 65536 "$@"; }`)
+	rt := newRuntimeWith(t, cfg)
+	f, err := registry.PushDisk(t.Context(), "disks/slow", ocitest.Pattern(4<<20, 57), "qcow2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := newVolumeID(t)
+	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, ociSourceOf(f.Reference))); err != nil {
+		t.Fatal(err)
+	}
+	ioctx, err := rt.cluster.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		ws, err := rt.cluster.watchers(ioctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ws) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("qemu-img convert never opened the image")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	start := time.Now()
+	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
+		t.Fatalf("DeleteVolume during a qcow2 convert: %v", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("DeleteVolume during a qcow2 convert took %v", d)
+	}
+	if ok, err := rt.cluster.namespaceExists(id); err != nil || ok {
+		t.Fatalf("namespace %s still exists after DeleteVolume (%v)", id, err)
+	}
+	expectNoScratch(t, rt)
+}

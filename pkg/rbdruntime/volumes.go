@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ceph/go-ceph/rbd"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
@@ -178,6 +179,11 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		if err != nil {
 			return err
 		}
+		if rec := l.rec; rec != nil && rec.Phase == phaseProvisioning && len(ws) > 0 {
+			if ws, err = r.dropImportWatchers(ws); err != nil {
+				return err
+			}
+		}
 		if len(ws) > 0 {
 			return eristatus.InUse("volume %s is open by %d client(s)", id, len(ws))
 		}
@@ -202,4 +208,31 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		return nil, grpcError(err)
 	}
 	return &volumeruntimev1alpha1.DeleteVolumeResponse{}, nil
+}
+
+// dropImportWatchers blocklists the watchers a cancelled import left on a
+// PROVISIONING volume's image, and returns the others. A PROVISIONING
+// volume has no holders (Publish needs READY), so its watchers are the
+// import's qemu-img, killed while it had the image open: its watch lingers
+// for osd_client_watch_timeout (30 s), and an import must never make a
+// volume IN_USE. Those are the watchers with the provider's own entity, or
+// with no monitor session left (a dead client). Blocklisting removes the
+// watch at once; nothing reconnects from the dead process's address.
+func (r *Runtime) dropImportWatchers(ws []rbd.ImageWatcher) ([]rbd.ImageWatcher, error) {
+	names, err := r.cluster.sessions()
+	if err != nil {
+		return nil, err
+	}
+	var others []rbd.ImageWatcher
+	for _, w := range ws {
+		if entity, ok := names[w.Id]; ok && entity != "client."+r.cfg.User {
+			others = append(others, w)
+			continue
+		}
+		r.log.Info("blocklisting a cancelled import's watcher", "addr", w.Addr, "globalID", w.Id)
+		if err := r.cluster.blocklist(w.Addr); err != nil {
+			return nil, err
+		}
+	}
+	return others, nil
 }
