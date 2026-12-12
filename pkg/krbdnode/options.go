@@ -1,0 +1,81 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdnode
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"time"
+)
+
+const (
+	// DefaultStateDir holds node.json.
+	DefaultStateDir = "/run/ectobase/ceph-volumenode"
+	// DefaultMapTimeout bounds how long a new mapping's device may take to
+	// appear.
+	DefaultMapTimeout = 30 * time.Second
+)
+
+// Options configure a Node.
+type Options struct {
+	// StateDir holds node.json. Required. New creates it, mode 0700.
+	StateDir string
+	// DeviceGroup, a group name or id, may open the staged devices: they
+	// are chowned to root and that group, mode 0660. Empty: root's, 0600.
+	DeviceGroup string
+	// MapTimeout: see DefaultMapTimeout.
+	MapTimeout time.Duration
+	// Log receives staging events. Default slog.Default().
+	Log *slog.Logger
+
+	// kernel maps and unmaps; tests replace it. Default: sysfs.
+	kernel kernel
+	// deviceGID is DeviceGroup's id, or -1.
+	deviceGID int
+}
+
+func (o *Options) complete() error {
+	if o.StateDir == "" {
+		return errors.New("krbdnode options: StateDir required")
+	}
+	abs, err := filepath.Abs(o.StateDir)
+	if err != nil {
+		return err
+	}
+	o.StateDir = abs
+	if o.MapTimeout <= 0 {
+		o.MapTimeout = DefaultMapTimeout
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
+	}
+	if o.kernel == nil {
+		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev"}
+	}
+	o.deviceGID = -1
+	if o.DeviceGroup != "" {
+		gid, err := lookupGroup(o.DeviceGroup)
+		if err != nil {
+			return fmt.Errorf("krbdnode options: DeviceGroup %q: %w", o.DeviceGroup, err)
+		}
+		o.deviceGID = gid
+	}
+	return nil
+}
+
+// lookupGroup resolves a group name or numeric id.
+func lookupGroup(g string) (int, error) {
+	if gid, err := strconv.Atoi(g); err == nil {
+		return gid, nil
+	}
+	grp, err := user.LookupGroup(g)
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(grp.Gid)
+}

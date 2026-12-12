@@ -1,0 +1,53 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdnode
+
+import (
+	"testing"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+func TestMonAddrs(t *testing.T) {
+	for _, tt := range []struct{ in, want string }{
+		{"[v2:192.168.1.1:3300]", "192.168.1.1:3300"},
+		{"[v2:10.0.0.1:3300,v1:10.0.0.1:6789],[v2:10.0.0.2:3300,v1:10.0.0.2:6789]", "10.0.0.1:3300,10.0.0.2:3300"},
+		{"v2:10.0.0.1:3300 v1:10.0.0.2:6789", "10.0.0.1:3300"},
+		{"10.0.0.1,10.0.0.2:3300", "10.0.0.1,10.0.0.2:3300"},
+		{"[v2:[2001:db8::1]:3300,v1:[2001:db8::1]:6789]", "[2001:db8::1]:3300"},
+		{"[2001:db8::1]:3300", "[2001:db8::1]:3300"},
+	} {
+		got, err := monAddrs(tt.in)
+		if err != nil || got != tt.want {
+			t.Errorf("monAddrs(%q) = %q, %v; want %q", tt.in, got, err, tt.want)
+		}
+	}
+	for _, bad := range []string{"", "[v1:10.0.0.1:6789]"} {
+		if _, err := monAddrs(bad); err == nil {
+			t.Errorf("monAddrs(%q) succeeded", bad)
+		}
+	}
+}
+
+func TestAddString(t *testing.T) {
+	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "vol1", Image: "disk", MonHost: "[v2:192.168.1.1:3300]", FSID: "f00", Key: "SECRET"}, User: "ecto-a"}
+	got, err := addString(s, "ectobase:ecto-a:1")
+	if want := "192.168.1.1:3300 name=ecto-a,key=ectobase:ecto-a:1,noshare,ms_mode=prefer-crc,fsid=f00,_pool_ns=vol1 rbd disk -"; err != nil || got != want {
+		t.Fatalf("addString = %q, %v; want %q", got, err, want)
+	}
+	s.ReadOnly = true
+	if got, _ := addString(s, "k"); got != "192.168.1.1:3300 name=ecto-a,key=k,noshare,ms_mode=prefer-crc,fsid=f00,_pool_ns=vol1,ro rbd disk -" {
+		t.Fatalf("read-only: %q", got)
+	}
+}
+
+func TestConfigUser(t *testing.T) {
+	// As the kernel shows it (verified on Linux 6.18).
+	if got := configUser("192.168.1.1:3300 name=ecto-a,key=client.ecto-a,ms_mode=crc,noshare,_pool_ns=vol1 rbd disk -"); got != "ecto-a" {
+		t.Fatalf("configUser = %q", got)
+	}
+	if got := configUser(""); got != "" {
+		t.Fatalf("configUser of nothing = %q", got)
+	}
+}

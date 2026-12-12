@@ -1,0 +1,24 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+// Package krbdnode is ectobase's ERI VolumeNode for Ceph RBD (spec §11): it
+// stages a published ceph-rbd volume on its host as a kernel RBD block
+// device, /dev/rbd<N>, that the hypervisor opens as a block_path. Each
+// staging is one krbd mapping, made as the attachment's own cephx user
+// with its own kernel client (noshare), so a Fence of one attachment never
+// cuts off another.
+//
+// The key reaches the kernel through the process keyring, never a command
+// line: the agent adds it as a "ceph" key, names it in the mapping's
+// options, and unlinks it at once; the kernel client keeps its copy. Nothing
+// on disk holds it.
+//
+// The state directory holds node.json only: the node-tier tracker, the
+// staging requests without their credentials, each staging's device id,
+// and the released stagings. Mappings outlive the agent and are re-adopted
+// from sysfs. The default state directory is on /run, a tmpfs: a host
+// reboot clears the node-tier tombstones and active epochs together with
+// the mappings. The central tier's fencing still holds.
+//
+// The agent needs root (CAP_SYS_ADMIN) to map and unmap.
+package krbdnode
