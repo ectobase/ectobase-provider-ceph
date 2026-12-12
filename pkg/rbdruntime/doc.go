@@ -11,7 +11,7 @@
 // Every call that reads or changes a record holds the record's advisory
 // exclusive cls_lock, so updates are serialized per volume and survive
 // restarts. The RBD image's own exclusive lock is never touched:
-// qemu-storage-daemon holds it while the volume is in use.
+// the staging's kernel client (krbd) holds it while the volume is in use.
 //
 // A sourced volume is imported asynchronously from an OCI disk artifact
 // (package ocidisk). Each attachment gets its own cephx user

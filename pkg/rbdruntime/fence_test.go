@@ -311,7 +311,7 @@ func TestHostEntry(t *testing.T) {
 // TestRepublishAfterUnfenceIssuesANewKey: Fence deleted the holder's user,
 // so its key cannot come back. After Unfence a repeated Publish of the
 // same attachment makes the user anew, with a new key that works; the
-// host's Stage takes it in place of the old one (qsdnode).
+// host's Stage maps the volume again with it (krbdnode).
 func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)

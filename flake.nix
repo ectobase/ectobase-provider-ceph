@@ -14,7 +14,7 @@
       let
         pkgs = import nixpkgs { inherit system; };
         ceph = pkgs.ceph;
-        # qemu-img and qemu-storage-daemon need the rbd block driver. The
+        # qemu-img (qcow2 imports) needs the rbd block driver. The
         # default qemu and qemu-utils are built with cephSupport = false;
         # qemu_full has it and is in the binary cache.
         qemu = pkgs.qemu_full;
@@ -67,7 +67,7 @@
             git
             pkg-config
             ceph # ceph, rbd, rados CLIs
-            qemu # qemu-img, qemu-io, qemu-storage-daemon
+            qemu # qemu-img, qemu-io
             util-linux # prlimit: qemu-img runs under resource limits
             oras
             distribution # the `registry` binary the OCI tests run

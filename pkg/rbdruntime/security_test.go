@@ -20,8 +20,8 @@ import (
 )
 
 // The tests in this file act as a tenant: they hold an attachment's key,
-// which a compromised host (or a guest that broke out of its
-// qemu-storage-daemon) has, and attack the provider with it.
+// which a compromised host (or root on it, who can read its
+// kernel client) has, and attack the provider with it.
 
 // tenant publishes a new attachment of volume id and returns a RADOS
 // connection with its key.

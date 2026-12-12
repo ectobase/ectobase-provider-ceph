@@ -97,7 +97,7 @@ type Config struct {
 	// FenceBlocklistsHosts makes Fence also blocklist the whole IP address
 	// (ip:0/0) of every client it blocklists, whatever the fence's reason.
 	// That cuts off any other client of the host too, and every other
-	// volume's daemons on it, so it is off by default; the provider's own
+	// volume's kernel clients on it, so it is off by default; the provider's own
 	// IP is never blocklisted. Core's host_addresses (a lost host's,
 	// blocklisted as ranges: fenceHosts) covers the recovery of a lost host
 	// without it.

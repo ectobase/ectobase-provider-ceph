@@ -82,10 +82,10 @@ func (a *attachment) read(t *testing.T, what string, off int64, want []byte) {
 }
 
 // TestTwoHostsMigrateAndRecover runs a volume across two hosts, each with
-// its own VolumeNode: a live migration's dual hold, both daemons writing
+// its own VolumeNode: a live migration's dual hold, both kernel clients writing
 // the image in turn (its exclusive lock passing between them), Promote on
 // the backend and on the target's node, a Fence of the source's epoch that
-// cuts the source's daemon off while the target goes on, and the volume
+// cuts the source's kernel client off while the target goes on, and the volume
 // staged again, at epoch 3, on the first host.
 func TestTwoHostsMigrateAndRecover(t *testing.T) {
 	c := cephtest.Shared(t)
@@ -161,7 +161,7 @@ func TestTwoHostsMigrateAndRecover(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := src.disk.ReadAt(make([]byte, 4096), 0); err == nil {
-		t.Fatal("host A's fenced daemon still reads")
+		t.Fatal("host A's fenced kernel client still reads")
 	}
 	if c.UserExists(t, rbdconn.User(src.id)) {
 		t.Fatal("the fenced attachment's user still exists")

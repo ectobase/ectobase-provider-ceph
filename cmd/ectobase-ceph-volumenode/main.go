@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command ectobase-ceph-volumenode is the VolumeNode of one host (spec §5):
-// it stages ceph-rbd volumes as vhost-user-blk sockets served by
-// qemu-storage-daemon. Run it with systemd KillMode=process: its daemons
-// must outlive a restart of the agent, which re-adopts them.
+// it stages ceph-rbd volumes as kernel RBD (krbd) block devices (spec §11).
+// It needs root (CAP_SYS_ADMIN) to map. The mappings are the kernel's and
+// outlive the agent, which re-adopts them when it starts.
 package main
 
 import (
@@ -22,7 +22,7 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/ctlsock"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/qsdnode"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
 )
 
 func main() { os.Exit(runMain(os.Args[1:])) }
@@ -30,7 +30,7 @@ func main() { os.Exit(runMain(os.Args[1:])) }
 func runMain(args []string) int {
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumenode [--endpoint=unix:///...] [--state-dir=DIR] [--qemu-storage-daemon=PATH] [--socket-group=GROUP] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumenode [--endpoint=unix:///...] [--state-dir=DIR] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
 		return 0
 	}
 	if err != nil {
@@ -47,10 +47,10 @@ func runMain(args []string) int {
 	return 0
 }
 
-// run serves the VolumeNode until ctx ends. The daemons keep running.
+// run serves the VolumeNode until ctx ends. The mappings stay.
 func run(ctx context.Context, c *config, log *slog.Logger) error {
 	c.node.Log = log
-	n, err := qsdnode.New(c.node)
+	n, err := krbdnode.New(c.node)
 	if err != nil {
 		return err
 	}
