@@ -1,0 +1,289 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdnode
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+const (
+	active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
+	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
+)
+
+func newID(prefix string) string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+	return prefix + "-" + hex.EncodeToString(b)
+}
+
+// fakeNode is a Node on a fake kernel.
+func fakeNode(t testing.TB, dir string, k *fakeKernel) *Node {
+	t.Helper()
+	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), kernel: k})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// fakeKey is a cephx-key-shaped secret.
+func fakeKey() string {
+	b := make([]byte, 28)
+	_, _ = rand.Read(b)
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// fakeReq is a Stage request on a fake cluster.
+func fakeReq(vol, att string, epoch int64, mode corev1alpha1.GrantMode) *volumenodev1alpha1.StageRequest {
+	conn := rbdconn.Connection{Pool: "rbd", Namespace: vol, Image: "disk", MonHost: "[v2:192.0.2.1:3300,v1:192.0.2.1:6789]", FSID: "f5c7a5d6-1a7e-4b52-9a4e-2f1d7a9b0c11", Key: fakeKey()}
+	return &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto()}
+}
+
+func device(t testing.TB, resp *volumenodev1alpha1.StageResponse) string {
+	t.Helper()
+	p := resp.GetDevice().GetBlockPath()
+	if p == "" {
+		t.Fatalf("Stage returned %v, want a block_path", resp.GetDevice())
+	}
+	return p
+}
+
+func TestStageMapsOnceAndAgain(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakeNode(t, t.TempDir(), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	first, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device(t, first) != device(t, again) || k.mapCalls != 1 {
+		t.Fatalf("a repeated Stage: %s then %s, %d maps", device(t, first), device(t, again), k.mapCalls)
+	}
+	s, _ := k.spec(0)
+	if s.User != "ecto-"+req.GetAttachmentId() || s.ReadOnly || s.Conn.Namespace != req.GetVolumeId() {
+		t.Fatalf("mapped %+v", s)
+	}
+	if fi, err := os.Stat(device(t, first)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the device: %v, %v; want mode 0600", fi.Mode(), err)
+	}
+	// The mapping went away behind the node's back: the next Stage maps
+	// again.
+	if err := k.Unmap(0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Stage(t.Context(), req); err != nil || k.count() != 1 || k.mapCalls != 2 {
+		t.Fatalf("Stage after the mapping vanished: %v, %d mappings, %d maps", err, k.count(), k.mapCalls)
+	}
+}
+
+func TestStageReadOnly(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakeNode(t, t.TempDir(), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	req.ReadOnly = true
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := k.spec(0); !s.ReadOnly {
+		t.Fatal("a read-only staging was mapped read-write")
+	}
+	rw := fakeReq(req.GetVolumeId(), req.GetAttachmentId(), 1, active)
+	rw.Connection = req.GetConnection()
+	if _, err := n.Stage(t.Context(), rw); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("the same attachment read-write: %v, want CONFLICT", err)
+	}
+}
+
+func TestStageRefuses(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakeNode(t, t.TempDir(), k)
+	enc := fakeReq(newID("vol"), newID("att"), 1, active)
+	enc.Encryption = &corev1alpha1.AtRestKey{KeyId: "k"}
+	if _, err := n.Stage(t.Context(), enc); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+		t.Errorf("encryption: %v, want UNSUPPORTED", err)
+	}
+	v1 := fakeReq(newID("vol"), newID("att"), 1, active)
+	conn, _ := rbdconn.Parse(v1.GetConnection())
+	conn.MonHost = "[v1:192.0.2.1:6789]"
+	v1.Connection = conn.Proto()
+	if _, err := n.Stage(t.Context(), v1); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("a msgr1-only cluster: %v, want InvalidArgument", err)
+	}
+	k.mapErr = errENXIO
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("an image with a feature the kernel lacks: %v, want FailedPrecondition", err)
+	}
+	// The failed Stage did not tombstone the attachment.
+	k.mapErr = nil
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Errorf("Stage after a failed map: %v", err)
+	}
+}
+
+func TestRestartReadopts(t *testing.T) {
+	k := newFakeKernel(t)
+	dir := t.TempDir()
+	n := fakeNode(t, dir, k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A mapping no staging names, of another attachment.
+	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "x", Image: "disk", MonHost: "192.0.2.1"}, User: "ecto-orphan"}); err != nil {
+		t.Fatal(err)
+	}
+	n2 := fakeNode(t, dir, k)
+	again, err := n2.Stage(t.Context(), req)
+	if err != nil || device(t, again) != device(t, resp) || k.mapCalls != 2 {
+		t.Fatalf("Stage after a restart: %v, %v; %d maps", again, err, k.mapCalls)
+	}
+	if k.count() != 2 {
+		t.Fatalf("the orphan mapping was touched: %d mappings", k.count())
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, stateFile))
+	key, _ := rbdconn.Parse(req.GetConnection())
+	if strings.Contains(string(data), key.Key) {
+		t.Fatal("node.json holds the key")
+	}
+}
+
+func TestCrashBetweenMapAndRecord(t *testing.T) {
+	k := newFakeKernel(t)
+	dir := t.TempDir()
+	n := fakeNode(t, dir, k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	// The state a crash after the map, before the record, leaves: a
+	// pending staging, and its mapping.
+	bare, digest := withoutKey(req)
+	if err := n.tracker.Acquire(req.GetVolumeId(), req.GetAttachmentId(), 1, subject.Active); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.update(func() { n.stagings[req.GetAttachmentId()] = &staging{req: bare, keySHA256: digest, pending: true} }); err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := rbdconn.Parse(req.GetConnection())
+	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId())}); err != nil {
+		t.Fatal(err)
+	}
+	n2 := fakeNode(t, dir, k)
+	if _, err := n2.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if k.count() != 1 || k.mapCalls != 1 {
+		t.Fatalf("the retried Stage mapped again: %d mappings, %d maps", k.count(), k.mapCalls)
+	}
+	if n2.stagings[req.GetAttachmentId()].pending {
+		t.Fatal("the staging is still pending")
+	}
+}
+
+func TestReissuedKey(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakeNode(t, t.TempDir(), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := rbdconn.Parse(req.GetConnection())
+	conn.Key = fakeKey()
+	reissued := fakeReq(req.GetVolumeId(), req.GetAttachmentId(), 1, active)
+	reissued.Connection = conn.Proto()
+
+	// In use: the mapping keeps its key.
+	k.setOpen(0, true)
+	if _, err := n.Stage(t.Context(), reissued); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("a re-issued key while the device is open: %v, want CONFLICT", err)
+	}
+	if _, ok := k.spec(0); !ok {
+		t.Fatal("the open mapping was removed")
+	}
+	// Not in use: mapped again with the new key.
+	k.setOpen(0, false)
+	resp, err := n.Stage(t.Context(), reissued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := k.spec(0); ok || k.count() != 1 {
+		t.Fatal("the old mapping stayed")
+	}
+	if s, _ := k.spec(1); s.Conn.Key != conn.Key || device(t, resp) != k.Device(1) {
+		t.Fatalf("the new mapping: %+v, %s", s, device(t, resp))
+	}
+}
+
+func TestUnstage(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakeNode(t, t.TempDir(), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	un := &volumenodev1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}
+	k.setOpen(0, true)
+	if _, err := n.Unstage(t.Context(), un); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Unstage of an open device: %v, want Unavailable", err)
+	}
+	k.setOpen(0, false)
+	for range 2 {
+		if _, err := n.Unstage(t.Context(), un); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if k.count() != 0 {
+		t.Fatal("the mapping stayed")
+	}
+	if _, err := n.Stage(t.Context(), req); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Stage of an unstaged attachment: %v, want CONFLICT", err)
+	}
+	// A mapping of a lost state's attachment is unmapped all the same.
+	lost := newID("att")
+	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1"}, User: rbdconn.User(lost)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := n.Unstage(t.Context(), &volumenodev1alpha1.UnstageRequest{AttachmentId: lost, VolumeId: "v", Epoch: 1}); err != nil || k.count() != 0 {
+		t.Fatalf("Unstage of a lost staging: %v, %d mappings", err, k.count())
+	}
+}
+
+func TestDeviceGroup(t *testing.T) {
+	k := newFakeKernel(t)
+	gid := os.Getgid()
+	n, err := New(Options{StateDir: t.TempDir(), DeviceGroup: strconv.Itoa(gid), Log: slog.New(slog.DiscardHandler), kernel: k})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := n.Stage(t.Context(), fakeReq(newID("vol"), newID("att"), 1, active))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(device(t, resp))
+	if err != nil || fi.Mode().Perm() != 0o660 {
+		t.Fatalf("the device: %v, %v; want mode 0660", fi.Mode(), err)
+	}
+}
