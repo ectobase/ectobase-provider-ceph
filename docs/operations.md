@@ -159,61 +159,61 @@ own import's.
 ## ectobase-ceph-volumenode
 
 One per host, next to core's poollet (`--volume-node-endpoint` = this
-`--endpoint`).
+`--endpoint`). It maps each staged volume with kernel RBD (krbd), as the
+attachment's own cephx user, and hands the hypervisor the block device
+(`VolumeDevice.block_path`, `/dev/rbd<N>`).
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--endpoint` | `unix:///run/ectobase/ceph-volume-node.sock` | the VolumeNode socket, mode 0600 |
-| `--state-dir` | `/run/ectobase/ceph-volumenode` | node state (`node.json`) and stagings (`att/<attachment>/`) |
-| `--qemu-storage-daemon` | `qemu-storage-daemon` | must be built with the rbd driver |
-| `--socket-group` | none | group that may open the vhost-user-blk sockets |
-| `--start-timeout`, `--stop-timeout` | `30s`, `10s` | daemon start, and SIGTERM to SIGKILL |
+| `--state-dir` | `/run/ectobase/ceph-volumenode` | node state (`node.json`) |
+| `--device-group` | none | group that may open the staged devices (mode 0660); none: root's, 0600 |
+| `--map-timeout` | `30s` | how long a mapping may take |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 
 Requirements:
-- **Short state directory.** Each staging's socket is
-  `<state-dir>/att/<attachment>/vhost.sock`, with the state directory's
-  symlinks resolved, and unix socket paths are limited to 107 bytes. With
-  36-character attachment UIDs the state directory must be at most 55 bytes;
-  a longer path is refused per Stage with `InvalidArgument`.
-- **qemu with rbd.** Distribution qemu packages often build without rbd (in
-  nixpkgs, use `qemu_full`, or `qemu-utils` overridden with
-  `cephSupport = true`).
-- **Environment.** Daemons are started with `PATH` only: librados would let
-  `CEPH_KEYRING` or `CEPH_ARGS` override the staging's own conf. The
-  staging's conf sets `rbd_blocklist_on_break_lock = false`: the
-  attachment's key may not blocklist.
-- **Socket access.** The VolumeNode socket is 0600, whatever the umask. The
-  vhost-user-blk sockets: without `--socket-group` the state and staging
-  directories are 0700 and the sockets 0600, so the hypervisor must run as
-  the agent's user. With `--socket-group=<group>` (e.g. `kvm`) the
-  directories are 0710 and the sockets 0660 of that group; the agent must be
-  a member. The keyrings and `ceph.conf` stay 0600 either way.
-- **Not as root.** The agent and its daemons need no privilege: run the unit
-  as a dedicated user (e.g. `ectobase-volumenode`) in the hypervisor's
-  group, with `--socket-group` set to that group, and give it
-  `/run/ectobase` (`RuntimeDirectory=`); the example unit shows how.
-- **systemd: `KillMode=process`.** The daemons run in their own process
-  groups and must survive a restart of the agent, which re-adopts them from
-  their pidfiles. With systemd's default `KillMode=control-group`, stopping
-  the unit kills every staged volume's daemon. The example unit is
-  [deploy/systemd/ectobase-ceph-volumenode.service](../deploy/systemd/ectobase-ceph-volumenode.service).
-- **Reboot.** The state directory is on `/run`, a tmpfs: a reboot clears the
-  node's tombstones, active epochs and released stagings together with the
-  daemons, which die with the host. The central tier keeps its fencing.
-  Until a reboot, released stagings and tombstones grow by one small entry
-  per attachment staged.
+- **root and the `rbd` module.** Mapping needs `CAP_SYS_ADMIN`; load `rbd`
+  at boot (the example unit's `ExecStartPre`). The agent parses nothing a
+  guest sends.
+- **msgr2.** The kernel client speaks msgr2 (`ms_mode=prefer-crc`) to the
+  monitors' v2 addresses of the connection's `mon_host`; a cluster with
+  v1-only monitors is refused per Stage with `InvalidArgument`.
+- **Image features.** rbdruntime creates images with `layering`,
+  `exclusive-lock`, `object-map`, `fast-diff` and `deep-flatten`, all of
+  which krbd maps. An image with a feature the kernel lacks (journaling)
+  is refused per Stage with `FAILED_PRECONDITION`.
+- **One kernel client per attachment** (`noshare`): a Fence of one
+  attachment's user never cuts off another's I/O.
+- **The key** reaches the kernel through the agent's process keyring (a
+  `ceph` key named in the mapping's options), and is invalidated once
+  mapped: no file, command line or `config_info` holds it.
+- **Device access.** The hypervisor opens `/dev/rbd<N>`: as root, or in
+  `--device-group`.
+- **Reboot.** The state directory is on `/run`, a tmpfs: a reboot clears
+  the node's tombstones, active epochs and released stagings together with
+  the mappings. The central tier keeps its fencing.
 
-Restart: a restarted agent re-adopts each served staging's daemon (its pid's
-command line must name the socket, and its executable the configured
-`qemu-storage-daemon` by base name). A staging persisted as pending, whose
-daemon had not yet served its socket, is not adopted: the next Stage
-restarts it, an Unstage removes it. Orphan directories without a staging
-are logged and left alone until an Unstage for them. A repeated Stage
-identical but for its key (a re-Publish after Fence and Unfence issues a new
-one) restarts the daemon with the new key, once a probe daemon
-(`probe.sock` in the staging's directory) opened the volume with it; a key
-the probe fails with is `CONFLICT`, and the running daemon keeps its key.
+Restart: a restarted agent re-adopts each staging's mapping, found in
+sysfs by pool, namespace, image and the client name of its `config_info`
+(`ecto-<attachment>`). A staging persisted as pending, whose mapping may or
+may not exist, is completed by the next Stage (adopting the mapping) and
+removed by an Unstage. A mapping without a staging is logged and left
+alone until an Unstage for its attachment. A repeated Stage identical but
+for its key (a re-Publish after Fence and Unfence issues a new one) maps
+the volume again with the new key when the device is not open, and is
+`CONFLICT` while it is: a kernel client's key cannot change.
+
+Unstage unmaps without force: a device still open (the hypervisor has not
+let go yet) is `Unavailable`, and the poollet retries. udev opens a new
+device for a moment to probe it; the agent retries `EBUSY` for 3 s.
+
+Locks: two hosts of a live migration hand the image's exclusive lock over
+on request (verified: about 70 ms). The attachment's caps (`mon 'allow r'`)
+cannot blocklist, so a client that finds a dead owner's lock (its host
+lost, its watch expired) fails its I/O with `EACCES` (an I/O error to the
+guest, not a hang) until the provider's Fence blocklists the owner and
+breaks its lock; then I/O goes on at once. Core fences a lost host's epoch
+before the next epoch runs.
 
 ## Fencing
 
@@ -247,7 +247,7 @@ blocklist expiry (below), then waits for the OSD map.
 at the host's storage addresses is cut off, whatever it holds: also one
 with no monitor session, watch or lock at the time (a partitioned client,
 which can come back with tickets that still work), and every other
-volume's daemons on that host. The provider defends itself against a wrong
+volume's kernel clients on that host. The provider defends itself against a wrong
 address list (a compromised or misconfigured poollet writes its own Host's
 addresses); it skips, with an error in its log (`not blocklisting a lost
 host's address`), and fences the rest:
@@ -287,7 +287,7 @@ Fence. It keeps its open OSD connections, and can open new ones while its
 tickets last; it can renew none. `--fence-blocklists-hosts` blocklists the
 whole IP of every address Fence blocklists (never the provider host's or a
 Ceph daemon's), for every reason: every Ceph client on that host is cut
-off, the other volumes' daemons there too. Otherwise fence the host at the
+off, the other volumes' kernel clients there too. Otherwise fence the host at the
 network.
 
 **Monitors.** Revocation reads the sessions of the monitors in quorum

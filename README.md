@@ -6,9 +6,9 @@ Ceph RBD storage for [ectobase](../ectobase):
   imports them from an [OCI disk artifact](../ectobase/docs/oci-disk-artifact.md)
   (raw or qcow2, optionally gzip or zstd), expands, deletes, publishes a cephx
   user per attachment, promotes and fences.
-- **`pkg/qsdnode`**, an ERI **VolumeNode**: stages a published volume on a host
-  as a vhost-user-blk socket served by `qemu-storage-daemon` over librbd, for
-  cloud-hypervisor.
+- **`pkg/krbdnode`**, an ERI **VolumeNode**: stages a published volume on a host
+  as a kernel RBD (krbd) block device, `/dev/rbd<N>`, mapped as the
+  attachment's own cephx user, for cloud-hypervisor (`block_path`).
 - **`cmd/ectobase-ceph-volumepoollet`**: core's volumepoollet with the
   rbdruntime in-process. **`cmd/ectobase-ceph-volumenode`**: the host agent;
   point core's poollet `--volume-node-endpoint` at it.
@@ -33,9 +33,9 @@ Both pass core's ERI conformance suites against a real Ceph cluster.
 
 ## Security
 
-A tenant's attachment key reaches a host's `qemu-storage-daemon`; a
-compromised host, or a guest that breaks out of the daemon, has it. So the
-key is scoped to one image:
+A tenant's attachment key reaches a host's kernel: the staging's krbd
+client keeps it, so a compromised host has it. So the key is scoped to one
+image:
 
 ```
 mon 'allow r'
@@ -51,11 +51,10 @@ osd 'allow pool=<pool> namespace="" object_prefix rbd_info class rbd metadata_li
 watches its image; it cannot create images, raw objects of other names,
 reach the record, another volume, or any monitor command that changes the
 cluster (no `osd blocklist`: `profile rbd` would let it blocklist any
-address, `IP:0/0` too). The staging's `ceph.conf` sets
-`rbd_blocklist_on_break_lock = false`: two daemons of a migration hand the
-image's exclusive lock over on request, and a dead owner's lock is broken
-once its watch timed out (30 s) without blocklisting it; the provider's
-Fence blocklists.
+address, `IP:0/0` too). Two kernel clients of a migration hand the image's
+exclusive lock over on request; a client that finds a dead owner's lock
+cannot blocklist it (`EACCES`: its I/O fails until the provider's Fence
+blocklists the owner and breaks the lock).
 
 What the caps cannot refuse, and what bounds it:
 - **Snapshots.** The monitors allow unmanaged-snap operations to any client
@@ -112,7 +111,7 @@ in `host_addresses`): Fence also blocklists each address (`ceph osd
 blocklist range add`, as a `/32` or `/128`), so every Ceph client at the
 host's storage addresses is cut off, also one with no monitor session,
 watch or lock at the time (a partitioned client whose tickets still work),
-and the other volumes' daemons there. Only single addresses are fenced: a
+and the other volumes' kernel clients there. Only single addresses are fenced: a
 plain IP, or a `/32` or `/128`; a wider range, an address outside
 `--storage-cidr` (when set), any address of the provider's host (every
 interface) and any address of a monitor, mgr or OSD (`mon dump`, `mgr
@@ -195,6 +194,7 @@ make binaries    # both binaries into bin/
 make lint        # golangci-lint
 make image       # build the Ceph test image with Nix and load it into Docker
 make test        # loads the image, then runs every test against real Ceph
+make test-vm     # the krbd tests, as root in NixOS VMs (needs /dev/kvm only)
 ```
 
 Or from outside the shell: `nix develop -c make test`.
@@ -238,12 +238,23 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   shim, `testdata/bindaddr.c`, built with the dev shell's C compiler:
   librados has no option for its source address. The ranges the tests
   blocklist are removed when they end.
-- `internal/vhostblk` is a minimal vhost-user-blk frontend that reads and
-  writes a staged volume like a hypervisor.
-- `pkg/rbdruntime` and `pkg/qsdnode` run core's conformance suites
-  (`TestConformance`); `test/endtoend` imports a qcow2+zstd disk, publishes,
-  stages and reads it through vhost-user-blk, and runs a volume across two
-  hosts (migration, Promote, Fence, a re-stage).
+- krbd needs root and the `rbd` module, so the tests that map run in
+  NixOS VM tests (`nix/vmtest`, `make test-vm`): a Ceph node runs the test
+  container's bootstrap script as a service, a host node runs the Go test
+  binaries the dev shell built, as root (the VMs share the host's
+  `/nix/store`; `/dev/kvm` is all the host needs, no root). They point
+  `internal/cephtest` at the VM cluster (`ECTOBASE_CEPH_TEST_CONF`,
+  `ECTOBASE_CEPH_TEST_KEYRING`) instead of a container. `make test` runs
+  everything else and skips them. `nix/vmtest/krbd-facts.py`
+  (`vm-krbd-facts`) logs the krbd facts the node relies on.
+- `internal/blockio` reads and writes a staged device with `O_DIRECT`, as a
+  hypervisor does, past the page cache.
+- `pkg/rbdruntime` and `pkg/krbdnode` run core's conformance suites
+  (`TestConformance`; krbdnode's also on a fake kernel,
+  `TestConformanceFake`, in `make test`); `test/endtoend` imports a
+  qcow2+zstd disk, publishes, stages and reads it through krbd, and runs a
+  volume across two nodes (migration, the lock handover, Promote, Fence,
+  a re-stage).
 - A whole `make test` takes a few minutes.
 - A Ceph version bump in nixpkgs changes the image tag: update
   `CEPH_TEST_IMAGE` in the Makefile and `cephtest.DefaultImage`, and the
@@ -260,9 +271,14 @@ Fencing and egress.
 
 - No encryption, no QoS (QoS design: spec §7, client-side librbd
   `rbd_qos_*` settings), no snapshots or clones, no image cache across volumes.
-- A read-only attachment cannot be staged: qemu's rbd driver always opens
-  images read-write, so `qsdnode` answers `UNSUPPORTED`. Core never stages
-  read-only.
+- The VolumeNode needs root and the `rbd` module: krbd, unlike the earlier
+  qemu-storage-daemon node, cannot run unprivileged.
+- A client that meets a dead owner's lock fails its I/O (`EACCES`) until
+  the provider's Fence breaks the lock; core fences before the next epoch
+  runs.
+- Live migration of a staged volume needs a hypervisor that drains
+  in-flight requests before the switchover (cloud-hypervisor's virtio-blk
+  does); the earlier qemu-storage-daemon vhost-user-blk node lost them.
 - A qcow2 import needs scratch space in `--state-dir`: at most
   `size + size/16 + 64 MiB` per running import.
 - A Manual or Migration Fence cannot see a client of the fenced user that
@@ -300,7 +316,8 @@ Fencing and egress.
 - Record updates are serialized per volume by its `cls_lock`.
 - The volume node's tombstones and active epochs reset on a host reboot
   (its state is on `/run`); until then they are never pruned.
-- Without `--socket-group` the hypervisor must run as the volume node's user.
+- Without `--device-group` the hypervisor must run as root (the staged
+  devices are root's, mode 0600).
 - Container images of the binaries are not built yet: a pure Nix flake cannot
   build modules that `replace` sibling checkouts. They follow once core is
   published. The Ceph test image will be published to GHCR from CI once the
