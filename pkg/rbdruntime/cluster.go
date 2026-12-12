@@ -23,8 +23,10 @@ import (
 const (
 	// ImageName is every volume's image, in the volume's namespace.
 	ImageName = "disk"
-	// imageFeatures are the features of every volume's image (spec §3).
-	imageFeatures = rbd.FeatureLayering | rbd.FeatureExclusiveLock | rbd.FeatureObjectMap | rbd.FeatureFastDiff
+	// imageFeatures are the features of every volume's image (spec §3,
+	// §11): all of them krbd maps (0x3d); never journaling, which it
+	// cannot.
+	imageFeatures = rbd.FeatureLayering | rbd.FeatureExclusiveLock | rbd.FeatureObjectMap | rbd.FeatureFastDiff | rbd.FeatureDeepFlatten
 )
 
 func (c *cluster) namespaceExists(ns string) (bool, error) {
