@@ -3,7 +3,9 @@
 
 // Package endtoend checks the provider's whole path over ERI: a volume is
 // imported from a qcow2+zstd OCI disk, published, staged on a host and read
-// through vhost-user-blk as cloud-hypervisor would read it.
+// as a krbd block device, as cloud-hypervisor would read it. The tests map
+// with the kernel: they run as root in the NixOS VM tests (make test-vm),
+// and skip elsewhere.
 package endtoend
 
 import (
@@ -21,11 +23,11 @@ import (
 	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/blockio"
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
-	"github.com/ectobase/ectobase-provider-ceph/internal/vhostblk"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/qsdnode"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
@@ -33,7 +35,15 @@ var registry *ocitest.Registry
 
 func TestMain(m *testing.M) { os.Exit(runTests(m)) }
 
+// krbdEnv, set to 1 by the NixOS VM test, runs the tests: they map with
+// the kernel, as root.
+const krbdEnv = "ECTOBASE_KRBD_TEST"
+
 func runTests(m *testing.M) int {
+	if os.Getenv(krbdEnv) != "1" {
+		fmt.Println("endtoend: krbd needs root and the rbd module: run in the NixOS VM tests (make test-vm); skipping")
+		return 0
+	}
 	r, err := ocitest.Start(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -73,7 +83,7 @@ func TestImportPublishStageRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
-	node, err := qsdnode.New(qsdnode.Options{StateDir: stateDir, Log: slog.New(slog.DiscardHandler)})
+	node, err := krbdnode.New(krbdnode.Options{StateDir: stateDir, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,14 +137,15 @@ func TestImportPublishStageRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Read the disk as the hypervisor would.
-	client, err := vhostblk.Dial(st.GetDevice().GetVhostUserBlkSocket(), 30*time.Second)
+	// Read the disk as the hypervisor would, past the page cache.
+	client, err := blockio.Open(st.GetDevice().GetBlockPath(), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := make([]byte, 0, len(raw))
-	for off := 0; off < len(raw); {
-		chunk := make([]byte, min(1<<20, len(raw)-off))
+	size := (len(raw) + blockio.Align - 1) / blockio.Align * blockio.Align
+	got := make([]byte, 0, size)
+	for off := 0; off < size; {
+		chunk := make([]byte, min(1<<20, size-off))
 		if _, err := client.ReadAt(chunk, int64(off)); err != nil {
 			t.Fatalf("reading at %d: %v", off, err)
 		}
@@ -142,7 +153,7 @@ func TestImportPublishStageRead(t *testing.T) {
 		off += len(chunk)
 	}
 	_ = client.Close()
-	if !bytes.Equal(got, raw) {
+	if !bytes.Equal(got[:len(raw)], raw) {
 		t.Fatal("the staged volume serves other bytes than the imported disk")
 	}
 

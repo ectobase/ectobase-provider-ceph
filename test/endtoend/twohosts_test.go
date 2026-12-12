@@ -15,11 +15,11 @@ import (
 	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/blockio"
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
-	"github.com/ectobase/ectobase-provider-ceph/internal/vhostblk"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/qsdnode"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
@@ -42,22 +42,22 @@ func newHost(t *testing.T, name string) *host {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	node, err := qsdnode.New(qsdnode.Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
+	node, err := krbdnode.New(krbdnode.Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &host{name: name, vn: volumenodev1alpha1.NewVolumeNodeClient(eritest.Serve(t, node.Register))}
 }
 
-// attachment is a published and staged attachment, with a frontend on its
-// socket.
+// attachment is a published and staged attachment, with its block device
+// open.
 type attachment struct {
 	id    string
 	vol   string
 	epoch int64
 	host  *host
 	conn  *corev1alpha1.VolumeConnection
-	disk  *vhostblk.Client
+	disk  *blockio.Device
 }
 
 func (a *attachment) write(t *testing.T, what string, b []byte, off int64) {
@@ -124,7 +124,7 @@ func TestTwoHostsMigrateAndRecover(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Stage on %s at epoch %d: %v", h.name, epoch, err)
 		}
-		if a.disk, err = vhostblk.Dial(st.GetDevice().GetVhostUserBlkSocket(), 60*time.Second); err != nil {
+		if a.disk, err = blockio.Open(st.GetDevice().GetBlockPath(), false); err != nil {
 			t.Fatal(err)
 		}
 		return a
@@ -187,7 +187,7 @@ func TestTwoHostsMigrateAndRecover(t *testing.T) {
 	back.read(t, "the target alone", 0, block(6))
 }
 
-// unstage closes the frontend and unstages the attachment; again, it does
+// unstage closes the device and unstages the attachment; again, it does
 // nothing.
 func (a *attachment) unstage(t *testing.T) {
 	t.Helper()

@@ -61,5 +61,6 @@ test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, 
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/cephtest.test ./internal/cephtest
 	echo 'TestCreateAndRemoveImage|TestVolumesAndUsers|TestReadOnlyUser' > $(VMTEST_BIN)/cephtest.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdnode.test ./pkg/krbdnode
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	cd $(VMTEST_BIN) && ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' \
 		"$$(nix build --no-link --print-out-paths .#checks.$$(nix eval --raw --impure --expr builtins.currentSystem).vm-krbd.driver)/bin/nixos-test-driver"
