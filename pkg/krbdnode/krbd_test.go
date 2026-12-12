@@ -1,0 +1,331 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdnode
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log/slog"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/ceph/go-ceph/rbd"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/conformance"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/blockio"
+	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
+	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
+)
+
+// krbdEnv, set to 1 by the NixOS VM test (nix/vmtest/gotests.py), runs the
+// tests that map with the real kernel, as root, against the VM cluster
+// (cephtest.ConfEnv).
+const krbdEnv = "ECTOBASE_KRBD_TEST"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(krbdEnv) == "1" {
+		os.Exit(cephtest.Run(m))
+	}
+	os.Exit(m.Run())
+}
+
+func requireKrbd(t testing.TB) {
+	t.Helper()
+	if os.Getenv(krbdEnv) != "1" {
+		t.Skip("krbd needs root and the rbd module: run in the NixOS VM tests (make test-vm)")
+	}
+}
+
+// newNode is a Node on the real kernel, its state in a fresh directory.
+func newNode(t testing.TB) (*Node, string) {
+	t.Helper()
+	dir := t.TempDir()
+	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n, dir
+}
+
+// newVolume creates a 16 MiB test volume holding data at its start.
+func newVolume(t testing.TB, data []byte) string {
+	t.Helper()
+	c := cephtest.Shared(t)
+	vol := newID("vol")
+	c.NewVolume(t, vol, 16<<20)
+	if data != nil {
+		c.WriteImage(t, vol, data)
+	}
+	return vol
+}
+
+// stageReq is a Stage request for attachment att of vol, with a fresh user.
+func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.GrantMode, readOnly bool) *volumenodev1alpha1.StageRequest {
+	t.Helper()
+	c := cephtest.Shared(t)
+	var key string
+	if readOnly {
+		key = c.NewReadOnlyUser(t, rbdconn.User(att), vol)
+	} else {
+		key = c.NewUser(t, rbdconn.User(att), vol)
+	}
+	conn := rbdconn.Connection{Pool: c.Pool, Namespace: vol, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, Key: key}
+	return &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto(), ReadOnly: readOnly}
+}
+
+// unstageLater unstages req's attachment when the test ends, before its
+// user and volume are removed.
+func unstageLater(t testing.TB, n *Node, req *volumenodev1alpha1.StageRequest) {
+	t.Cleanup(func() {
+		_, err := n.Unstage(context.Background(), &volumenodev1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: req.GetEpoch()})
+		if err != nil {
+			t.Errorf("unstaging %s: %v", req.GetAttachmentId(), err)
+		}
+	})
+}
+
+func openDev(t testing.TB, path string, readOnly bool) *blockio.Device {
+	t.Helper()
+	d, err := blockio.Open(path, readOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return d
+}
+
+func pattern(seed byte) []byte {
+	return bytes.Repeat([]byte{seed, 'e', 'c', 't', 'o'}, 64<<10/5+1)[:64<<10]
+}
+
+func TestKrbdStage(t *testing.T) {
+	requireKrbd(t)
+	n, _ := newNode(t)
+	vol := newVolume(t, pattern(1))
+	req := stageReq(t, vol, newID("att"), 1, active, false)
+	unstageLater(t, n, req)
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := device(t, resp)
+	if !strings.HasPrefix(path, "/dev/rbd") {
+		t.Fatalf("device %s", path)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the device: %v, %v; want mode 0600", fi.Mode(), err)
+	}
+	d := openDev(t, path, false)
+	got := make([]byte, 64<<10)
+	if _, err := d.ReadAt(got, 0); err != nil || !bytes.Equal(got, pattern(1)) {
+		t.Fatalf("reading the volume through %s: %v", path, err)
+	}
+	if _, err := d.WriteAt(pattern(2), 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ReadAt(got, 1<<20); err != nil || !bytes.Equal(got, pattern(2)) {
+		t.Fatalf("reading back: %v", err)
+	}
+	// The key is in no keyring and in no sysfs file.
+	keys, _ := os.ReadFile("/proc/keys")
+	if strings.Contains(string(keys), "ectobase:") {
+		t.Fatalf("a key stayed in a keyring:\n%s", keys)
+	}
+	conn, _ := rbdconn.Parse(req.GetConnection())
+	m, ok, err := n.findUser(req.GetAttachmentId())
+	if err != nil || !ok {
+		t.Fatalf("the mapping: %v, %v", ok, err)
+	}
+	config, _ := os.ReadFile("/sys/bus/rbd/devices/" + strconv.Itoa(m.ID) + "/config_info")
+	if strings.Contains(string(config), conn.Key) || !strings.Contains(string(config), "noshare") {
+		t.Fatalf("config_info: %s", config)
+	}
+}
+
+func TestKrbdReadOnly(t *testing.T) {
+	requireKrbd(t)
+	n, _ := newNode(t)
+	vol := newVolume(t, pattern(3))
+	req := stageReq(t, vol, newID("att"), 1, active, true)
+	unstageLater(t, n, req)
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 64<<10)
+	if _, err := openDev(t, device(t, resp), true).ReadAt(got, 0); err != nil || !bytes.Equal(got, pattern(3)) {
+		t.Fatalf("reading a read-only staging: %v", err)
+	}
+	// The kernel opens it for writing, and refuses the write.
+	if _, err := openDev(t, device(t, resp), false).WriteAt(pattern(4), 0); !errors.Is(err, syscall.EPERM) {
+		t.Fatalf("writing to a read-only staging: %v, want EPERM", err)
+	}
+	// A read-write staging with a read-only key fails to map.
+	rw := stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
+	c := cephtest.Shared(t)
+	conn, _ := rbdconn.Parse(rw.GetConnection())
+	conn.Key = c.NewReadOnlyUser(t, rbdconn.User(rw.GetAttachmentId())+"x", rw.GetVolumeId())
+	rw.Connection = conn.Proto()
+	if _, err := n.Stage(t.Context(), rw); status.Code(err) != codes.Unavailable {
+		t.Fatalf("a read-write staging with a wrong key: %v, want Unavailable", err)
+	}
+}
+
+func TestKrbdUnstageOfAnOpenDevice(t *testing.T) {
+	requireKrbd(t)
+	n, _ := newNode(t)
+	req := stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := blockio.Open(device(t, resp), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	un := &volumenodev1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}
+	if _, err := n.Unstage(t.Context(), un); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Unstage of an open device: %v, want Unavailable", err)
+	}
+	_ = d.Close()
+	if _, err := n.Unstage(t.Context(), un); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := n.findUser(req.GetAttachmentId()); ok {
+		t.Fatal("the mapping stayed")
+	}
+}
+
+func TestKrbdRestartReadopts(t *testing.T) {
+	requireKrbd(t)
+	n, dir := newNode(t)
+	req := stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
+	unstageLater(t, n, req)
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := n2.Stage(t.Context(), req)
+	if err != nil || device(t, again) != device(t, resp) {
+		t.Fatalf("Stage after a restart: %v, %v; want %s", again, err, device(t, resp))
+	}
+	ms, _ := n2.k.Mappings()
+	count := 0
+	for _, m := range ms {
+		if m.User == rbdconn.User(req.GetAttachmentId()) {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("%d mappings of the attachment", count)
+	}
+}
+
+func TestKrbdUnsupportedFeature(t *testing.T) {
+	requireKrbd(t)
+	c := cephtest.Shared(t)
+	vol := newVolume(t, nil)
+	// A second image in the volume's namespace, with journaling, named as
+	// the attachment's caps allow: the volume's image is replaced.
+	conn := c.Admin(t)
+	ioctx, err := conn.OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	ioctx.SetNamespace(vol)
+	if err := rbd.RemoveImage(ioctx, cephtest.Image); err != nil {
+		t.Fatal(err)
+	}
+	opts := rbd.NewRbdImageOptions()
+	defer opts.Destroy()
+	if err := opts.SetUint64(rbd.ImageOptionFeatures, rbd.FeatureLayering|rbd.FeatureExclusiveLock|rbd.FeatureJournaling); err != nil {
+		t.Fatal(err)
+	}
+	if err := rbd.CreateImage(ioctx, cephtest.Image, 16<<20, opts); err != nil {
+		t.Fatal(err)
+	}
+	n, _ := newNode(t)
+	req := stageReq(t, vol, newID("att"), 1, active, false)
+	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Stage of a journaling image: %v, want FailedPrecondition", err)
+	}
+}
+
+func TestKrbdFenceCutsOffTheClient(t *testing.T) {
+	requireKrbd(t)
+	c := cephtest.Shared(t)
+	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rt.Close)
+	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
+	ctx := t.Context()
+	vol, att := newID("vol"), newID("att")
+	if _, err := vr.CreateVolume(ctx, &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: vol, SizeBytes: 16 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
+	})
+	pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
+	})
+	n, _ := newNode(t)
+	req := &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Connection: pub.GetConnection()}
+	unstageLater(t, n, req)
+	resp, err := n.Stage(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := openDev(t, device(t, resp), false)
+	if _, err := d.WriteAt(pattern(4), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vr.Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 1, Reason: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.WriteAt(pattern(5), 0); err == nil {
+		t.Fatal("the fenced kernel client still writes")
+	}
+}
+
+func TestConformance(t *testing.T) {
+	requireKrbd(t)
+	c := cephtest.Shared(t)
+	n, _ := newNode(t)
+	var made sync.Map
+	conformance.VolumeNode(t, conformance.VolumeNodeFixture{
+		Dial: eritest.Dialer(eritest.Serve(t, n.Register)),
+		NewConnection: func(t *testing.T, volumeID, attachmentID string) *corev1alpha1.VolumeConnection {
+			if _, loaded := made.LoadOrStore(volumeID, true); !loaded {
+				c.NewVolume(t, volumeID, 16<<20)
+			}
+			key := c.NewUser(t, rbdconn.User(attachmentID), volumeID)
+			return rbdconn.Connection{Pool: c.Pool, Namespace: volumeID, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, Key: key}.Proto()
+		},
+	})
+}
