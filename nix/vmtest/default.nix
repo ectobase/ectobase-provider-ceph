@@ -1,0 +1,63 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The NixOS VM test harness: a single-node Ceph cluster ("ceph", the test
+# container's bootstrap script as a service) and host nodes on one VLAN,
+# for the tests that need root and krbd. The developer's host needs
+# /dev/kvm only: the VMs run as the user's processes.
+#
+# mkTest { name; hosts ? [ "hostA" ]; testScript; } returns
+# pkgs.testers.runNixOSTest's result. `make test-vm` runs its `.driver`
+# outside the Nix sandbox: the VMs then see the host's whole /nix/store,
+# so the Go test binaries the dev shell builds (and the dev shell's tools,
+# by PATH) run in them; copy_from_host hands the binaries over.
+#
+# The script's prelude (prelude.py) defines ceph_ready() and helpers.
+# ectobase-provider-cloud-hypervisor keeps a copy of this harness, with its
+# own host additions (nix/vmtest there): a flake cannot take a sibling
+# checkout as an input.
+{ pkgs }:
+let
+  lib = pkgs.lib;
+  cephBootstrap = pkgs.writeShellApplication {
+    name = "ceph-test-bootstrap";
+    runtimeInputs = with pkgs; [ ceph coreutils gnugrep ];
+    text = builtins.readFile ../../hack/ceph-test/ceph-test-bootstrap.sh;
+  };
+  common = {
+    networking.firewall.enable = false;
+    virtualisation.cores = 2;
+    documentation.enable = false;
+  };
+  cephNode = { config, ... }: common // {
+    virtualisation.memorySize = 3072;
+    virtualisation.diskSize = 8192;
+    environment.systemPackages = [ pkgs.ceph ];
+    systemd.services.ceph-test = {
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      environment = {
+        MON_IP = config.networking.primaryIPAddress;
+        CEPH_OUT = "/var/lib/ceph-test";
+        CEPH_DATA = "/var/lib/ceph";
+        OSD_SIZE_BYTES = toString (6 * 1024 * 1024 * 1024);
+      };
+      serviceConfig.ExecStart = "${cephBootstrap}/bin/ceph-test-bootstrap";
+    };
+  };
+  hostNode = { ... }: common // {
+    virtualisation.memorySize = 2048;
+    virtualisation.diskSize = 2048;
+    boot.kernelModules = [ "rbd" ];
+    environment.systemPackages = with pkgs; [ ceph keyutils util-linux jq strace ];
+  };
+in
+{
+  mkTest = { name, hosts ? [ "hostA" ], testScript }:
+    pkgs.testers.runNixOSTest {
+      inherit name;
+      nodes = { ceph = cephNode; } // lib.genAttrs hosts (_: hostNode);
+      testScript = builtins.readFile ./prelude.py + "\n" + testScript;
+    };
+}

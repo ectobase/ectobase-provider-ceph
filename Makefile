@@ -49,3 +49,16 @@ image: ## Build the Ceph test image with Nix and load it into Docker
 .PHONY: test
 test: image ## Run every test (needs Docker; the Ceph tests start the test image)
 	ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) $(GO) test -tags $(GOTAGS) -timeout $(TEST_TIMEOUT) ./... $(testargs)
+
+# The NixOS VM tests: the test binaries are built here, in the dev shell,
+# and run as root in VMs (nix/vmtest) that share this host's /nix/store.
+VMTEST_BIN ?= $(CURDIR)/bin/vmtest
+VMTEST_RUN ?=
+
+.PHONY: test-vm
+test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/cephtest.test ./internal/cephtest
+	echo 'TestCreateAndRemoveImage|TestVolumesAndUsers|TestReadOnlyUser' > $(VMTEST_BIN)/cephtest.test.run
+	cd $(VMTEST_BIN) && ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' \
+		"$$(nix build --no-link --print-out-paths .#checks.$$(nix eval --raw --impure --expr builtins.currentSystem).vm-krbd.driver)/bin/nixos-test-driver"

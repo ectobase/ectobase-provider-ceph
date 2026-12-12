@@ -211,3 +211,37 @@ func TestReapOrphans(t *testing.T) {
 		t.Fatal("ReapOrphans removed the live test process's cluster")
 	}
 }
+
+// TestReadOnlyUser: a user made by NewReadOnlyUser reads its namespace's
+// image and cannot write it.
+func TestReadOnlyUser(t *testing.T) {
+	c := cephtest.Shared(t)
+	c.NewVolume(t, "cephtest-ro", 16<<20)
+	want := bytes.Repeat([]byte{0xcd}, 4096)
+	c.WriteImage(t, "cephtest-ro", want)
+	key := c.NewReadOnlyUser(t, "ecto-cephtest-ro", "cephtest-ro")
+	conn, err := c.ConnectAs("ecto-cephtest-ro", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Shutdown()
+	ioctx, err := conn.OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	ioctx.SetNamespace("cephtest-ro")
+	img, err := rbd.OpenImageReadOnly(ioctx, cephtest.Image, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatalf("opening read-only: %v", err)
+	}
+	got := make([]byte, len(want))
+	_, err = img.ReadAt(got, 0)
+	_ = img.Close()
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("reading: %v", err)
+	}
+	if err := ioctx.WriteFull("rbd_data."+c.ImageID(t, "cephtest-ro")+".0000000000000000", want); err == nil {
+		t.Fatal("a read-only user wrote a data object")
+	}
+}

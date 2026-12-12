@@ -1,0 +1,28 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Go tests that need krbd and root (make test-vm), run as root on
+# hostA against the VM cluster. make test-vm builds the test binaries into
+# $ECTOBASE_VMTEST_BIN and passes the dev shell's PATH as
+# $ECTOBASE_VMTEST_PATH (the registry and qemu-img of the end-to-end tests).
+import os
+
+ceph_ready([hostA])
+bindir = os.environ["ECTOBASE_VMTEST_BIN"]
+path = os.environ.get("ECTOBASE_VMTEST_PATH", "")
+run = os.environ.get("ECTOBASE_VMTEST_RUN", "")
+env = ("ECTOBASE_KRBD_TEST=1 ECTOBASE_CEPH_TEST_CONF=/etc/ceph/ceph.conf "
+       f"ECTOBASE_CEPH_TEST_KEYRING=/etc/ceph/ceph.client.admin.keyring PATH={path}:$PATH")
+failed = []
+for test in sorted(os.listdir(bindir)):
+    if not test.endswith(".test"):
+        continue
+    hostA.copy_from_host(f"{bindir}/{test}", f"/root/{test}")
+    # <test>.run, next to a binary, limits it to the tests it names.
+    only = open(f"{bindir}/{test}.run").read().strip() if os.path.exists(f"{bindir}/{test}.run") else run
+    args = "-test.v -test.count=1 -test.timeout=20m" + (f" -test.run '{only}'" if only else "")
+    status, out = hostA.execute(f"cd /tmp && {env} /root/{test} {args} 2>&1", timeout=1500)
+    hostA.log(f"=== {test} (exit {status}) ===\n{out}")
+    if status != 0:
+        failed.append(test)
+assert not failed, f"failed: {failed}"

@@ -37,6 +37,12 @@ const (
 	DefaultImage = "localhost/ectobase/ceph-test:20.2.4"
 	// ImageEnv overrides DefaultImage, e.g. with an image CI publishes.
 	ImageEnv = "ECTOBASE_CEPH_TEST_IMAGE"
+	// ConfEnv and KeyringEnv name a running cluster's client conf and
+	// admin keyring: set (as the NixOS VM tests do), StartWith uses that
+	// cluster and starts no container. StopMon and Container need a
+	// container.
+	ConfEnv    = "ECTOBASE_CEPH_TEST_CONF"
+	KeyringEnv = "ECTOBASE_CEPH_TEST_KEYRING"
 	// Pool is the pool the container creates, with the rbd application.
 	Pool = "rbd"
 
@@ -104,6 +110,9 @@ func Start(ctx context.Context) (*Cluster, error) { return StartWith(ctx, Option
 
 // StartWith starts a cluster as o says and waits until it is healthy.
 func StartWith(ctx context.Context, o Options) (*Cluster, error) {
+	if conf := os.Getenv(ConfEnv); conf != "" {
+		return external(ctx, conf, os.Getenv(KeyringEnv))
+	}
 	if _, err := exec.LookPath("docker"); err != nil {
 		return nil, fmt.Errorf("cephtest: docker is required: %w", err)
 	}
@@ -276,6 +285,9 @@ func (c *Cluster) Admin(t testing.TB) *rados.Conn {
 
 // Stop removes the container and its files.
 func (c *Cluster) Stop() {
+	if c.container == "" {
+		return // an external cluster: not ours to stop
+	}
 	// -v: `docker rm -f` does not remove the anonymous /var/lib/ceph volume
 	// the way `--rm` does on a normal exit.
 	_ = exec.Command("docker", "rm", "-f", "-v", c.container).Run()
@@ -341,4 +353,21 @@ func ReapOrphans() {
 	for _, d := range testreap.OrphanedDirs("cephtest") {
 		_ = os.RemoveAll(d)
 	}
+}
+
+// external is the running cluster of conf and keyring (ConfEnv).
+func external(ctx context.Context, conf, keyring string) (*Cluster, error) {
+	if keyring == "" {
+		return nil, fmt.Errorf("cephtest: %s is set, %s is not", ConfEnv, KeyringEnv)
+	}
+	c := &Cluster{ConfPath: conf, KeyringPath: keyring, Pool: Pool}
+	if err := c.readConf(); err != nil {
+		return nil, err
+	}
+	conn, err := c.Connect()
+	if err != nil {
+		return nil, fmt.Errorf("cephtest: the cluster of %s: %w", conf, err)
+	}
+	conn.Shutdown()
+	return c, ctx.Err()
 }

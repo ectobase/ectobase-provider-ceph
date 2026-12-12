@@ -35,7 +35,8 @@ func (c *Cluster) NewVolume(t testing.TB, ns string, size int64) {
 	ioctx.SetNamespace(ns)
 	opts := rbd.NewRbdImageOptions()
 	defer opts.Destroy()
-	features := rbd.FeatureLayering | rbd.FeatureExclusiveLock | rbd.FeatureObjectMap | rbd.FeatureFastDiff
+	// rbdruntime's features (its imageFeatures), all of which krbd maps.
+	features := rbd.FeatureLayering | rbd.FeatureExclusiveLock | rbd.FeatureObjectMap | rbd.FeatureFastDiff | rbd.FeatureDeepFlatten
 	if err := opts.SetUint64(rbd.ImageOptionFeatures, features); err != nil {
 		t.Fatal(err)
 	}
@@ -111,8 +112,19 @@ func (c *Cluster) WriteImage(t testing.TB, ns string, data []byte) {
 // The user is removed when the test ends.
 func (c *Cluster) NewUser(t testing.TB, name, ns string) string {
 	t.Helper()
+	return c.newUser(t, name, ns, false)
+}
+
+// NewReadOnlyUser is NewUser with a read-only attachment's caps.
+func (c *Cluster) NewReadOnlyUser(t testing.TB, name, ns string) string {
+	t.Helper()
+	return c.newUser(t, name, ns, true)
+}
+
+func (c *Cluster) newUser(t testing.TB, name, ns string, readOnly bool) string {
+	t.Helper()
 	conn := c.Admin(t)
-	mon, osd := rbdconn.Caps(c.Pool, ns, Image, c.ImageID(t, ns), false)
+	mon, osd := rbdconn.Caps(c.Pool, ns, Image, c.ImageID(t, ns), readOnly)
 	cmd, err := json.Marshal(map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": "client." + name,

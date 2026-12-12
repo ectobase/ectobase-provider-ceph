@@ -23,8 +23,20 @@
           runtimeInputs = with pkgs; [ ceph coreutils gnugrep ];
           text = builtins.readFile ./hack/ceph-test/ceph-test-bootstrap.sh;
         };
+        vmtest = import ./nix/vmtest { inherit pkgs; };
       in
       {
+        # The NixOS VM tests (nix/vmtest); make test-vm runs the driver.
+        checks.vm-krbd = vmtest.mkTest {
+          name = "krbd";
+          testScript = builtins.readFile ./nix/vmtest/gotests.py;
+        };
+        checks.vm-krbd-facts = vmtest.mkTest {
+          name = "krbd-facts";
+          hosts = [ "hostA" "hostB" ];
+          testScript = builtins.readFile ./nix/vmtest/krbd-facts.py;
+        };
+
         # The single-node Ceph cluster the tests run against (spec §6). Load
         # it with `make image`. /var/lib/ceph is a volume: BlueStore needs
         # O_DIRECT, which tmpfs lacks, and `docker run --rm` removes it.
