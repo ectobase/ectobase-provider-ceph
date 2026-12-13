@@ -172,32 +172,47 @@ func (n *Node) response(id int) *volumenodev1alpha1.StageResponse {
 }
 
 // mapErr is a failed mapping's status: an image with a feature the kernel
-// lacks (ENXIO) is FAILED_PRECONDITION, anything else Unavailable.
+// lacks (ENXIO) is FAILED_PRECONDITION, a mapping to remove that is open
+// (errBusy) CONFLICT, anything else Unavailable.
 func mapErr(att string, err error) error {
+	if errors.Is(err, errBusy) {
+		return eristatus.Conflict("staging %s: %v", att, err)
+	}
 	if errors.Is(err, syscall.ENXIO) {
 		return status.Errorf(codes.FailedPrecondition, "staging %s: the kernel cannot map the image (a feature it lacks?): %v", att, err)
 	}
 	return status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 }
 
-// ensureMapped returns the device id of spec's mapping: the existing one
-// (adopted after a crash between map and record), or a new one.
-func (n *Node) ensureMapped(ctx context.Context, att string, spec mapSpec) (int, error) {
-	ms, err := n.k.Mappings()
-	if err != nil {
-		return 0, err
+// ensureMapped returns the device id of spec's mapping, shared (share).
+//
+// adopt: the attachment's staging was recorded with this Stage's key
+// before any mapping of it was made, so a mapping of spec (made by a Stage
+// that crashed before it recorded it) has that key, and is adopted.
+// Otherwise, and for a mapping of another image or another read-only, a
+// mapping of the attachment's user (its key unknown) is removed and made
+// again: errBusy while it is open.
+func (n *Node) ensureMapped(ctx context.Context, att string, spec mapSpec, adopt bool) (int, error) {
+	if adopt {
+		ms, err := n.k.Mappings()
+		if err != nil {
+			return 0, err
+		}
+		if m, ok := find(ms, spec); ok {
+			if err := n.share(m.ID); err != nil {
+				return 0, err
+			}
+			return m.ID, nil
+		}
 	}
-	if m, ok := find(ms, spec); ok {
-		return m.ID, nil
-	}
-	// The attachment's mapping of another image (a lost state's) goes
-	// first: one mapping per attachment.
+	// One mapping per attachment: any other goes first.
 	if m, ok, err := n.findUser(att); err != nil {
 		return 0, err
 	} else if ok {
 		if err := n.k.Unmap(m.ID); err != nil {
-			return 0, fmt.Errorf("removing the attachment's stale mapping %s: %w", n.k.Device(m.ID), err)
+			return 0, fmt.Errorf("removing the attachment's mapping %s, of an unknown key or another image: %w", n.k.Device(m.ID), err)
 		}
+		n.log.Info("removed the attachment's mapping, of an unknown key or another image", "attachment", att, "device", n.k.Device(m.ID))
 	}
 	id, err := n.k.Map(ctx, spec)
 	if err != nil {
@@ -291,7 +306,7 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 			}
 			n.log.Info("mapping again with a re-issued key", "attachment", att)
 		}
-		id, err := n.ensureMapped(ctx, att, spec)
+		id, err := n.ensureMapped(ctx, att, spec, true)
 		if err != nil {
 			return nil, mapErr(att, err)
 		}
@@ -321,7 +336,7 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 		_ = forget()
 		return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 	}
-	id, err := n.ensureMapped(ctx, att, spec)
+	id, err := n.ensureMapped(ctx, att, spec, false)
 	if err != nil {
 		if ferr := forget(); ferr != nil {
 			n.log.Warn("saving the node state after a failed Stage; the staging stays pending", "attachment", att, "error", ferr)

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -285,5 +286,120 @@ func TestDeviceGroup(t *testing.T) {
 	fi, err := os.Stat(device(t, resp))
 	if err != nil || fi.Mode().Perm() != 0o660 {
 		t.Fatalf("the device: %v, %v; want mode 0660", fi.Mode(), err)
+	}
+}
+
+// pendingWithMapping makes the state a crash after the map, before the
+// record, leaves: a pending staging of req (its key's digest persisted),
+// and a mapping of its image by its user, read-only as given.
+func pendingWithMapping(t *testing.T, n *Node, k *fakeKernel, req *volumenodev1alpha1.StageRequest, readOnly bool) int {
+	t.Helper()
+	bare, digest := withoutKey(req)
+	if err := n.tracker.Acquire(req.GetVolumeId(), req.GetAttachmentId(), 1, subject.Active); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.update(func() { n.stagings[req.GetAttachmentId()] = &staging{req: bare, keySHA256: digest, pending: true} }); err != nil {
+		t.Fatal(err)
+	}
+	conn, _ := rbdconn.Parse(req.GetConnection())
+	id, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId()), ReadOnly: readOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// TestAdoptedMappingIsShared: an adopted mapping gets the device's mode
+// (and group) as a new one does.
+func TestAdoptedMappingIsShared(t *testing.T) {
+	k := newFakeKernel(t)
+	dir := t.TempDir()
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	id := pendingWithMapping(t, fakeNode(t, dir, k), k, req, false)
+	if fi, err := os.Stat(k.Device(id)); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("the kernel's device: %v, %v; want mode 0644", fi.Mode(), err)
+	}
+	resp, err := fakeNode(t, dir, k).Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if device(t, resp) != k.Device(id) || k.mapCalls != 1 {
+		t.Fatalf("Stage did not adopt %s: %s, %d maps", k.Device(id), device(t, resp), k.mapCalls)
+	}
+	if fi, err := os.Stat(k.Device(id)); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the adopted device: %v, %v; want mode 0600", fi.Mode(), err)
+	}
+}
+
+// TestAdoptionChecksReadOnly: a mapping read-write where the staging is
+// read-only is not adopted: it is made again, read-only.
+func TestAdoptionChecksReadOnly(t *testing.T) {
+	k := newFakeKernel(t)
+	dir := t.TempDir()
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	req.ReadOnly = true
+	old := pendingWithMapping(t, fakeNode(t, dir, k), k, req, false)
+	resp, err := fakeNode(t, dir, k).Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := k.spec(old); ok || k.count() != 1 || k.mapCalls != 2 {
+		t.Fatalf("the read-write mapping stayed: %d mappings, %d maps", k.count(), k.mapCalls)
+	}
+	if s, _ := k.spec(1); !s.ReadOnly || device(t, resp) != k.Device(1) {
+		t.Fatalf("the new mapping: read-only %v, %s", s.ReadOnly, device(t, resp))
+	}
+}
+
+// TestMappingWithoutRecordIsRemapped: a mapping of the attachment's user
+// that no staging records (its key unknown) is not adopted: it is made
+// again with the Stage's key, and is CONFLICT while it is open.
+func TestMappingWithoutRecordIsRemapped(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakeNode(t, t.TempDir(), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	conn, _ := rbdconn.Parse(req.GetConnection())
+	conn.Key = fakeKey()
+	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId())}); err != nil {
+		t.Fatal(err)
+	}
+	k.setOpen(0, true)
+	if _, err := n.Stage(t.Context(), req); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Stage over an open mapping without a record: %v, want CONFLICT", err)
+	}
+	if _, ok := k.spec(0); !ok {
+		t.Fatal("the open mapping was removed")
+	}
+	k.setOpen(0, false)
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := k.spec(0); ok || k.count() != 1 || k.mapCalls != 2 || device(t, resp) != k.Device(1) {
+		t.Fatalf("the mapping was adopted: %d mappings, %d maps, %s", k.count(), k.mapCalls, device(t, resp))
+	}
+	want, _ := rbdconn.Parse(req.GetConnection())
+	if s, _ := k.spec(1); s.Conn.Key != want.Key {
+		t.Fatal("the new mapping does not have the Stage's key")
+	}
+}
+
+// TestMapThenFail: a Map that made the mapping but failed leaves it to the
+// next Stage, which makes it again (its record was forgotten).
+func TestMapThenFail(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakeNode(t, t.TempDir(), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	k.mapThenFail = errors.New("the device did not appear")
+	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Stage: %v, want Unavailable", err)
+	}
+	k.mapThenFail = nil
+	resp, err := n.Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.count() != 1 || k.mapCalls != 2 || device(t, resp) != k.Device(1) {
+		t.Fatalf("after a failed map: %d mappings, %d maps, %s", k.count(), k.mapCalls, device(t, resp))
 	}
 }

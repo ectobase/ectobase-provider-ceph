@@ -196,11 +196,17 @@ Requirements:
   the mappings. The central tier keeps its fencing.
 
 Restart: a restarted agent re-adopts each staging's mapping, found in
-sysfs by pool, namespace, image and the client name of its `config_info`
-(`ecto-<attachment>`). A staging persisted as pending, whose mapping may or
-may not exist, is completed by the next Stage (adopting the mapping) and
-removed by an Unstage. A mapping without a staging is logged and left
-alone until an Unstage for its attachment. A repeated Stage identical but
+sysfs by pool, namespace, image, the client name of its `config_info`
+(`ecto-<attachment>`) and its `ro` option. A staging persisted as pending
+(with its key's digest, before the map), whose mapping may or may not
+exist, is completed by the next Stage (adopting the mapping) and removed
+by an Unstage. Only a mapping a staging records with the Stage's key is
+adopted, and an adopted device gets `--device-group` and its mode as a new
+one does. A mapping of the attachment's user that no staging records (its
+key unknown: say, a Map that made it, then failed), of another image or
+read-write where the staging is read-only, is unmapped and made again by
+the next Stage, `CONFLICT` while it is open. A mapping without a staging is
+logged and left alone until a Stage or an Unstage for its attachment. A repeated Stage identical but
 for its key (a re-Publish after Fence and Unfence issues a new one) maps
 the volume again with the new key when the device is not open, and is
 `CONFLICT` while it is: a kernel client's key cannot change.
