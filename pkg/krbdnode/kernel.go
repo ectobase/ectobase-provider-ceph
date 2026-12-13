@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,7 +67,10 @@ type kernel interface {
 type sysfsKernel struct {
 	bus string // /sys/bus/rbd
 	dev string // /dev
-	log *slog.Logger
+	// mapTimeout bounds a mapping: the kernel's mount_timeout, and the
+	// wait for its device.
+	mapTimeout time.Duration
+	log        *slog.Logger
 }
 
 func (k *sysfsKernel) Device(id int) string { return filepath.Join(k.dev, "rbd"+strconv.Itoa(id)) }
@@ -140,12 +144,13 @@ func splitTop(s string) []string {
 // addString is what add_single_major takes: "<mons> <options> <pool>
 // <image> <snap>". The options name the user and the key's keyring
 // description, never the key.
-func addString(s mapSpec, key string) (string, error) {
+func addString(s mapSpec, key string, timeout time.Duration) (string, error) {
 	mons, err := monAddrs(s.Conn.MonHost)
 	if err != nil {
 		return "", err
 	}
-	opts := []string{"name=" + s.User, "key=" + key, "noshare", "ms_mode=prefer-crc"}
+	secs := max(int(math.Ceil(timeout.Seconds())), 1)
+	opts := []string{"name=" + s.User, "key=" + key, "noshare", "ms_mode=prefer-crc", "mount_timeout=" + strconv.Itoa(secs)}
 	if s.Conn.FSID != "" {
 		opts = append(opts, "fsid="+s.Conn.FSID)
 	}
@@ -159,12 +164,13 @@ func addString(s mapSpec, key string) (string, error) {
 }
 
 func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
+	start := time.Now()
 	secret, err := base64.StdEncoding.DecodeString(s.Conn.Key)
 	if err != nil {
 		return 0, fmt.Errorf("the key is not base64: %w", err)
 	}
 	name := keyName(s.User)
-	add, err := addString(s, name)
+	add, err := addString(s, name, k.mapTimeout)
 	if err != nil {
 		return 0, err
 	}
@@ -178,7 +184,7 @@ func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 	}
 	// The device id: the mapping of this image by this user (one per
 	// attachment), whose device node exists.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := start.Add(k.mapTimeout)
 	for {
 		ms, err := k.Mappings()
 		if err != nil {

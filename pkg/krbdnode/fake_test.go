@@ -11,6 +11,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // fakeKernel is an rbd bus in memory, its devices files in a directory.
@@ -44,7 +45,7 @@ func (k *fakeKernel) Map(_ context.Context, s mapSpec) (int, error) {
 	if k.mapErr != nil {
 		return 0, k.mapErr
 	}
-	if _, err := addString(s, "k"); err != nil {
+	if _, err := addString(s, "k", time.Second); err != nil {
 		return 0, err
 	}
 	id := k.next

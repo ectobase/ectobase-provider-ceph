@@ -16,8 +16,9 @@ import (
 const (
 	// DefaultStateDir holds node.json.
 	DefaultStateDir = "/run/ectobase/ceph-volumenode"
-	// DefaultMapTimeout bounds how long a new mapping's device may take to
-	// appear.
+	// DefaultMapTimeout bounds a mapping: the kernel client's wait for the
+	// monitors (its mount_timeout, in whole seconds) and, from the start of
+	// the map, the wait for the new device.
 	DefaultMapTimeout = 30 * time.Second
 )
 
@@ -55,7 +56,7 @@ func (o *Options) complete() error {
 		o.Log = slog.Default()
 	}
 	if o.kernel == nil {
-		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev", log: o.Log}
+		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev", mapTimeout: o.MapTimeout, log: o.Log}
 	}
 	o.deviceGID = -1
 	if o.DeviceGroup != "" {

@@ -168,7 +168,7 @@ attachment's own cephx user, and hands the hypervisor the block device
 | `--endpoint` | `unix:///run/ectobase/ceph-volume-node.sock` | the VolumeNode socket, mode 0600 |
 | `--state-dir` | `/run/ectobase/ceph-volumenode` | node state (`node.json`) |
 | `--device-group` | none | group that may open the staged devices (mode 0660); none: root's, 0600 |
-| `--map-timeout` | `30s` | how long a mapping may take |
+| `--map-timeout` | `30s` | how long a mapping may take: the kernel client's `mount_timeout` (whole seconds; the add to `add_single_major` fails after it when no monitor answers) and the wait for `/dev/rbd<N>` |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
 
 Requirements:
