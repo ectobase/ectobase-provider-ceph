@@ -46,6 +46,11 @@ func AttachmentOf(entity string) (string, bool) {
 }
 
 // Connection is a decoded ceph-rbd VolumeConnection.
+//
+// Its String, GoString and LogValue leave the key out, but fmt calls
+// String and GoString only on values it can reach: a Connection in an
+// unexported struct field (or within one) is printed field by field, its
+// key with it. A type that holds one there prints itself.
 type Connection struct {
 	Pool, Namespace, Image string
 	MonHost, FSID          string

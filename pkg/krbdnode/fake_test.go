@@ -47,6 +47,20 @@ type fakeMap struct {
 	config string
 }
 
+// String prints m by its spec's String: fmt would print the unexported
+// spec field by field, its key with it.
+func (m fakeMap) String() string { return m.spec.String() }
+
+// GoString is String.
+func (m fakeMap) GoString() string { return "krbdnode.fakeMap{" + m.String() + "}" }
+
+// String prints k without its mappings, whose specs fmt would print field
+// by field from the unexported map.
+func (k *fakeKernel) String() string { return "fakeKernel(" + k.dir + ")" }
+
+// GoString is String.
+func (k *fakeKernel) GoString() string { return k.String() }
+
 func newFakeKernel(t testing.TB) *fakeKernel {
 	return &fakeKernel{dir: t.TempDir(), maps: map[int]fakeMap{}, open: map[int]bool{}}
 }

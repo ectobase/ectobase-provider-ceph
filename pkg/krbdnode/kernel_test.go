@@ -119,3 +119,20 @@ func TestMapSpecRedactsKey(t *testing.T) {
 		}
 	}
 }
+
+// TestFakeMapRedactsKey: fmt does not call String on a value in an
+// unexported field, so the fake's mapping (spec unexported) and the fake
+// kernel (maps unexported) print themselves.
+func TestFakeMapRedactsKey(t *testing.T) {
+	k := newFakeKernel(t)
+	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1:6789", Key: "SECRETKEY"}, User: "ecto-a"}
+	if _, err := k.Map(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	m := k.maps[0]
+	for _, out := range []string{fmt.Sprintf("%v %+v %#v %s", m, m, m, m), fmt.Sprintf("%v %+v %#v", k, k, k), fmt.Sprintf("%v", []fakeMap{m})} {
+		if strings.Contains(out, "SECRETKEY") {
+			t.Errorf("the key is printed: %s", out)
+		}
+	}
+}
