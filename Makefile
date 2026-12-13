@@ -52,6 +52,10 @@ test: image ## Run every test (needs Docker; the Ceph tests start the test image
 
 # The NixOS VM tests: the test binaries are built here, in the dev shell,
 # and run as root in VMs (nix/vmtest) that share this host's /nix/store.
+# The driver keeps its VLAN's vde socket (vdeN.ctl) and the VMs' state in
+# XDG_RUNTIME_DIR: a private one per run keeps concurrent runs apart, and
+# short, under the socket path's 108 bytes. It goes when the run ends,
+# failed or not.
 VMTEST_BIN ?= $(CURDIR)/bin/vmtest
 VMTEST_RUN ?=
 
@@ -62,5 +66,6 @@ test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, 
 	echo 'TestCreateAndRemoveImage|TestVolumesAndUsers|TestReadOnlyUser' > $(VMTEST_BIN)/cephtest.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdnode.test ./pkg/krbdnode
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
-	cd $(VMTEST_BIN) && ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' \
+	rt=$$(mktemp -d /tmp/vmt.XXXXXX) && trap 'rm -rf "$$rt"' EXIT && trap 'exit 130' INT TERM && \
+	cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' \
 		"$$(nix build --no-link --print-out-paths .#checks.$$(nix eval --raw --impure --expr builtins.currentSystem).vm-krbd.driver)/bin/nixos-test-driver"
