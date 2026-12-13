@@ -240,6 +240,11 @@ func TestKrbdReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// sysfs tells the mapping's ro (config_info), so it is adopted as
+	// read-only only.
+	if m, ok, err := n.findUser(req.GetAttachmentId()); err != nil || !ok || !m.ReadOnly {
+		t.Fatalf("the mapping: found %v, read-only %v, %v", ok, m.ReadOnly, err)
+	}
 	got := make([]byte, 64<<10)
 	if _, err := openDev(t, device(t, resp), true).ReadAt(got, 0); err != nil || !bytes.Equal(got, pattern(3)) {
 		t.Fatalf("reading a read-only staging: %v", err)
@@ -293,9 +298,13 @@ func TestKrbdRestartReadopts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n2, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
+	var logs bytes.Buffer
+	n2, err := New(Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(&logs, nil))})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "re-adopted the mapping") {
+		t.Fatalf("the restart's log:\n%s", logs.String())
 	}
 	again, err := n2.Stage(t.Context(), req)
 	if err != nil || device(t, again) != device(t, resp) {
