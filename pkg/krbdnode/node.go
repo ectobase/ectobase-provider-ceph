@@ -213,13 +213,8 @@ func (n *Node) ensureMapped(ctx context.Context, att string, spec mapSpec, adopt
 		}
 	}
 	// One mapping per attachment: any other goes first.
-	if m, ok, err := n.findUser(att); err != nil {
+	if err := n.unmapUser(att); err != nil {
 		return 0, err
-	} else if ok {
-		if err := n.k.Unmap(m.ID); err != nil {
-			return 0, fmt.Errorf("removing the attachment's mapping %s, of an unknown key or another image: %w", n.k.Device(m.ID), err)
-		}
-		n.log.Info("removed the attachment's mapping, of an unknown key or another image", "attachment", att, "device", n.k.Device(m.ID))
 	}
 	id, err := n.k.Map(ctx, spec)
 	if err != nil {
@@ -230,6 +225,20 @@ func (n *Node) ensureMapped(ctx context.Context, att string, spec mapSpec, adopt
 		return 0, err
 	}
 	return id, nil
+}
+
+// unmapUser removes attachment att's mapping, if there is one: of an
+// unknown key or another image. An open one is errBusy.
+func (n *Node) unmapUser(att string) error {
+	m, ok, err := n.findUser(att)
+	if err != nil || !ok {
+		return err
+	}
+	if err := n.k.Unmap(m.ID); err != nil {
+		return fmt.Errorf("removing the attachment's mapping %s, of an unknown key or another image: %w", n.k.Device(m.ID), err)
+	}
+	n.log.Info("removed the attachment's mapping, of an unknown key or another image", "attachment", att, "device", n.k.Device(m.ID))
+	return nil
 }
 
 // share gives the device to opts.DeviceGroup (0660), or keeps it root's
@@ -337,6 +346,16 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 				n.tracker.Forget(vol)
 			}
 		})
+	}
+	// A mapping the attachment has without a record is of an unknown key:
+	// it goes before the record does, so that a mapping beside a pending
+	// record is always of the record's key, and a crash in between does
+	// not leave the next Stage one of another key to adopt.
+	if err := n.unmapUser(att); err != nil {
+		if ferr := forget(); ferr != nil {
+			n.log.Warn("saving the node state after a failed Stage", "attachment", att, "error", ferr)
+		}
+		return nil, mapErr(att, err)
 	}
 	s := &staging{req: bare, keySHA256: digest, pending: true}
 	if err := n.update(func() { n.stagings[att] = s }); err != nil {

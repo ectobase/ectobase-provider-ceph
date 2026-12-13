@@ -385,6 +385,42 @@ func TestMappingWithoutRecordIsRemapped(t *testing.T) {
 	}
 }
 
+// TestCrashBeforeUnrecordedMappingIsRemoved: a mapping without a record
+// (a lost state's, of another key) and an agent that dies before it
+// removes it: the next Stage, after a restart, does not adopt the other
+// key's mapping.
+func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
+	k := newFakeKernel(t)
+	dir := t.TempDir()
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	conn, _ := rbdconn.Parse(req.GetConnection())
+	conn.Key = fakeKey()
+	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId())}); err != nil {
+		t.Fatal(err)
+	}
+	k.unmapCrash = true
+	func() {
+		defer func() {
+			if r := recover(); r != errCrash {
+				t.Fatalf("Stage did not crash in Unmap: %v", r)
+			}
+		}()
+		_, _ = fakeNode(t, dir, k).Stage(t.Context(), req)
+	}()
+	k.unmapCrash = false
+	resp, err := fakeNode(t, dir, k).Stage(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := k.spec(0); ok || k.count() != 1 || device(t, resp) != k.Device(1) {
+		t.Fatalf("the other key's mapping was adopted: %d mappings, %s", k.count(), device(t, resp))
+	}
+	want, _ := rbdconn.Parse(req.GetConnection())
+	if s, _ := k.spec(1); s.Conn.Key != want.Key {
+		t.Fatal("the new mapping does not have the Stage's key")
+	}
+}
+
 // TestMapThenFail: a Map that made the mapping but failed leaves it to the
 // next Stage, which makes it again (its record was forgotten).
 func TestMapThenFail(t *testing.T) {

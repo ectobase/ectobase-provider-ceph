@@ -5,6 +5,7 @@ package krbdnode
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -34,6 +35,9 @@ type fakeKernel struct {
 	// (the kernel mapped; its device did not appear in time, or the
 	// context ended).
 	mapThenFail error
+	// unmapCrash, when set, panics with errCrash in Unmap before anything
+	// is unmapped: the agent died just before.
+	unmapCrash bool
 	// mapCalls counts the Map calls.
 	mapCalls int
 }
@@ -78,6 +82,12 @@ func (k *fakeKernel) Map(_ context.Context, s mapSpec) (int, error) {
 // Unmap waits fakeBusyGrace for an open device to close, as the real one
 // waits busyGrace.
 func (k *fakeKernel) Unmap(id int) error {
+	k.mu.Lock()
+	crash := k.unmapCrash
+	k.mu.Unlock()
+	if crash {
+		panic(errCrash)
+	}
 	deadline := time.Now().Add(fakeBusyGrace)
 	for {
 		k.mu.Lock()
@@ -129,6 +139,9 @@ func (k *fakeKernel) count() int {
 	defer k.mu.Unlock()
 	return len(k.maps)
 }
+
+// errCrash is what a crash knob panics with.
+var errCrash = errors.New("the agent crashed")
 
 // errENXIO is what the kernel answers for an image with a feature it
 // lacks.
