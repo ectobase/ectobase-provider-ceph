@@ -61,12 +61,37 @@ func TestMapTimeout(t *testing.T) {
 	}
 }
 
-func TestConfigUser(t *testing.T) {
-	// As the kernel shows it (verified on Linux 6.18).
-	if got := configUser("192.168.1.1:3300 name=ecto-a,key=client.ecto-a,ms_mode=crc,noshare,_pool_ns=vol1 rbd disk -"); got != "ecto-a" {
-		t.Fatalf("configUser = %q", got)
+func TestConfigInfo(t *testing.T) {
+	for _, tt := range []struct {
+		config, user string
+		readOnly     bool
+	}{
+		// As the kernel shows it (verified on Linux 6.18): the add string.
+		{"192.168.1.1:3300 name=ecto-a,key=client.ecto-a,ms_mode=crc,noshare,_pool_ns=vol1 rbd disk -", "ecto-a", false},
+		{"192.168.1.1:3300 name=ecto-a,key=k,noshare,ms_mode=prefer-crc,mount_timeout=30,_pool_ns=vol1,ro rbd disk -", "ecto-a", true},
+		{"192.168.1.1:3300 name=ecto-a,read_only rbd disk -", "ecto-a", true},
+		{"192.168.1.1:3300 name=ecto-a,rw rbd disk -", "ecto-a", false},
+		{"", "", false},
+	} {
+		user, ro := configInfo(tt.config)
+		if user != tt.user || ro != tt.readOnly {
+			t.Errorf("configInfo(%q) = %q, %v; want %q, %v", tt.config, user, ro, tt.user, tt.readOnly)
+		}
 	}
-	if got := configUser(""); got != "" {
-		t.Fatalf("configUser of nothing = %q", got)
+}
+
+func TestMappingMatches(t *testing.T) {
+	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "vol1", Image: "disk"}, User: "ecto-a"}
+	m := mapping{Pool: "rbd", Namespace: "vol1", Image: "disk", User: "ecto-a"}
+	if !m.matches(s) {
+		t.Fatal("a read-write mapping does not match its spec")
+	}
+	s.ReadOnly = true
+	if m.matches(s) {
+		t.Fatal("a read-write mapping matches a read-only spec")
+	}
+	m.ReadOnly = true
+	if !m.matches(s) {
+		t.Fatal("a read-only mapping does not match its spec")
 	}
 }

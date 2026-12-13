@@ -14,7 +14,13 @@ import (
 	"time"
 )
 
+// fakeBusyGrace is the fake's busyGrace: Unmap waits this long for an open
+// device to close.
+const fakeBusyGrace = 50 * time.Millisecond
+
 // fakeKernel is an rbd bus in memory, its devices files in a directory.
+// Like the kernel's, a mapping's config_info is its add string, and
+// Mappings reads its user and ro from it.
 type fakeKernel struct {
 	dir string
 
@@ -24,12 +30,17 @@ type fakeKernel struct {
 	open map[int]bool
 	// mapErr, when set, fails every Map.
 	mapErr error
-	// maps counts the Map calls.
+	// mapThenFail, when set, fails every Map after the mapping is made
+	// (the kernel mapped; its device did not appear in time, or the
+	// context ended).
+	mapThenFail error
+	// mapCalls counts the Map calls.
 	mapCalls int
 }
 
 type fakeMap struct {
-	spec mapSpec
+	spec   mapSpec
+	config string
 }
 
 func newFakeKernel(t testing.TB) *fakeKernel {
@@ -45,24 +56,43 @@ func (k *fakeKernel) Map(_ context.Context, s mapSpec) (int, error) {
 	if k.mapErr != nil {
 		return 0, k.mapErr
 	}
-	if _, err := addString(s, "k", time.Second); err != nil {
+	config, err := addString(s, "ectobase:"+s.User+":1", time.Second)
+	if err != nil {
 		return 0, err
 	}
 	id := k.next
 	k.next++
-	k.maps[id] = fakeMap{spec: s}
-	return id, os.WriteFile(k.Device(id), nil, 0o660)
+	k.maps[id] = fakeMap{spec: s, config: config}
+	if err := os.WriteFile(k.Device(id), nil, 0o644); err != nil {
+		return 0, err
+	}
+	if err := os.Chmod(k.Device(id), 0o644); err != nil {
+		return 0, err
+	}
+	if k.mapThenFail != nil {
+		return 0, k.mapThenFail
+	}
+	return id, nil
 }
 
+// Unmap waits fakeBusyGrace for an open device to close, as the real one
+// waits busyGrace.
 func (k *fakeKernel) Unmap(id int) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.open[id] {
-		return errBusy
+	deadline := time.Now().Add(fakeBusyGrace)
+	for {
+		k.mu.Lock()
+		if !k.open[id] {
+			delete(k.maps, id)
+			_ = os.Remove(k.Device(id))
+			k.mu.Unlock()
+			return nil
+		}
+		k.mu.Unlock()
+		if time.Now().After(deadline) {
+			return errBusy
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	delete(k.maps, id)
-	_ = os.Remove(k.Device(id))
-	return nil
 }
 
 func (k *fakeKernel) Mappings() ([]mapping, error) {
@@ -74,7 +104,8 @@ func (k *fakeKernel) Mappings() ([]mapping, error) {
 		if !ok {
 			continue
 		}
-		out = append(out, mapping{ID: id, Pool: m.spec.Conn.Pool, Namespace: m.spec.Conn.Namespace, Image: m.spec.Conn.Image, User: m.spec.User})
+		user, ro := configInfo(m.config)
+		out = append(out, mapping{ID: id, Pool: m.spec.Conn.Pool, Namespace: m.spec.Conn.Namespace, Image: m.spec.Conn.Image, User: user, ReadOnly: ro})
 	}
 	return out, nil
 }

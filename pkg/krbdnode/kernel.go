@@ -40,13 +40,16 @@ type mapping struct {
 	// User is the client name of config_info's name= option, without
 	// "client.".
 	User string
+	// ReadOnly: config_info's ro (or read_only) option.
+	ReadOnly bool
 	// ClientAddr is the kernel client's entity address.
 	ClientAddr string
 }
 
-// matches reports whether m maps spec's image as spec's user.
+// matches reports whether m maps spec's image as spec's user, read-only
+// as spec is.
 func (m mapping) matches(s mapSpec) bool {
-	return m.Pool == s.Conn.Pool && m.Namespace == s.Conn.Namespace && m.Image == s.Conn.Image && m.User == s.User
+	return m.Pool == s.Conn.Pool && m.Namespace == s.Conn.Namespace && m.Image == s.Conn.Image && m.User == s.User && m.ReadOnly == s.ReadOnly
 }
 
 // kernel maps and unmaps RBD images.
@@ -249,7 +252,7 @@ func (k *sysfsKernel) Mappings() ([]mapping, error) {
 			return strings.TrimSpace(string(b))
 		}
 		m := mapping{ID: id, Pool: read("pool"), Namespace: read("pool_ns"), Image: read("name"), ClientAddr: read("client_addr")}
-		m.User = configUser(read("config_info"))
+		m.User, m.ReadOnly = configInfo(read("config_info"))
 		if m.Pool == "" {
 			continue // removed meanwhile
 		}
@@ -259,17 +262,26 @@ func (k *sysfsKernel) Mappings() ([]mapping, error) {
 	return out, nil
 }
 
-// configUser returns the client name of a config_info ("<mons>
-// <options> <pool> <image> <snap>"): its name= option.
-func configUser(config string) string {
+// configInfo returns the client name of a config_info ("<mons> <options>
+// <pool> <image> <snap>", the add string as written): its name= option;
+// and whether it maps read-only: its ro or read_only option (the last of
+// ro, read_only and rw wins, as in the kernel's parser).
+func configInfo(config string) (user string, readOnly bool) {
 	fields := strings.Fields(config)
 	if len(fields) < 2 {
-		return ""
+		return "", false
 	}
 	for _, o := range strings.Split(fields[1], ",") {
-		if v, ok := strings.CutPrefix(o, "name="); ok {
-			return v
+		switch o {
+		case "ro", "read_only":
+			readOnly = true
+		case "rw", "read_write":
+			readOnly = false
+		default:
+			if v, ok := strings.CutPrefix(o, "name="); ok {
+				user = v
+			}
 		}
 	}
-	return ""
+	return user, readOnly
 }
