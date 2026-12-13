@@ -11,6 +11,7 @@ package rbdconn
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 
@@ -50,6 +51,24 @@ type Connection struct {
 	MonHost, FSID          string
 	// Key is the attachment's cephx key. Never log it.
 	Key string
+}
+
+// String prints c without its key, as GoString (%#v) and LogValue do:
+// nothing prints the key.
+func (c Connection) String() string {
+	key := "none"
+	if c.Key != "" {
+		key = "redacted"
+	}
+	return fmt.Sprintf("%s (mon_host %s, fsid %s, key %s)", c.Handle(), c.MonHost, c.FSID, key)
+}
+
+// GoString is String.
+func (c Connection) GoString() string { return "rbdconn.Connection{" + c.String() + "}" }
+
+// LogValue is c without its key.
+func (c Connection) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("handle", c.Handle()), slog.String("mon_host", c.MonHost), slog.String("fsid", c.FSID), slog.Bool("key", c.Key != ""))
 }
 
 // Handle is <pool>/<namespace>/<image>.

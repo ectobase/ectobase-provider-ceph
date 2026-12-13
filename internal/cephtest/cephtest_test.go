@@ -46,7 +46,7 @@ func TestMain(m *testing.M) {
 func TestCreateAndRemoveImage(t *testing.T) {
 	c := cephtest.Shared(t)
 	if c.FSID == "" || c.MonHost == "" {
-		t.Fatalf("cluster without FSID or MonHost: %+v", c)
+		t.Fatalf("cluster without FSID or MonHost: fsid %q, mon_host %q", c.FSID, c.MonHost)
 	}
 	conn := c.Admin(t)
 	ioctx, err := conn.OpenIOContext(c.Pool)

@@ -89,7 +89,7 @@ func TestPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	if conn.Pool != c.Pool || conn.Namespace != id || conn.Image != "disk" || conn.FSID != c.FSID || conn.MonHost == "" {
-		t.Fatalf("connection %+v, want pool %s, namespace %s, image disk, fsid %s and a mon_host", conn, c.Pool, id, c.FSID)
+		t.Fatalf("connection %s, fsid %s, mon_host %q; want pool %s, namespace %s, image disk, fsid %s and a mon_host", conn.Handle(), conn.FSID, conn.MonHost, c.Pool, id, c.FSID)
 	}
 	if !c.UserExists(t, rbdconn.User(att)) {
 		t.Fatal("Publish created no cephx user")

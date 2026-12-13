@@ -87,7 +87,7 @@ func TestStageMapsOnceAndAgain(t *testing.T) {
 	}
 	s, _ := k.spec(0)
 	if s.User != "ecto-"+req.GetAttachmentId() || s.ReadOnly || s.Conn.Namespace != req.GetVolumeId() {
-		t.Fatalf("mapped %+v", s)
+		t.Fatalf("mapped %s as %s, read-only %v", s.Conn.Handle(), s.User, s.ReadOnly)
 	}
 	if fi, err := os.Stat(device(t, first)); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the device: %v, %v; want mode 0600", fi.Mode(), err)
@@ -235,7 +235,7 @@ func TestReissuedKey(t *testing.T) {
 		t.Fatal("the old mapping stayed")
 	}
 	if s, _ := k.spec(1); s.Conn.Key != conn.Key || device(t, resp) != k.Device(1) {
-		t.Fatalf("the new mapping: %+v, %s", s, device(t, resp))
+		t.Fatalf("the new mapping: %s, the new key %v, %s", s.Conn.Handle(), s.Conn.Key == conn.Key, device(t, resp))
 	}
 }
 

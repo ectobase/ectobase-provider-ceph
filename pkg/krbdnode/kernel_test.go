@@ -4,6 +4,9 @@
 package krbdnode
 
 import (
+	"bytes"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -56,8 +59,12 @@ func TestMapTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if k, ok := n.k.(*sysfsKernel); !ok || k.mapTimeout != 7*time.Second {
-		t.Fatalf("the kernel: %#v", n.k)
+	k, ok := n.k.(*sysfsKernel)
+	if !ok {
+		t.Fatalf("the kernel: %T", n.k)
+	}
+	if k.mapTimeout != 7*time.Second {
+		t.Fatalf("the kernel's map timeout: %v, want 7s", k.mapTimeout)
 	}
 }
 
@@ -93,5 +100,22 @@ func TestMappingMatches(t *testing.T) {
 	m.ReadOnly = true
 	if !m.matches(s) {
 		t.Fatal("a read-only mapping does not match its spec")
+	}
+}
+
+// TestMapSpecRedactsKey: no fmt verb and no slog handler prints a
+// mapSpec's key.
+func TestMapSpecRedactsKey(t *testing.T) {
+	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", Key: "SECRETKEY"}, User: "ecto-a", ReadOnly: true}
+	var logs bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logs, nil)).Info("x", "spec", s)
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("x", "spec", s)
+	for _, out := range []string{fmt.Sprintf("%v %+v %#v %s", s, s, s, s), fmt.Sprintf("%v %+v %#v", &s, &s, &s), logs.String()} {
+		if strings.Contains(out, "SECRETKEY") {
+			t.Errorf("the key is printed: %s", out)
+		}
+		if !strings.Contains(out, "rbd/v/disk") || !strings.Contains(out, "ecto-a") {
+			t.Errorf("the image or the user is not printed: %s", out)
+		}
 	}
 }

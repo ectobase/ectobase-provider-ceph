@@ -4,6 +4,9 @@
 package rbdconn_test
 
 import (
+	"bytes"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -30,7 +33,7 @@ func TestConnectionRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if back != c {
-		t.Fatalf("Parse = %+v, want %+v", back, c)
+		t.Fatalf("Parse = %s, mon_host %s, fsid %s, key matches %v; want %s, %s, %s", back.Handle(), back.MonHost, back.FSID, back.Key == c.Key, c.Handle(), c.MonHost, c.FSID)
 	}
 }
 
@@ -132,5 +135,28 @@ func TestCaps(t *testing.T) {
 	}
 	if rbdconn.CapsOn(osd, "other", "vol-1") {
 		t.Error("CapsOn names another pool")
+	}
+}
+
+// TestConnectionRedactsKey: no fmt verb and no slog handler prints the
+// key, of a Connection or of a struct holding one.
+func TestConnectionRedactsKey(t *testing.T) {
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", Key: "SECRETKEY"}
+	holder := struct{ Conn rbdconn.Connection }{c}
+	var logs bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logs, nil)).Info("x", "conn", c)
+	slog.New(slog.NewTextHandler(&logs, nil)).Info("x", "conn", c)
+	for _, s := range []string{
+		fmt.Sprintf("%v %+v %#v %s %q", c, c, c, c, c),
+		fmt.Sprintf("%v %+v %#v", &c, &c, &c),
+		fmt.Sprintf("%v %+v %#v", holder, holder, holder),
+		logs.String(),
+	} {
+		if strings.Contains(s, "SECRETKEY") {
+			t.Errorf("the key is printed: %s", s)
+		}
+		if !strings.Contains(s, "rbd/v/disk") {
+			t.Errorf("the handle is not printed: %s", s)
+		}
 	}
 }

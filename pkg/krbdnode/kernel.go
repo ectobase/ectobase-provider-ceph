@@ -31,6 +31,20 @@ type mapSpec struct {
 	ReadOnly bool
 }
 
+// String prints s without its key (rbdconn.Connection.String), as
+// GoString (%#v) and LogValue do.
+func (s mapSpec) String() string {
+	return fmt.Sprintf("%s as %s, read-only %v", s.Conn, s.User, s.ReadOnly)
+}
+
+// GoString is String.
+func (s mapSpec) GoString() string { return "krbdnode.mapSpec{" + s.String() + "}" }
+
+// LogValue is s without its key.
+func (s mapSpec) LogValue() slog.Value {
+	return slog.GroupValue(slog.Any("conn", s.Conn), slog.String("user", s.User), slog.Bool("readOnly", s.ReadOnly))
+}
+
 // mapping is a krbd mapping as sysfs shows it.
 type mapping struct {
 	ID        int
