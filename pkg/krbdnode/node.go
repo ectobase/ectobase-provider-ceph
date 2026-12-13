@@ -101,7 +101,11 @@ func New(opts Options) (*Node, error) {
 		return nil, fmt.Errorf("listing the rbd mappings: %w", err)
 	}
 	for att, s := range n.stagings {
-		switch m, ok := find(ms, specOf(s.req, att)); {
+		spec, err := specOf(s.req, att)
+		if err != nil {
+			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
+		}
+		switch m, ok := find(ms, spec); {
 		case s.pending:
 			n.log.Warn("a crash interrupted the staging; the next Stage adopts or makes its mapping, an Unstage removes it", "attachment", att)
 		case !ok:
@@ -134,11 +138,14 @@ func (n *Node) identity() *identity.Server {
 	}
 }
 
-// specOf is the mapping a staging request asks for. The connection's key
-// is not needed to find a mapping.
-func specOf(req *volumenodev1alpha1.StageRequest, att string) mapSpec {
-	conn, _ := rbdconn.Parse(req.GetConnection())
-	return mapSpec{Conn: conn, User: rbdconn.User(att), ReadOnly: req.GetReadOnly()}
+// specOf is the mapping a stored staging request (without its key) asks
+// for: the key is not needed to find a mapping.
+func specOf(req *volumenodev1alpha1.StageRequest, att string) (mapSpec, error) {
+	conn, err := rbdconn.ParseWithoutKey(req.GetConnection())
+	if err != nil {
+		return mapSpec{}, err
+	}
+	return mapSpec{Conn: conn, User: rbdconn.User(att), ReadOnly: req.GetReadOnly()}, nil
 }
 
 // find returns the mapping of spec's image by spec's user.

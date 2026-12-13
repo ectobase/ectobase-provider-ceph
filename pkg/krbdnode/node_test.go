@@ -4,6 +4,7 @@
 package krbdnode
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -401,5 +402,22 @@ func TestMapThenFail(t *testing.T) {
 	}
 	if k.count() != 1 || k.mapCalls != 2 || device(t, resp) != k.Device(1) {
 		t.Fatalf("after a failed map: %d mappings, %d maps, %s", k.count(), k.mapCalls, device(t, resp))
+	}
+}
+
+// TestRestartLogsReadoption: a restarted node finds a staging's mapping
+// from its stored request, which has no key.
+func TestRestartLogsReadoption(t *testing.T) {
+	k := newFakeKernel(t)
+	dir := t.TempDir()
+	if _, err := fakeNode(t, dir, k).Stage(t.Context(), fakeReq(newID("vol"), newID("att"), 1, active)); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if _, err := New(Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(&logs, nil)), kernel: k}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "re-adopted the mapping") || strings.Contains(logs.String(), "is gone") {
+		t.Fatalf("the restart's log:\n%s", logs.String())
 	}
 }

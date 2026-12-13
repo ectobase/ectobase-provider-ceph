@@ -64,6 +64,25 @@ func TestParseRejects(t *testing.T) {
 	}
 }
 
+// TestParseWithoutKey: a stored connection, its credential removed, still
+// names its image; every other check holds.
+func TestParseWithoutKey(t *testing.T) {
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", Key: "SECRETKEY"}.Proto()
+	c.Credential = nil
+	got, err := rbdconn.ParseWithoutKey(c)
+	if err != nil || got.Handle() != "rbd/v/disk" || got.MonHost != "m" || got.FSID != "f" || got.Key != "" {
+		t.Fatalf("ParseWithoutKey = %s (mon_host %s, fsid %s, key set %v), %v", got.Handle(), got.MonHost, got.FSID, got.Key != "", err)
+	}
+	c.Handle = "rbd/disk"
+	if _, err := rbdconn.ParseWithoutKey(c); err == nil {
+		t.Fatal("ParseWithoutKey accepted a handle of two parts")
+	}
+	c = rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m\nx"}.Proto()
+	if _, err := rbdconn.ParseWithoutKey(c); err == nil {
+		t.Fatal("ParseWithoutKey accepted a line break")
+	}
+}
+
 func TestIDsAndUsers(t *testing.T) {
 	for _, id := range []string{"vol-0a1b2c3d4e5f", "5f1e8a6c-4d7b-4f6e-9a3c-2b1d0e9f8a7c", "a", "A.b_c-d"} {
 		if !rbdconn.ValidID(id) {

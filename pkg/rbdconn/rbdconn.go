@@ -68,6 +68,20 @@ func (c Connection) Proto() *corev1alpha1.VolumeConnection {
 // Parse decodes a ceph-rbd connection. Its errors never contain the
 // credential.
 func Parse(vc *corev1alpha1.VolumeConnection) (Connection, error) {
+	c, err := ParseWithoutKey(vc)
+	if err != nil {
+		return Connection{}, err
+	}
+	if c.Key == "" {
+		return Connection{}, errors.New("the connection has no credential")
+	}
+	return c, nil
+}
+
+// ParseWithoutKey decodes a ceph-rbd connection as Parse does, but takes
+// one without a credential: a stored connection, its key removed, names
+// its image all the same.
+func ParseWithoutKey(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 	if vc == nil {
 		return Connection{}, errors.New("no connection")
 	}
@@ -86,9 +100,6 @@ func Parse(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 	}
 	if c.MonHost == "" {
 		return Connection{}, fmt.Errorf("the connection has no %s attribute", AttrMonHost)
-	}
-	if c.Key == "" {
-		return Connection{}, errors.New("the connection has no credential")
 	}
 	// The values end up in a ceph.conf, a keyring and qemu options.
 	for name, v := range map[string]string{"handle": vc.GetHandle(), AttrMonHost: c.MonHost, AttrClusterFSID: c.FSID, "credential": c.Key} {
