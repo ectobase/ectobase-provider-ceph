@@ -1,0 +1,15 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example udev rule, belt and braces for ectobase-ceph-volumenode's
+# --device-group: the agent chowns each staged /dev/rbd<N> to the group,
+# mode 0660, itself (verified to survive udev settle and the change event
+# of a close after a write); this rule gives the same group and mode on
+# every add and change event of an ectobase mapping, should a rule of
+# the distribution reset them. It matches the mapping's config_info,
+# which names the attachment's cephx user (client.ecto-<attachment>) and
+# never holds a key. Set GROUP to the --device-group; install it in
+# /etc/udev/rules.d and run `udevadm control --reload`. Only with
+# --device-group: without it the agent keeps the devices root's, 0600,
+# which this rule would undo.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="rbd[0-9]*", ENV{DEVTYPE}=="disk", ATTRS{config_info}=="* name=ecto-*", GROUP="kvm", MODE="0660"

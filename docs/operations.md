@@ -190,7 +190,16 @@ Requirements:
   that write returns, with a 5 s timeout as a backstop: no file, command
   line or `config_info` holds it.
 - **Device access.** The hypervisor opens `/dev/rbd<N>`: as root, or in
-  `--device-group`.
+  `--device-group`. The agent sets the group and mode right after the map
+  (and on adopting a mapping); they survive `udevadm settle` and the change
+  event of a close after a write (verified). Belt and braces, a udev rule
+  can set them too, matching an ectobase mapping by its `config_info`
+  ([deploy/udev](../deploy/udev/60-ectobase-rbd.rules), `GROUP` set to
+  the `--device-group`; only with one):
+
+  ```
+  ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="rbd[0-9]*", ENV{DEVTYPE}=="disk", ATTRS{config_info}=="* name=ecto-*", GROUP="kvm", MODE="0660"
+  ```
 - **Reboot.** The state directory is on `/run`, a tmpfs: a reboot clears
   the node's tombstones, active epochs and released stagings together with
   the mappings. The central tier keeps its fencing.

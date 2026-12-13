@@ -12,7 +12,8 @@
 # The hypervisor opens the staged /dev/rbd<N> devices. Without
 # --device-group they are root's, mode 0600, and the hypervisor must run as
 # root; with --device-group=<group> (e.g. kvm) they are of that group, mode
-# 0660. The VolumeNode socket (--endpoint) is 0600: only root may connect,
+# 0660 (deploy/udev has a udev rule that sets the same, belt and braces).
+# The VolumeNode socket (--endpoint) is 0600: only root may connect,
 # so core's poollet runs as root.
 #
 # The state directory is on /run (tmpfs): a reboot clears the node's state
