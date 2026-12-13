@@ -8,10 +8,12 @@
 // with its own kernel client (noshare), so a Fence of one attachment never
 // cuts off another.
 //
-// The key reaches the kernel through the process keyring, never a command
-// line: the agent adds it as a "ceph" key, names it in the mapping's
-// options, and unlinks it at once; the kernel client keeps its copy. Nothing
-// on disk holds it.
+// The key reaches the kernel through a keyring, never a command line: the
+// agent adds it as a "ceph" key to the keyring of the OS thread that writes
+// the mapping (the goroutine locked to it), names it in the mapping's
+// options, and invalidates it as soon as the write returns, a timeout of a
+// few seconds its backstop; the kernel client keeps its copy. Nothing on
+// disk holds it.
 //
 // The state directory holds node.json only: the node-tier tracker, the
 // staging requests without their credentials, each staging's device id,

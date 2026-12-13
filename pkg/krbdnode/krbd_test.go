@@ -9,11 +9,14 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/ceph/go-ceph/rbd"
 	"google.golang.org/grpc/codes"
@@ -108,6 +111,25 @@ func openDev(t testing.TB, path string, readOnly bool) *blockio.Device {
 	return d
 }
 
+// liveCephKeys returns the lines of /proc/keys of "ceph" keys not
+// invalidated. The ceph key type has no describe: /proc/keys shows no
+// description of a ceph key, so its type tells it.
+func liveCephKeys(t testing.TB) []string {
+	t.Helper()
+	b, err := os.ReadFile("/proc/keys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, l := range strings.Split(string(b), "\n") {
+		// id flags usage timeout perm uid gid type [description]
+		if f := strings.Fields(l); len(f) > 7 && f[7] == "ceph" && !strings.ContainsRune(f[1], 'i') {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 func pattern(seed byte) []byte {
 	return bytes.Repeat([]byte{seed, 'e', 'c', 't', 'o'}, 64<<10/5+1)[:64<<10]
 }
@@ -141,9 +163,8 @@ func TestKrbdStage(t *testing.T) {
 		t.Fatalf("reading back: %v", err)
 	}
 	// The key is in no keyring and in no sysfs file.
-	keys, _ := os.ReadFile("/proc/keys")
-	if strings.Contains(string(keys), "ectobase:") {
-		t.Fatalf("a key stayed in a keyring:\n%s", keys)
+	if keys := liveCephKeys(t); len(keys) > 0 {
+		t.Fatalf("a key stayed in a keyring:\n%s", strings.Join(keys, "\n"))
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
 	m, ok, err := n.findUser(req.GetAttachmentId())
@@ -153,6 +174,59 @@ func TestKrbdStage(t *testing.T) {
 	config, _ := os.ReadFile("/sys/bus/rbd/devices/" + strconv.Itoa(m.ID) + "/config_info")
 	if strings.Contains(string(config), conn.Key) || !strings.Contains(string(config), "noshare") {
 		t.Fatalf("config_info: %s", config)
+	}
+}
+
+// TestKrbdConcurrentStagesLeaveNoKey stages attachments in parallel while
+// busy goroutines hold every P: a goroutine back from the add's long write
+// then waits for a P on another OS thread. Every mapping is made, and no
+// key is left in a keyring (a key in one thread's keyring is neither
+// found nor invalidated from another).
+func TestKrbdConcurrentStagesLeaveNoKey(t *testing.T) {
+	requireKrbd(t)
+	procs := max(4, runtime.NumCPU())
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+	// Idle OS threads, made before this test's keys: a keyring made on
+	// one thread later is not theirs.
+	var idle sync.WaitGroup
+	for range 4 * procs {
+		idle.Go(func() {
+			runtime.LockOSThread()
+			time.Sleep(10 * time.Millisecond)
+			runtime.UnlockOSThread()
+		})
+	}
+	idle.Wait()
+	n, _ := newNode(t)
+	const count = 8
+	reqs := make([]*volumenodev1alpha1.StageRequest, count)
+	for i := range reqs {
+		reqs[i] = stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
+		unstageLater(t, n, reqs[i])
+	}
+	var stop atomic.Bool
+	var busy sync.WaitGroup
+	for range procs {
+		busy.Go(func() {
+			for spins := 0; !stop.Load(); spins++ {
+			}
+		})
+	}
+	errs := make([]error, count)
+	var wg sync.WaitGroup
+	for i, req := range reqs {
+		wg.Go(func() { _, errs[i] = n.Stage(t.Context(), req) })
+	}
+	wg.Wait()
+	stop.Store(true)
+	busy.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("staging %s: %v", reqs[i].GetAttachmentId(), err)
+		}
+	}
+	if keys := liveCephKeys(t); len(keys) > 0 {
+		t.Fatalf("a key stayed in a keyring:\n%s", strings.Join(keys, "\n"))
 	}
 }
 

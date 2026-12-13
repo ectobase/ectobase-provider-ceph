@@ -55,7 +55,7 @@ func (o *Options) complete() error {
 		o.Log = slog.Default()
 	}
 	if o.kernel == nil {
-		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev"}
+		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev", log: o.Log}
 	}
 	o.deviceGID = -1
 	if o.DeviceGroup != "" {

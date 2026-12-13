@@ -184,9 +184,11 @@ Requirements:
   is refused per Stage with `FAILED_PRECONDITION`.
 - **One kernel client per attachment** (`noshare`): a Fence of one
   attachment's user never cuts off another's I/O.
-- **The key** reaches the kernel through the agent's process keyring (a
-  `ceph` key named in the mapping's options), and is invalidated once
-  mapped: no file, command line or `config_info` holds it.
+- **The key** reaches the kernel through the keyring of the agent thread
+  that writes the mapping (a `ceph` key named in the mapping's options,
+  the goroutine locked to its OS thread), and is invalidated as soon as
+  that write returns, with a 5 s timeout as a backstop: no file, command
+  line or `config_info` holds it.
 - **Device access.** The hypervisor opens `/dev/rbd<N>`: as root, or in
   `--device-group`.
 - **Reboot.** The state directory is on `/run`, a tmpfs: a reboot clears

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,8 +16,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
@@ -67,6 +66,7 @@ type kernel interface {
 type sysfsKernel struct {
 	bus string // /sys/bus/rbd
 	dev string // /dev
+	log *slog.Logger
 }
 
 func (k *sysfsKernel) Device(id int) string { return filepath.Join(k.dev, "rbd"+strconv.Itoa(id)) }
@@ -168,13 +168,12 @@ func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	keyID, err := unix.AddKey("ceph", name, secret, unix.KEY_SPEC_PROCESS_KEYRING)
+	// The key is in the writing thread's keyring for the write only: the
+	// kernel client copies it while it parses the options.
+	err = withKey(k.log, "ceph", name, secret, keyTTL, func() error {
+		return os.WriteFile(filepath.Join(k.bus, "add_single_major"), []byte(add), 0)
+	})
 	if err != nil {
-		return 0, fmt.Errorf("adding the key to the keyring: %w", err)
-	}
-	// The kernel client copies the key while mapping: gone afterwards.
-	defer func() { _, _ = unix.KeyctlInt(unix.KEYCTL_INVALIDATE, keyID, 0, 0, 0) }()
-	if err := os.WriteFile(filepath.Join(k.bus, "add_single_major"), []byte(add), 0); err != nil {
 		return 0, fmt.Errorf("mapping %s as %s: %w", s.Conn.Handle(), s.User, err)
 	}
 	// The device id: the mapping of this image by this user (one per
