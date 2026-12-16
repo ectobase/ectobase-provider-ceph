@@ -1,5 +1,29 @@
 # Operating ectobase-provider-ceph
 
+## Deployment: systemd or Kubernetes
+
+Both are supported, for each part.
+
+- **systemd**: the volumenode's example unit is
+  [deploy/systemd](../deploy/systemd/ectobase-ceph-volumenode.service); run
+  the volumepoollet the same way next to central, with its flags below.
+- **Kubernetes**: the Helm chart
+  [deploy/helm/ectobase-provider-ceph](../deploy/helm/ectobase-provider-ceph),
+  images `ghcr.io/ectobase/ectobase-ceph-volumepoollet` and
+  `…-volumenode` (`make images`; set `image.tag` to the revision it prints).
+  - `volumePools[]`: one volumepoollet Deployment per VolumePool, in
+    central, with the Secrets of its `ceph.conf` (key `ceph.conf`) and the
+    provider user's keyring (key `keyring`). It runs as uid 65532 with a
+    read-only root; `--state-dir` (the imports' scratch space) is an
+    emptyDir unless `volumepoollet.stateVolume` names a larger volume.
+  - `volumenode`: a DaemonSet on the hosts, next to core's poollet:
+    privileged (mapping needs `CAP_SYS_ADMIN` and a writable
+    `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
+    the host's routes), the host's `/dev`, `/sys`, `/run/ectobase` (the
+    socket and the state, shared with the poollet) and `/lib/modules`
+    (read-only; an init container loads `rbd`).
+  - Every flag is a `flags` value, at the binary's default.
+
 ## The pool
 
 One RADOS pool per VolumePool, with the rbd application, holding ectobase

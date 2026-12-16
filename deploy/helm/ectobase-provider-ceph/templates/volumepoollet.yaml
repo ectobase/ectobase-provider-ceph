@@ -1,0 +1,125 @@
+{{- if .Values.volumePools }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-volumepoollet
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+---
+# Core's volumepoollet in central: the ectobase API groups, the
+# leader-election Lease, events, and the pull Secrets of sourced Volumes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-volumepoollet
+  labels:
+    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+rules:
+  - apiGroups: ["compute.ectobase.dev", "storage.ectobase.dev", "runtime.ectobase.dev"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-volumepoollet
+  labels:
+    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-volumepoollet
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-volumepoollet
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- range .Values.volumePools }}
+{{- $name := printf "%s-volumepoollet-%s" $.Release.Name (required "volumePools[].name is required" .name) }}
+{{- $flags := mergeOverwrite (deepCopy $.Values.volumepoollet.flags) (deepCopy (.flags | default dict)) }}
+{{- $_ := set $flags "ceph-conf" "/etc/ceph/ceph.conf" }}
+{{- $_ := set $flags "ceph-keyring" "/etc/ceph/keyring" }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list $ "volumepoollet") | nindent 4 }}
+    ectobase.dev/volume-pool: {{ .name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ectobase.selectorLabels" (list $ "volumepoollet") | nindent 6 }}
+      ectobase.dev/volume-pool: {{ .name }}
+  template:
+    metadata:
+      labels:
+        {{- include "ectobase.labels" (list $ "volumepoollet") | nindent 8 }}
+        ectobase.dev/volume-pool: {{ .name }}
+    spec:
+      serviceAccountName: {{ $.Release.Name }}-volumepoollet
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: volumepoollet
+          image: {{ include "ectobase.image" (list $ $.Values.volumepoollet.image) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            {{- include "ectobase.flags" $flags | trim | nindent 12 }}
+            {{- with $.Values.volumepoollet.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: TMPDIR
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: ceph-conf
+              mountPath: /etc/ceph/ceph.conf
+              subPath: ceph.conf
+              readOnly: true
+            - name: keyring
+              mountPath: /etc/ceph/keyring
+              subPath: keyring
+              readOnly: true
+            - name: state
+              mountPath: {{ get $flags "state-dir" }}
+            - name: run
+              mountPath: /run/ectobase
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: ceph-conf
+          secret:
+            secretName: {{ required "volumePools[].cephConfSecret is required" .cephConfSecret }}
+        - name: keyring
+          secret:
+            secretName: {{ required "volumePools[].keyringSecret is required" .keyringSecret }}
+            defaultMode: 0440
+        - name: state
+          {{- toYaml $.Values.volumepoollet.stateVolume | nindent 10 }}
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

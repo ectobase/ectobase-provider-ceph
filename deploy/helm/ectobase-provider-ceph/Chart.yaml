@@ -1,0 +1,7 @@
+apiVersion: v2
+name: ectobase-provider-ceph
+description: The Ceph storage provider of ectobase - a volumepoollet per VolumePool and the krbd VolumeNode on every host.
+type: application
+version: 0.1.0
+# The images' tag; pass image.tag (make images prints it).
+appVersion: "dev"

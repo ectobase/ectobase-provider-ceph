@@ -1,0 +1,261 @@
+---
+# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ectobase-provider-ceph-volumepoollet
+  namespace: ectobase-system
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+
+---
+# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
+# Core's volumepoollet in central: the ectobase API groups, the
+# leader-election Lease, events, and the pull Secrets of sourced Volumes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ectobase-provider-ceph-volumepoollet
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: ["compute.ectobase.dev", "storage.ectobase.dev", "runtime.ectobase.dev"]
+    resources: ["*"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+
+---
+# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ectobase-provider-ceph-volumepoollet
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ectobase-provider-ceph-volumepoollet
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-provider-ceph-volumepoollet
+    namespace: ectobase-system
+
+---
+# Source: ectobase-provider-ceph/templates/volumenode.yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ectobase-provider-ceph-volumenode
+  namespace: ectobase-system
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumenode
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: ectobase-provider-ceph
+      app.kubernetes.io/component: volumenode
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: ectobase-provider-ceph
+        app.kubernetes.io/component: volumenode
+        app.kubernetes.io/name: ectobase-provider-ceph
+        app.kubernetes.io/version: "e2e"
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      # krbd reaches the monitors and OSDs on the host's routes.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector:
+        ectobase.dev/host: "true"
+      initContainers:
+        - name: modules
+          image: ghcr.io/ectobase/ectobase-ceph-volumenode:e2e
+          imagePullPolicy: IfNotPresent
+          command: [modprobe, rbd]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      containers:
+        - name: volumenode
+          image: ghcr.io/ectobase/ectobase-ceph-volumenode:e2e
+          imagePullPolicy: IfNotPresent
+          args:
+            - --endpoint=unix:///run/ectobase/ceph-volume-node.sock
+            - --log-level=info
+            - --map-timeout=30s
+            - --state-dir=/run/ectobase/ceph-volumenode
+          # Mapping needs CAP_SYS_ADMIN and a writable /sys/bus/rbd.
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: dev
+              mountPath: /dev
+            - name: sys
+              mountPath: /sys
+            - name: run
+              mountPath: /run/ectobase
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      volumes:
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: sys
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: run
+          hostPath:
+            path: /run/ectobase
+            type: DirectoryOrCreate
+        - name: modules
+          hostPath:
+            path: /lib/modules
+            type: Directory
+
+---
+# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ectobase-provider-ceph-volumepoollet-ceph-a
+  namespace: ectobase-system
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+    ectobase.dev/volume-pool: ceph-a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: ectobase-provider-ceph
+      app.kubernetes.io/component: volumepoollet
+      ectobase.dev/volume-pool: ceph-a
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: ectobase-provider-ceph
+        app.kubernetes.io/component: volumepoollet
+        app.kubernetes.io/name: ectobase-provider-ceph
+        app.kubernetes.io/version: "e2e"
+        app.kubernetes.io/managed-by: Helm
+        ectobase.dev/volume-pool: ceph-a
+    spec:
+      serviceAccountName: ectobase-provider-ceph-volumepoollet
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: volumepoollet
+          image: ghcr.io/ectobase/ectobase-ceph-volumepoollet:e2e
+          imagePullPolicy: IfNotPresent
+          args:
+            - --blocklist-duration=2h30m
+            - --call-timeout=30s
+            - --capacity=100Gi
+            - --ceph-conf=/etc/ceph/ceph.conf
+            - --ceph-keyring=/etc/ceph/keyring
+            - --ceph-pool=ectobase
+            - --ceph-user=ectobase
+            - --fence-blocklists-hosts=false
+            - --fence-session-grace=10s
+            - --import-min-throughput=1048576
+            - --import-retry-backoff=30s
+            - --import-throughput-grace=1m
+            - --import-throughput-window=1m
+            - --import-timeout=6h
+            - --leader-elect=true
+            - --leader-election-namespace=ectobase-system
+            - --lock-timeout=30s
+            - --max-concurrent-imports=4
+            - --max-import-attempts=5
+            - --metrics-bind-address=0
+            - --plain-http-registry=registry.e2e:5000
+            - --pool=ceph-a
+            - --prlimit=prlimit
+            - --provisioner=ceph.ectobase.dev
+            - --purge-budget=20s
+            - --qemu-img=qemu-img
+            - --registry-idle-timeout=2m
+            - --resync-interval=10s
+            - --runtime-endpoint=unix:///run/ectobase/ceph-volume-runtime.sock
+            - --snapshot-reap-interval=10m
+            - --state-dir=/var/lib/ectobase-ceph
+          env:
+            - name: TMPDIR
+              value: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: ceph-conf
+              mountPath: /etc/ceph/ceph.conf
+              subPath: ceph.conf
+              readOnly: true
+            - name: keyring
+              mountPath: /etc/ceph/keyring
+              subPath: keyring
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/ectobase-ceph
+            - name: run
+              mountPath: /run/ectobase
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: ceph-conf
+          secret:
+            secretName: ceph-conf
+        - name: keyring
+          secret:
+            secretName: ceph-keyring
+            defaultMode: 0440
+        - name: state
+          emptyDir: {}
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

@@ -264,10 +264,9 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
 
 ## Deployment
 
-See [docs/operations.md](docs/operations.md): flags, the provider's cephx
-caps, host requirements, the volume node's systemd unit
-([deploy/systemd](deploy/systemd/ectobase-ceph-volumenode.service)),
-Fencing and egress.
+See [docs/operations.md](docs/operations.md): systemd units or the Helm
+chart ([deploy/helm](deploy/helm/ectobase-provider-ceph)), flags, the
+provider's cephx caps, host requirements, Fencing and egress.
 
 ## Known gaps
 

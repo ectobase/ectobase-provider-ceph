@@ -1,0 +1,84 @@
+{{- if .Values.volumenode.enabled }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ .Release.Name }}-volumenode
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list . "volumenode") | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "ectobase.selectorLabels" (list . "volumenode") | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "ectobase.labels" (list . "volumenode") | nindent 8 }}
+    spec:
+      # krbd reaches the monitors and OSDs on the host's routes.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- with .Values.volumenode.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.volumenode.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: modules
+          image: {{ include "ectobase.image" (list . .Values.volumenode.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: [modprobe, rbd]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      containers:
+        - name: volumenode
+          image: {{ include "ectobase.image" (list . .Values.volumenode.image) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- include "ectobase.flags" .Values.volumenode.flags | trim | nindent 12 }}
+            {{- with .Values.volumenode.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # Mapping needs CAP_SYS_ADMIN and a writable /sys/bus/rbd.
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: dev
+              mountPath: /dev
+            - name: sys
+              mountPath: /sys
+            - name: run
+              mountPath: /run/ectobase
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      volumes:
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: sys
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: run
+          hostPath:
+            path: /run/ectobase
+            type: DirectoryOrCreate
+        - name: modules
+          hostPath:
+            path: /lib/modules
+            type: Directory
+{{- end }}

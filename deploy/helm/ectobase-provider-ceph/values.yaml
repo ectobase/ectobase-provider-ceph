@@ -1,0 +1,78 @@
+# Images: <registry>/<component image>:<tag>; tag defaults to the chart's appVersion.
+image:
+  registry: ghcr.io/ectobase
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# One volumepoollet Deployment per VolumePool, in central. Each entry's
+# flags are merged over volumepoollet.flags; its ceph.conf and keyring come
+# from Secrets (keys "ceph.conf" and "keyring").
+#   - name: ceph-a
+#     cephConfSecret: ceph-conf
+#     keyringSecret: ceph-keyring
+#     flags:
+#       pool: ceph-a
+#       provisioner: ceph.ectobase.dev
+#       capacity: 1Ti
+#       ceph-pool: ectobase
+#       ceph-user: ectobase
+volumePools: []
+volumepoollet:
+  image: ectobase-ceph-volumepoollet
+  # Scratch space of the qcow2 imports (--state-dir): an emptyDir unless
+  # set to a volume source.
+  stateVolume:
+    emptyDir: {}
+  # The flags of ectobase-ceph-volumepoollet, by name, with its defaults.
+  # --ceph-conf and --ceph-keyring are the mounted Secrets'.
+  flags:
+    allowed-registry: []
+    blocklist-duration: 2h30m
+    call-timeout: 30s
+    capacity: ""
+    ceph-pool: ""
+    ceph-user: admin
+    fence-blocklists-hosts: false
+    fence-session-grace: 10s
+    import-min-throughput: 1048576
+    import-retry-backoff: 30s
+    import-throughput-grace: 1m
+    import-throughput-window: 1m
+    import-timeout: 6h
+    kubeconfig: ""
+    leader-elect: true
+    leader-election-namespace: ectobase-system
+    lock-timeout: 30s
+    max-concurrent-imports: 4
+    max-import-attempts: 5
+    metrics-bind-address: "0"
+    plain-http-registry: []
+    pool: ""
+    pool-labels: ""
+    prlimit: prlimit
+    provisioner: ""
+    purge-budget: 20s
+    qemu-img: qemu-img
+    reachable-from: ""
+    registry-idle-timeout: 2m
+    resync-interval: 10s
+    runtime-endpoint: unix:///run/ectobase/ceph-volume-runtime.sock
+    snapshot-reap-interval: 10m
+    state-dir: /var/lib/ectobase-ceph
+    storage-cidr: []
+  extraArgs: []
+
+# The krbd VolumeNode on every host (DaemonSet), next to core's poollet.
+volumenode:
+  enabled: true
+  image: ectobase-ceph-volumenode
+  nodeSelector: {}
+  tolerations: []
+  # The flags of ectobase-ceph-volumenode, by name, with its defaults.
+  flags:
+    device-group: ""
+    endpoint: unix:///run/ectobase/ceph-volume-node.sock
+    log-level: info
+    map-timeout: 30s
+    state-dir: /run/ectobase/ceph-volumenode
+  extraArgs: []
