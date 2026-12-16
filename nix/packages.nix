@@ -21,6 +21,8 @@ let
     tags = [ "tentacle" ];
     buildInputs = [ ceph.dev ceph.lib ];
   };
+  # qemu-img with the rbd driver.
+  qemuImg = pkgs.qemu-utils.override { cephSupport = true; inherit ceph; };
   # krbd through sysfs: no go-ceph, a static binary.
   volumenode = goModule {
     pname = "ectobase-ceph-volumenode";
@@ -32,8 +34,9 @@ in
   ectobase-ceph-volumepoollet = volumepoollet;
   ectobase-ceph-volumenode = volumenode;
   # On PATH: the binary (the chart's exec probes), and qemu-img with the
-  # rbd driver (qemu_full) and prlimit, the defaults of --qemu-img and
-  # --prlimit.
+  # rbd driver and prlimit, the defaults of --qemu-img and --prlimit.
+  # qemu-utils (the tools only) with ceph: qemu_full's closure made the
+  # image 3.1 GB. Its ceph is the binary's, linked by go-ceph anyway.
   image-ectobase-ceph-volumepoollet = pkgs.dockerTools.buildLayeredImage {
     name = "ghcr.io/ectobase/ectobase-ceph-volumepoollet";
     tag = rev;
@@ -42,7 +45,7 @@ in
       Entrypoint = [ "${volumepoollet}/bin/ectobase-ceph-volumepoollet" ];
       User = "65532:65532";
       Env = [
-        "PATH=${lib.makeBinPath [ volumepoollet pkgs.qemu_full pkgs.util-linux.bin ]}"
+        "PATH=${lib.makeBinPath [ volumepoollet qemuImg pkgs.util-linux.bin ]}"
         "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
       ];
     };
