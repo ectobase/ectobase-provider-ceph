@@ -183,3 +183,31 @@ func TestMapUsesANodeMadeDuringMknod(t *testing.T) {
 		t.Fatalf("Unmap removed a node it did not make: %v", err)
 	}
 }
+
+// A node that is gone again between mknod's EEXIST and the stat after it
+// is not there yet: awaitDevice looks again and makes it.
+func TestMapRetriesANodeGoneAfterEEXIST(t *testing.T) {
+	k := newDevNodeKernel(t, 3, devNodeSpec(), 251, 48)
+	made := k.mknod
+	calls := 0
+	k.mknod = func(path string, mode uint32, dev uint64) error {
+		calls++
+		if calls == 1 {
+			return &os.PathError{Op: "mknod", Path: path, Err: unix.EEXIST}
+		}
+		return made(path, mode, dev)
+	}
+	id, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(k.mapTimeout))
+	if err != nil || id != 3 {
+		t.Fatalf("awaitDevice with a node gone after EEXIST = %d, %v; want 3", id, err)
+	}
+	if calls != 2 {
+		t.Fatalf("mknod called %d times, want 2", calls)
+	}
+	if err := k.Unmap(3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(k.dev, "rbd3")); !os.IsNotExist(err) {
+		t.Fatalf("the node awaitDevice made is still there: %v", err)
+	}
+}

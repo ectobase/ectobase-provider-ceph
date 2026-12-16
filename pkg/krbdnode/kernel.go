@@ -276,9 +276,12 @@ func (k *sysfsKernel) findDevice(s mapSpec, seen map[int]time.Time) (int, bool, 
 		if now.Sub(first) < k.nodeGrace {
 			continue
 		}
-		made, err := k.makeNode(m.ID)
+		there, made, err := k.makeNode(m.ID)
 		if err != nil {
 			return 0, false, fmt.Errorf("making %s: %w", k.Device(m.ID), err)
+		}
+		if !there {
+			continue
 		}
 		if made {
 			k.log.Info("made the device node: /dev is no devtmpfs", "device", k.Device(m.ID))
@@ -291,8 +294,9 @@ func (k *sysfsKernel) findDevice(s mapSpec, seen map[int]time.Time) (int, bool, 
 // makeNode makes mapping id's block device node from sysfs's major:minor,
 // mode 0600, and records it as made. A node that appears meanwhile (the
 // kernel's or udev's: mknod's EEXIST) is used, and not recorded: made is
-// false. k.mu is held.
-func (k *sysfsKernel) makeNode(id int) (made bool, err error) {
+// false. One gone again by the stat after EEXIST (removed meanwhile) is
+// not there yet: there is false, and the caller looks again. k.mu is held.
+func (k *sysfsKernel) makeNode(id int) (there, made bool, err error) {
 	dir := filepath.Join(k.bus, "devices", strconv.Itoa(id))
 	num := func(f string) (uint32, error) {
 		b, err := os.ReadFile(filepath.Join(dir, f))
@@ -304,24 +308,29 @@ func (k *sysfsKernel) makeNode(id int) (made bool, err error) {
 	}
 	major, err := num("major")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	minor, err := num("minor")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	switch err := k.mknod(k.Device(id), unix.S_IFBLK|0o600, unix.Mkdev(major, minor)); {
 	case errors.Is(err, unix.EEXIST):
-		_, err := os.Stat(k.Device(id))
-		return false, err
+		switch _, err := os.Stat(k.Device(id)); {
+		case errors.Is(err, os.ErrNotExist):
+			return false, false, nil
+		case err != nil:
+			return false, false, err
+		}
+		return true, false, nil
 	case err != nil:
-		return false, err
+		return false, false, err
 	}
 	if k.made == nil {
 		k.made = map[int]bool{}
 	}
 	k.made[id] = true
-	return true, nil
+	return true, true, nil
 }
 
 // busyGrace is how long Unmap retries a device that is open: udev opens a

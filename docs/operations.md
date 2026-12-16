@@ -63,9 +63,10 @@ Both are supported, for each part.
     most 2 s before it answers not ready (one operation at a time; a stuck
     one is shared by the probes that follow, not repeated). Liveness
     (`--live`) calls GetInfo, which never reaches Ceph, so a slow or
-    unreachable cluster makes the pod unready, not restarted. Every container has `resources` values (requests and a
-    memory limit; the volumepoollet's limit covers its imports' `qemu-img`).
-    The volumepoollet runs with `seccompProfile: RuntimeDefault`; the
+    unreachable cluster makes the pod unready, not restarted. Every
+    container has `resources` values (requests and a memory limit; the
+    volumepoollet's limit covers its imports' `qemu-img`). The
+    volumepoollet runs with `seccompProfile: RuntimeDefault`; the
     volumenode's says `Unconfined`, which privileged containers are anyway
     (and RuntimeDefault refuses the keyring calls a mapping makes).
   - Every flag is a `flags` value, at the binary's default.
