@@ -117,3 +117,16 @@ test-chart: ## Lint, render and validate the chart (kubeconform, Kubernetes 1.33
 .PHONY: chart-golden
 chart-golden: ## Rewrite the chart's golden file (deploy/helm/testdata) from its render
 	UPDATE_GOLDEN=1 hack/test-chart.sh $(CHART) ectobase-system e2e
+
+# The sibling checkouts make dev-workspace puts into ../go.work. Add
+# apiserver-kit to work on it too (its checkout is the v0.6.0-based fork).
+WORKSPACE_MODULES ?= ectobase ectobase/eri ectobase-provider-ceph ectobase-provider-cloud-hypervisor ectobase-provider-evpn
+
+.PHONY: dev-workspace
+dev-workspace: ## Write ../go.work using the sibling checkouts, for local multi-repo work (untracked; GOWORK=off ignores it)
+	hack/dev-workspace.sh $(WORKSPACE_MODULES)
+
+.PHONY: bump-core
+bump-core: ## Require core and its ERI module at REV, a pushed core commit: go.mod, go.sum and nix/vendor-hash
+	@test -n "$(REV)" || { echo "usage: make bump-core REV=<core commit>"; exit 2; }
+	hack/bump-core.sh $(REV) $(VENDOR_PACKAGE)
