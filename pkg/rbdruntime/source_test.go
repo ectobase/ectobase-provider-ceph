@@ -296,7 +296,9 @@ func TestImportMessagesShowNoRemoteDetail(t *testing.T) {
 		if info.GetState() != failed {
 			t.Fatalf("%s: the import ended %v", tag, info.GetState())
 		}
-		if m := info.GetMessage(); strings.Contains(m, secret) || strings.Contains(m, "text/html") || strings.Contains(m, "403") || strings.Contains(m, "status") {
+		// The message names the source, whose port may contain "403".
+		m := strings.ReplaceAll(info.GetMessage(), registry.Host, "<registry>")
+		if strings.Contains(m, secret) || strings.Contains(m, "text/html") || strings.Contains(m, "403") || strings.Contains(m, "status") {
 			t.Fatalf("%s: the message %q shows what the service answered", tag, info.GetMessage())
 		}
 	}
