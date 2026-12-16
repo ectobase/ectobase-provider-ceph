@@ -10,7 +10,9 @@
 #   - a module it lacks goes to modprobe (which finds no modules here);
 #   - both hold with an empty directory over /nix/store
 #     (volumenode.hostNixStore hides the image's store);
-#   - on a NixOS host, modprobe resolves rbd in the host's module tree.
+#   - on a NixOS host, modprobe resolves rbd and modinfo reads rbd and
+#     libceph in the host's module tree, through a scratch /nix/store that
+#     holds only the module tree's store paths (not the image's).
 set -euo pipefail
 
 image=${1:?usage: hack/test-load-modules.sh IMAGE}
@@ -43,16 +45,45 @@ for store in "" "-v $tmp/store:/nix/store:ro"; do
 done
 
 # On a NixOS host: the image's modprobe resolves rbd and its dependencies
-# in the host's module tree (volumenode.modulesPath) through the host's
-# /nix/store (volumenode.hostNixStore), without loading them.
+# in the host's module tree (volumenode.modulesPath), and its modinfo
+# reads (decompresses) both modules, without loading them. /nix/store is
+# a scratch store holding only the store paths the module tree links to
+# (volumenode.hostNixStore on another host: its store lacks the image's
+# paths), so the image's own store paths are hidden; the negative control
+# checks that they are.
 nixos=/run/booted-system/kernel-modules/lib/modules
 if [ -d "$nixos" ]; then
-  status=0
-  out=$(docker run --rm --network none -v "$nixos:/lib/modules:ro" -v /nix/store:/nix/store:ro \
-    --entrypoint /opt/ectobase/bin/modprobe "$image" --show-depends rbd 2>&1) || status=$?
+  tree=$(readlink -f "$nixos")
+  # The store paths the tree's symlinks lead to, and theirs in turn.
+  links() { find "$@" -type l -printf '%l\n' | grep -o '^/nix/store/[^/]*' | sort -u; }
+  paths=$(links "$tree")
+  while :; do
+    # shellcheck disable=SC2086
+    more=$(printf '%s\n' $paths $(links $paths) | sort -u)
+    [ "$more" = "$paths" ] && break
+    paths=$more
+  done
+  store=(--tmpfs /nix/store:ro)
+  for p in $paths; do store+=(-v "$p:$p:ro"); done
+  echo "scratch store: $(echo "$paths" | wc -l) store paths of the module tree"
+  nixrun() {
+    status=0
+    out=$(docker run --rm --network none -v "$tree:/lib/modules:ro" "${store[@]}" "$@" 2>&1) || status=$?
+  }
+
+  # Negative control: the image's entrypoint is in its own store.
+  nixrun "$image" --help
+  [ "$status" != 0 ] || fail "the image's own store is visible through the scratch store"
+
+  nixrun --entrypoint /opt/ectobase/bin/modprobe "$image" --show-depends rbd
   [ "$status" = 0 ] || fail "modprobe --show-depends rbd in the NixOS module tree"
   case $out in *ERROR*|*FATAL*) fail "modprobe --show-depends rbd in the NixOS module tree" ;; esac
   case $out in *libceph*) ;; *) fail "modprobe --show-depends rbd names no libceph" ;; esac
-  echo "ok modprobe resolves rbd in the NixOS module tree"
+  for m in rbd libceph; do
+    # kmod is modinfo by its name (busybox ash's exec -a).
+    nixrun --entrypoint /opt/ectobase/bin/sh "$image" -c "exec -a modinfo /opt/ectobase/bin/kmod -F name $m"
+    [ "$status" = 0 ] && [ "$out" = "$m" ] || fail "modinfo $m in the NixOS module tree (its file decompressed)"
+  done
+  echo "ok modprobe resolves rbd in the NixOS module tree, and modinfo reads rbd and libceph, through a scratch store"
 fi
 echo "ok load-modules.sh in $image"
