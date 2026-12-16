@@ -199,8 +199,10 @@ make test-vm     # the krbd tests, as root in NixOS VMs (needs /dev/kvm only)
 
 Or from outside the shell: `nix develop -c make test`.
 
-The sibling checkouts `../ectobase` (core and its `eri` module) and
-`../apiserver-kit` are used through `replace` lines in `go.mod`.
+Core and its `eri` module come from the Go module proxy at the commit
+`go.mod` pins (`make bump-core REV=<core commit>` moves it). For work across
+the repositories, `make dev-workspace` writes `../go.work`, which uses the
+sibling checkouts; `GOWORK=off` builds without it.
 
 go-ceph needs cgo and the build tag of the Ceph release: `tentacle` for Ceph
 20. Every `go` command passes `-tags tentacle` (the Makefile and
@@ -318,7 +320,5 @@ Fencing and egress.
   (its state is on `/run`); until then they are never pruned.
 - Without `--device-group` the hypervisor must run as root (the staged
   devices are root's, mode 0600).
-- Container images of the binaries are not built yet: a pure Nix flake cannot
-  build modules that `replace` sibling checkouts. They follow once core is
-  published. The Ceph test image will be published to GHCR from CI once the
-  remotes exist.
+- The images are not published yet (`make images` builds and loads them);
+  neither is the Ceph test image. CI will push both to GHCR.
