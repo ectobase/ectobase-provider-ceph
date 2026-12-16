@@ -38,7 +38,10 @@ Both are supported, for each part.
     privileged (mapping needs `CAP_SYS_ADMIN` and a writable
     `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
     the host's routes), the host's `/dev`, `/sys` and `/run/ectobase` (the
-    socket and the state, shared with the poollet).
+    socket and the state, shared with the poollet). Point core's poollet
+    at its socket: in core's chart, `poollet.flags.volume-node-endpoint:
+    unix:///run/ectobase/ceph-volume-node.sock` (this chart's
+    `volumenode.flags.endpoint`).
   - Loading `rbd`: an init container (`files/load-modules.sh`) runs
     `modprobe rbd` with the host's module tree (`volumenode.modulesPath`,
     default `/lib/modules`, read-only), unless `/sys/module/rbd` exists.
@@ -219,9 +222,10 @@ own import's.
 ## ectobase-ceph-volumenode
 
 One per host, next to core's poollet (`--volume-node-endpoint` = this
-`--endpoint`). It maps each staged volume with kernel RBD (krbd), as the
-attachment's own cephx user, and hands the hypervisor the block device
-(`VolumeDevice.block_path`, `/dev/rbd<N>`).
+`--endpoint`; with core's chart, `poollet.flags.volume-node-endpoint:
+unix:///run/ectobase/ceph-volume-node.sock`). It maps each staged volume
+with kernel RBD (krbd), as the attachment's own cephx user, and hands the
+hypervisor the block device (`VolumeDevice.block_path`, `/dev/rbd<N>`).
 
 | Flag | Default | Meaning |
 |---|---|---|

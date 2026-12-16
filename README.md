@@ -11,7 +11,9 @@ Ceph RBD storage for [ectobase](../ectobase):
   attachment's own cephx user, for cloud-hypervisor (`block_path`).
 - **`cmd/ectobase-ceph-volumepoollet`**: core's volumepoollet with the
   rbdruntime in-process. **`cmd/ectobase-ceph-volumenode`**: the host agent;
-  point core's poollet `--volume-node-endpoint` at it.
+  point core's poollet `--volume-node-endpoint` at it (core's chart:
+  `poollet.flags.volume-node-endpoint:
+  unix:///run/ectobase/ceph-volume-node.sock`).
 
 Both pass core's ERI conformance suites against a real Ceph cluster.
 
