@@ -19,9 +19,18 @@ Both are supported, for each part.
   - `volumenode`: a DaemonSet on the hosts, next to core's poollet:
     privileged (mapping needs `CAP_SYS_ADMIN` and a writable
     `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
-    the host's routes), the host's `/dev`, `/sys`, `/run/ectobase` (the
-    socket and the state, shared with the poollet) and `/lib/modules`
-    (read-only; an init container loads `rbd`).
+    the host's routes), the host's `/dev`, `/sys` and `/run/ectobase` (the
+    socket and the state, shared with the poollet).
+  - Loading `rbd`: an init container (`files/load-modules.sh`) runs
+    `modprobe rbd` with the host's module tree (`volumenode.modulesPath`,
+    default `/lib/modules`, read-only), unless `/sys/module/rbd` exists.
+    On NixOS `/lib/modules` is empty: set `modulesPath` to
+    `/run/booted-system/kernel-modules/lib/modules` and `hostNixStore:
+    true` (the tree is symlinks into `/nix/store`, mounted read-only in the
+    init container only; its `sh` and `modprobe` are static copies in
+    `/opt/ectobase/bin`, outside the store), or load `rbd` at boot
+    (`boot.kernelModules = [ "rbd" ]`) and set `volumenode.loadModules:
+    false`, which drops the init container and its volumes.
   - Every flag is a `flags` value, at the binary's default.
 
 ## The pool

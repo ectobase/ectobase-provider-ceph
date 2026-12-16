@@ -31,17 +31,32 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if .Values.volumenode.loadModules }}
       initContainers:
+        # Loads rbd unless /sys/module has it (files/load-modules.sh), with
+        # the image's static sh and modprobe (/opt/ectobase/bin), which the
+        # host's /nix/store does not hide.
         - name: modules
           image: {{ include "ectobase.image" (list . .Values.volumenode.image) }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: [modprobe, rbd]
+          command:
+            - /opt/ectobase/bin/sh
+            - -c
+            - {{ .Files.Get "files/load-modules.sh" | quote }}
+            - load-modules.sh
+            - rbd
           securityContext:
             privileged: true
           volumeMounts:
             - name: modules
               mountPath: /lib/modules
               readOnly: true
+            {{- if .Values.volumenode.hostNixStore }}
+            - name: nix-store
+              mountPath: /nix/store
+              readOnly: true
+            {{- end }}
+      {{- end }}
       containers:
         - name: volumenode
           image: {{ include "ectobase.image" (list . .Values.volumenode.image) }}
@@ -61,9 +76,6 @@ spec:
               mountPath: /sys
             - name: run
               mountPath: /run/ectobase
-            - name: modules
-              mountPath: /lib/modules
-              readOnly: true
       volumes:
         - name: dev
           hostPath:
@@ -77,8 +89,16 @@ spec:
           hostPath:
             path: /run/ectobase
             type: DirectoryOrCreate
+        {{- if .Values.volumenode.loadModules }}
         - name: modules
           hostPath:
-            path: /lib/modules
+            path: {{ .Values.volumenode.modulesPath }}
             type: Directory
+        {{- if .Values.volumenode.hostNixStore }}
+        - name: nix-store
+          hostPath:
+            path: /nix/store
+            type: Directory
+        {{- end }}
+        {{- end }}
 {{- end }}

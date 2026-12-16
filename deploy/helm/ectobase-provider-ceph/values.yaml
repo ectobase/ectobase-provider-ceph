@@ -68,6 +68,16 @@ volumenode:
   image: ectobase-ceph-volumenode
   nodeSelector: {}
   tolerations: []
+  # An init container loads rbd with modprobe, unless /sys/module already
+  # has it. false drops it (and its volumes): the host loads rbd at boot
+  # (NixOS: boot.kernelModules = [ "rbd" ]).
+  loadModules: true
+  # The host's module tree, mounted at /lib/modules in the init container.
+  # NixOS: /run/booted-system/kernel-modules/lib/modules, with hostNixStore.
+  modulesPath: /lib/modules
+  # Also mount the host's /nix/store (read-only) in the init container: the
+  # NixOS module tree is symlinks into it.
+  hostNixStore: false
   # The flags of ectobase-ceph-volumenode, by name, with its defaults.
   flags:
     device-group: ""

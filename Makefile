@@ -84,13 +84,14 @@ images: ## Build every image with Nix and load it into Docker
 	@set -e; for i in $(IMAGES); do docker load -i "$$(nix build --no-link --print-out-paths .#image-$$i)"; done
 
 .PHONY: test-images
-test-images: images ## Run each image's binary with --help
+test-images: images ## Run each image's binary with --help, and the chart's module-loading script in the volumenode image
 	@set -e; for i in $(IMAGES); do \
 		ref="ghcr.io/ectobase/$$i:$$(nix eval --raw .#image-$$i.imageTag)"; \
 		out="$$(docker run --rm "$$ref" --help 2>&1)" || { echo "$$ref --help failed: $$out"; exit 1; }; \
 		test -n "$$out" || { echo "$$ref --help printed nothing"; exit 1; }; \
 		echo "ok $$ref"; \
 	done
+	hack/test-load-modules.sh "ghcr.io/ectobase/ectobase-ceph-volumenode:$$(nix eval --raw .#image-ectobase-ceph-volumenode.imageTag)"
 
 .PHONY: push-images
 push-images: images ## Push every image to ghcr.io (for CI; needs a login)

@@ -46,15 +46,24 @@ in
       ];
     };
   };
-  # kmod: the DaemonSet's init container loads rbd. Root: mapping needs
-  # CAP_SYS_ADMIN.
+  # The chart's init container loads rbd (files/load-modules.sh) with a
+  # static sh (busybox) and modprobe (kmod), copied to /opt/ectobase/bin,
+  # outside /nix/store: on NixOS hosts the host's /nix/store is mounted
+  # over the image's, for the module tree's symlinks into it. Root:
+  # mapping needs CAP_SYS_ADMIN.
   image-ectobase-ceph-volumenode = pkgs.dockerTools.buildLayeredImage {
     name = "ghcr.io/ectobase/ectobase-ceph-volumenode";
     tag = rev;
-    contents = [ pkgs.kmod ];
+    extraCommands = ''
+      mkdir -p opt/ectobase/bin
+      cp ${pkgs.pkgsStatic.busybox}/bin/busybox opt/ectobase/bin/sh
+      cp ${pkgs.pkgsStatic.kmod}/bin/kmod opt/ectobase/bin/kmod
+      ln -s kmod opt/ectobase/bin/modprobe
+    '';
     config = {
       Entrypoint = [ "${volumenode}/bin/ectobase-ceph-volumenode" ];
       User = "0:0";
+      Env = [ "PATH=/opt/ectobase/bin" ];
     };
   };
 }

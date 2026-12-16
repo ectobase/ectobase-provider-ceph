@@ -99,10 +99,18 @@ spec:
       nodeSelector:
         ectobase.dev/host: "true"
       initContainers:
+        # Loads rbd unless /sys/module has it (files/load-modules.sh), with
+        # the image's static sh and modprobe (/opt/ectobase/bin), which the
+        # host's /nix/store does not hide.
         - name: modules
           image: ghcr.io/ectobase/ectobase-ceph-volumenode:e2e
           imagePullPolicy: IfNotPresent
-          command: [modprobe, rbd]
+          command:
+            - /opt/ectobase/bin/sh
+            - -c
+            - "#!/bin/sh\n# Copyright ectobase contributors\n# SPDX-License-Identifier: Apache-2.0\n#\n# load-modules.sh MODULE...: the volumenode's init container. Loads each\n# module that /sys/module lacks with modprobe, from the host's module tree\n# mounted at /lib/modules. A loaded (or built-in) module is skipped: kmod\n# fails even for a loaded module when the tree lacks it (NixOS's\n# /lib/modules is empty).\nset -eu\nfor m in \"$@\"; do\n  if [ -d \"/sys/module/$m\" ]; then\n    echo \"$m is loaded\"\n  else\n    modprobe \"$m\"\n    echo \"loaded $m\"\n  fi\ndone\n"
+            - load-modules.sh
+            - rbd
           securityContext:
             privileged: true
           volumeMounts:
@@ -128,9 +136,6 @@ spec:
               mountPath: /sys
             - name: run
               mountPath: /run/ectobase
-            - name: modules
-              mountPath: /lib/modules
-              readOnly: true
       volumes:
         - name: dev
           hostPath:
