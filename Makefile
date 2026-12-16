@@ -10,6 +10,9 @@ TEST_TIMEOUT ?= 30m
 # The Ceph test image: flake output ceph-test-image, tagged with nixpkgs'
 # ceph version. internal/cephtest's DefaultImage must match.
 CEPH_TEST_IMAGE ?= localhost/ectobase/ceph-test:20.2.4
+# envtest's kube-apiserver and etcd (setup-envtest, a tool of go.mod),
+# downloaded into bin/k8s: the volumepoollet's RBAC test runs central.
+ENVTEST_K8S_VERSION ?= 1.33.0
 
 .PHONY: all
 all: build
@@ -46,9 +49,13 @@ tidy: ## Tidy go.mod
 image: ## Build the Ceph test image with Nix and load it into Docker
 	"$$(nix build --no-link --print-out-paths .#ceph-test-image)" | docker load
 
+.PHONY: envtest-assets
+envtest-assets: ## Download envtest's kube-apiserver and etcd into bin/k8s and print their directory
+	@$(GO) tool setup-envtest use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path
+
 .PHONY: test
-test: image ## Run every test (needs Docker; the Ceph tests start the test image)
-	ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) $(GO) test -tags $(GOTAGS) -timeout $(TEST_TIMEOUT) ./... $(testargs)
+test: image ## Run every test (needs Docker; the Ceph tests start the test image; envtest for central)
+	KUBEBUILDER_ASSETS="$$($(MAKE) -s envtest-assets)" ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) $(GO) test -tags $(GOTAGS) -timeout $(TEST_TIMEOUT) ./... $(testargs)
 
 # The NixOS VM tests: the test binaries are built here, in the dev shell,
 # and run as root in VMs (nix/vmtest) that share this host's /nix/store.

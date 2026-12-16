@@ -22,7 +22,12 @@ Both are supported, for each part.
     status of Volumes, VolumeAttachments and Fences; creates (applies) its
     VolumePool and updates its status; holds its leader-election Lease
     (`get`, `create`, `update`); and records events. It deletes nothing
-    and has no access to the compute group.
+    and has no access to the compute group. Volumes and VolumeAttachments
+    need no `create`: a finalizer apply to one deleted since the cache
+    read it is guarded by its UID, and the apiserver answers it with a
+    "uid mismatch" conflict, not a create. `TestRunWithTheChartsRBAC`
+    shows the rules suffice: it runs the volumepoollet as the chart's
+    ServiceAccount (impersonated) against envtest and core's apiserver.
   - Secrets: the volumepoollet reads one kind, the pull Secret a sourced
     Volume names (`spec.source.image.pullSecretRef`), in the Volume's
     namespace when its import starts. `volumepoollet.secretAccess` says

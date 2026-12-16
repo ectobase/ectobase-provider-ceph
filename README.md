@@ -259,6 +259,12 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   qcow2+zstd disk, publishes, stages and reads it through krbd, and runs a
   volume across two nodes (migration, the lock handover, Promote, Fence,
   a re-stage).
+- `cmd/ectobase-ceph-volumepoollet`'s `TestRunWithTheChartsRBAC` runs
+  central (envtest's kube-apiserver and etcd, downloaded into `bin/k8s` by
+  `make envtest-assets`, and core's `ectobase-apiserver`, a Go tool of
+  `go.mod`) and the volumepoollet as the chart's ServiceAccount, with
+  only the chart's roles: a Volume and a grant are made and removed, and
+  no request is refused.
 - A whole `make test` takes a few minutes.
 - A Ceph version bump in nixpkgs changes the image tag: update
   `CEPH_TEST_IMAGE` in the Makefile and `cephtest.DefaultImage`, and the

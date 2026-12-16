@@ -7,6 +7,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -43,9 +44,15 @@ func run(args []string) int {
 		return 2
 	}
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&c.zap)))
-	log := ctrl.Log.WithName("setup")
+	return start(ctrl.SetupSignalHandler(), c)
+}
 
+// start runs the volumepoollet with c until ctx ends, and returns the exit
+// status.
+func start(ctx context.Context, c *config) int {
+	log := ctrl.Log.WithName("setup")
 	opts := c.options
+	var err error
 	if opts.Config, err = restConfig(c.kubeconfig); err != nil {
 		log.Error(err, "loading central's kubeconfig")
 		return 1
@@ -70,7 +77,7 @@ func run(args []string) int {
 		log.Error(err, "creating the volumepoollet")
 		return 1
 	}
-	if err := p.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := p.Start(ctx); err != nil {
 		log.Error(err, "running the volumepoollet")
 		return 1
 	}
