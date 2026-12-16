@@ -19,6 +19,17 @@ image:
 volumePools: []
 volumepoollet:
   image: ectobase-ceph-volumepoollet
+  # Where the volumepoollet may read Secrets: the pull Secret a sourced
+  # Volume names (spec.source.image.pullSecretRef), read in the Volume's
+  # namespace when its import starts. Nothing else reads Secrets.
+  #   namespaces: in those of secretNamespaces (a RoleBinding each);
+  #   cluster:    in every namespace, the Secrets of central's own
+  #               components too;
+  #   none:       nowhere: an import with a pull Secret fails.
+  # The default, namespaces with none listed, reads no Secret: list the
+  # tenant namespaces whose Volumes import from a private registry.
+  secretAccess: namespaces
+  secretNamespaces: []
   # Scratch space of the qcow2 imports (--state-dir): an emptyDir unless
   # set to a volume source.
   stateVolume:

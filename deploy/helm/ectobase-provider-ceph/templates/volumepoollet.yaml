@@ -1,4 +1,8 @@
 {{- if .Values.volumePools }}
+{{- $access := .Values.volumepoollet.secretAccess }}
+{{- if not (has $access (list "cluster" "namespaces" "none")) }}
+{{- fail (printf "volumepoollet.secretAccess must be cluster, namespaces or none, not %q" (toString $access)) }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -7,8 +11,11 @@ metadata:
   labels:
     {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
 ---
-# Core's volumepoollet in central: the ectobase API groups, the
-# leader-election Lease, events, and the pull Secrets of sourced Volumes.
+# What core's volumepoollet (pkg/volumepoollet) does in central: it caches
+# the pool's Volumes and VolumeAttachments, the VolumeClasses, VolumePools
+# and Fences; adds and drops its finalizers (patch) and applies their
+# status; applies its VolumePool (create on the first apply) and updates
+# its status; holds the leader-election Lease; and records events.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -16,18 +23,36 @@ metadata:
   labels:
     {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
 rules:
-  - apiGroups: ["compute.ectobase.dev", "storage.ectobase.dev", "runtime.ectobase.dev"]
-    resources: ["*"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumes/status"]
+    verbs: ["patch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumeclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumepools"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumepools/status"]
+    verbs: ["update"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["volumeattachments"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["volumeattachments/status", "fences/status"]
+    verbs: ["patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["fences"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update"]
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -43,6 +68,58 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Release.Name }}-volumepoollet
     namespace: {{ .Release.Namespace }}
+{{- if or (eq $access "cluster") (and (eq $access "namespaces") .Values.volumepoollet.secretNamespaces) }}
+---
+# The pull Secrets of sourced Volumes (spec.source.image.pullSecretRef),
+# read in the Volume's namespace when an import starts: in every namespace
+# (secretAccess: cluster) or in those of secretNamespaces (namespaces).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-volumepoollet-secrets
+  labels:
+    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+{{- if eq $access "cluster" }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-volumepoollet-secrets
+  labels:
+    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-volumepoollet-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-volumepoollet
+    namespace: {{ .Release.Namespace }}
+{{- else }}
+{{- range .Values.volumepoollet.secretNamespaces }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $.Release.Name }}-volumepoollet-secrets
+  namespace: {{ . }}
+  labels:
+    {{- include "ectobase.labels" (list $ "volumepoollet") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $.Release.Name }}-volumepoollet-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Release.Name }}-volumepoollet
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
 {{- range .Values.volumePools }}
 {{- $name := printf "%s-volumepoollet-%s" $.Release.Name (required "volumePools[].name is required" .name) }}

@@ -14,8 +14,11 @@ metadata:
 
 ---
 # Source: ectobase-provider-ceph/templates/volumepoollet.yaml
-# Core's volumepoollet in central: the ectobase API groups, the
-# leader-election Lease, events, and the pull Secrets of sourced Volumes.
+# What core's volumepoollet (pkg/volumepoollet) does in central: it caches
+# the pool's Volumes and VolumeAttachments, the VolumeClasses, VolumePools
+# and Fences; adds and drops its finalizers (patch) and applies their
+# status; applies its VolumePool (create on the first apply) and updates
+# its status; holds the leader-election Lease; and records events.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -27,18 +30,36 @@ metadata:
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
 rules:
-  - apiGroups: ["compute.ectobase.dev", "storage.ectobase.dev", "runtime.ectobase.dev"]
-    resources: ["*"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumes/status"]
+    verbs: ["patch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumeclasses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumepools"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumepools/status"]
+    verbs: ["update"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["volumeattachments"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["volumeattachments/status", "fences/status"]
+    verbs: ["patch"]
+  - apiGroups: ["runtime.ectobase.dev"]
+    resources: ["fences"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update"]
   - apiGroups: ["", "events.k8s.io"]
     resources: ["events"]
     verbs: ["create", "patch"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
 
 ---
 # Source: ectobase-provider-ceph/templates/volumepoollet.yaml

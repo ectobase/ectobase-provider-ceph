@@ -16,6 +16,24 @@ Both are supported, for each part.
     provider user's keyring (key `keyring`). It runs as uid 65532 with a
     read-only root; `--state-dir` (the imports' scratch space) is an
     emptyDir unless `volumepoollet.stateVolume` names a larger volume.
+  - The volumepoollet's RBAC in central is what core's volumepoollet
+    does: it watches the pool's Volumes and VolumeAttachments, the
+    VolumeClasses, VolumePools and Fences; patches its finalizers and the
+    status of Volumes, VolumeAttachments and Fences; creates (applies) its
+    VolumePool and updates its status; holds its leader-election Lease
+    (`get`, `create`, `update`); and records events. It deletes nothing
+    and has no access to the compute group.
+  - Secrets: the volumepoollet reads one kind, the pull Secret a sourced
+    Volume names (`spec.source.image.pullSecretRef`), in the Volume's
+    namespace when its import starts. `volumepoollet.secretAccess` says
+    where it may: `namespaces` (the default) in those listed in
+    `volumepoollet.secretNamespaces`, through a RoleBinding each; `cluster`
+    in every namespace (central's own Secrets too); `none` nowhere. The
+    default lists no namespace, so it reads no Secret: a Volume with a
+    pull Secret outside the list is not created; the volumepoollet retries
+    it, logging the `forbidden` error, until its namespace is listed.
+    Listing only the tenant namespaces that import from private registries
+    keeps a compromised volumepoollet from reading every Secret of central.
   - `volumenode`: a DaemonSet on the hosts, next to core's poollet:
     privileged (mapping needs `CAP_SYS_ADMIN` and a writable
     `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
