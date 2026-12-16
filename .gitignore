@@ -1,5 +1,7 @@
 /bin/
 *.coverprofile
+# core's ectobase-apiserver (internal/centraltest) writes its certificate here.
+apiserver.local.config/
 result
 result-*
 /ectobase-ceph-volumepoollet
