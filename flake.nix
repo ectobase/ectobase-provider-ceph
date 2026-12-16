@@ -8,11 +8,12 @@
     flake-utils.url = "github:numtide/flake-utils";
   };
 
-  outputs = { nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils, ... }:
     # Ceph is Linux only.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = import nixpkgs { inherit system; };
+        lib = pkgs.lib;
         ceph = pkgs.ceph;
         # qemu-img (qcow2 imports) needs the rbd block driver. The
         # default qemu and qemu-utils are built with cephSupport = false;
@@ -24,6 +25,7 @@
           text = builtins.readFile ./hack/ceph-test/ceph-test-bootstrap.sh;
         };
         vmtest = import ./nix/vmtest { inherit pkgs; };
+        k8sSchemas = pkgs.callPackage ./nix/k8s-schemas.nix { };
       in
       {
         # The NixOS VM tests (nix/vmtest); make test-vm runs the driver.
@@ -36,26 +38,42 @@
           hosts = [ "hostA" "hostB" ];
           testScript = builtins.readFile ./nix/vmtest/krbd-facts.py;
         };
+        # hack/test-chart.sh, offline (make test-chart runs it in the dev shell).
+        checks.chart = pkgs.callPackage ./nix/chart-check.nix {
+          inherit k8sSchemas;
+          src = lib.cleanSource ./.;
+          chart = "deploy/helm/ectobase-provider-ceph";
+          namespace = "ectobase-system";
+          golden = "e2e";
+        };
 
-        # The single-node Ceph cluster the tests run against (spec §6). Load
-        # it with `make image`. /var/lib/ceph is a volume: BlueStore needs
-        # O_DIRECT, which tmpfs lacks, and `docker run --rm` removes it.
-        packages.ceph-test-image = pkgs.dockerTools.streamLayeredImage {
-          name = "localhost/ectobase/ceph-test";
-          tag = ceph.version;
-          contents = with pkgs; [
-            cephTestBootstrap
-            ceph
-            bashInteractive
-            coreutils
-            gnugrep
-            dockerTools.fakeNss
-          ];
-          extraCommands = "mkdir -p tmp var/lib/ceph out && chmod 1777 tmp";
-          config = {
-            Entrypoint = [ "${cephTestBootstrap}/bin/ceph-test-bootstrap" ];
-            Env = [ "PATH=/bin" "HOME=/tmp" "TMPDIR=/tmp" ];
-            Volumes = { "/var/lib/ceph" = { }; };
+        # The binaries and their images (nix/packages.nix), x86_64-linux
+        # only, tagged with the revision; a dirty tree's ends in -dirty.
+        packages = lib.optionalAttrs (system == "x86_64-linux") (import ./nix/packages.nix {
+          inherit pkgs;
+          rev = self.shortRev or self.dirtyShortRev or "unknown";
+        }) // {
+          # The single-node Ceph cluster the tests run against (spec §6).
+          # Load it with `make image`. /var/lib/ceph is a volume: BlueStore
+          # needs O_DIRECT, which tmpfs lacks, and `docker run --rm`
+          # removes it.
+          ceph-test-image = pkgs.dockerTools.streamLayeredImage {
+            name = "localhost/ectobase/ceph-test";
+            tag = ceph.version;
+            contents = with pkgs; [
+              cephTestBootstrap
+              ceph
+              bashInteractive
+              coreutils
+              gnugrep
+              dockerTools.fakeNss
+            ];
+            extraCommands = "mkdir -p tmp var/lib/ceph out && chmod 1777 tmp";
+            config = {
+              Entrypoint = [ "${cephTestBootstrap}/bin/ceph-test-bootstrap" ];
+              Env = [ "PATH=/bin" "HOME=/tmp" "TMPDIR=/tmp" ];
+              Volumes = { "/var/lib/ceph" = { }; };
+            };
           };
         };
 
@@ -72,12 +90,16 @@
             oras
             distribution # the `registry` binary the OCI tests run
             docker-client
+            kubernetes-helm
+            kubeconform
           ];
           # go-ceph links librados and librbd through cgo.
           buildInputs = [ ceph.dev ceph.lib ];
           CGO_ENABLED = "1";
           CGO_CFLAGS = "-I${ceph.dev}/include";
           CGO_LDFLAGS = "-L${ceph.lib}/lib -Wl,-rpath,${ceph.lib}/lib";
+          # hack/test-chart.sh validates against these.
+          ECTOBASE_K8S_SCHEMAS = k8sSchemas;
         };
       });
 }
