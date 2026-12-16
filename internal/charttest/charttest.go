@@ -1,16 +1,17 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package charttest reads the flag values of a Helm chart, for the tests
-// that hold a chart's flags to its binary's.
+// Package charttest renders the Helm chart with helm template and reads its
+// values, for the tests of the chart and those that hold its flags to the
+// binaries'.
 package charttest
 
 import (
-	"fmt"
-	"maps"
+	"flag"
 	"os"
+	"reflect"
 	"slices"
-	"strconv"
+	"strings"
 	"testing"
 
 	"sigs.k8s.io/yaml"
@@ -39,29 +40,46 @@ func Flags(t testing.TB, values, component string) map[string]any {
 	return flags
 }
 
-// Args returns a chart component's flags as the chart's flags template
-// renders them, sorted by name: a list repeats its flag, an empty string
-// or list is left out, a number is an integer.
-func Args(t testing.TB, values, component string) []string {
+// FlagsAreTheDefaults requires that a component's rendered args, passed to
+// its binary's parse, give what parse gives for the flags the template sets
+// from other values (templateSet, by name) alone: every other flag the chart
+// renders is a flag of the binary, at its default.
+func FlagsAreTheDefaults[C any](t testing.TB, args []string, parse func([]string) (C, error), templateSet ...string) {
 	t.Helper()
-	flags := Flags(t, values, component)
-	var args []string
-	for _, name := range slices.Sorted(maps.Keys(flags)) {
-		switch x := flags[name].(type) {
-		case nil:
-		case []any:
-			for _, e := range x {
-				args = append(args, fmt.Sprintf("--%s=%v", name, e))
-			}
-		case string:
-			if x != "" {
-				args = append(args, "--"+name+"="+x)
-			}
-		case float64:
-			args = append(args, "--"+name+"="+strconv.FormatFloat(x, 'f', -1, 64))
-		default:
-			args = append(args, fmt.Sprintf("--%s=%v", name, x))
+	if len(args) == 0 {
+		t.Fatal("the chart renders no args")
+	}
+	var set []string
+	for _, a := range args {
+		name, _, _ := strings.Cut(strings.TrimPrefix(a, "--"), "=")
+		if slices.Contains(templateSet, name) {
+			set = append(set, a)
 		}
 	}
-	return args
+	want, err := parse(set)
+	if err != nil {
+		t.Fatalf("the template's own flags %v: %v", set, err)
+	}
+	got, err := parse(args)
+	if err != nil {
+		t.Fatalf("the chart's flags %v: %v", args, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the chart's flags %v give\n%+v\nwant the defaults\n%+v", args, got, want)
+	}
+}
+
+// EveryFlagIsAValue requires a value in flags (the component's flags
+// value) for every flag of fs but controller-runtime's zap-* logging flags
+// (extraArgs) and those the template sets from other values (templateSet).
+func EveryFlagIsAValue(t testing.TB, fs *flag.FlagSet, flags map[string]any, templateSet ...string) {
+	t.Helper()
+	fs.VisitAll(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Name, "zap-") || slices.Contains(templateSet, f.Name) {
+			return
+		}
+		if _, ok := flags[f.Name]; !ok {
+			t.Errorf("--%s has no value in the chart's flags", f.Name)
+		}
+	})
 }

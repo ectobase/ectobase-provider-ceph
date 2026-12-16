@@ -114,10 +114,10 @@ spec:
           image: ghcr.io/ectobase/ectobase-ceph-volumenode:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - --endpoint=unix:///run/ectobase/ceph-volume-node.sock
-            - --log-level=info
-            - --map-timeout=30s
-            - --state-dir=/run/ectobase/ceph-volumenode
+            - "--endpoint=unix:///run/ectobase/ceph-volume-node.sock"
+            - "--log-level=info"
+            - "--map-timeout=30s"
+            - "--state-dir=/run/ectobase/ceph-volumenode"
           # Mapping needs CAP_SYS_ADMIN and a writable /sys/bus/rbd.
           securityContext:
             privileged: true
@@ -191,37 +191,37 @@ spec:
           image: ghcr.io/ectobase/ectobase-ceph-volumepoollet:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - --blocklist-duration=2h30m
-            - --call-timeout=30s
-            - --capacity=100Gi
-            - --ceph-conf=/etc/ceph/ceph.conf
-            - --ceph-keyring=/etc/ceph/keyring
-            - --ceph-pool=ectobase
-            - --ceph-user=ectobase
-            - --fence-blocklists-hosts=false
-            - --fence-session-grace=10s
-            - --import-min-throughput=1048576
-            - --import-retry-backoff=30s
-            - --import-throughput-grace=1m
-            - --import-throughput-window=1m
-            - --import-timeout=6h
-            - --leader-elect=true
-            - --leader-election-namespace=ectobase-system
-            - --lock-timeout=30s
-            - --max-concurrent-imports=4
-            - --max-import-attempts=5
-            - --metrics-bind-address=0
-            - --plain-http-registry=registry.e2e:5000
-            - --pool=ceph-a
-            - --prlimit=prlimit
-            - --provisioner=ceph.ectobase.dev
-            - --purge-budget=20s
-            - --qemu-img=qemu-img
-            - --registry-idle-timeout=2m
-            - --resync-interval=10s
-            - --runtime-endpoint=unix:///run/ectobase/ceph-volume-runtime.sock
-            - --snapshot-reap-interval=10m
-            - --state-dir=/var/lib/ectobase-ceph
+            - "--blocklist-duration=2h30m"
+            - "--call-timeout=30s"
+            - "--capacity=100Gi"
+            - "--ceph-conf=/etc/ceph/ceph.conf"
+            - "--ceph-keyring=/etc/ceph/keyring"
+            - "--ceph-pool=ectobase"
+            - "--ceph-user=ectobase"
+            - "--fence-blocklists-hosts=false"
+            - "--fence-session-grace=10s"
+            - "--import-min-throughput=1048576"
+            - "--import-retry-backoff=30s"
+            - "--import-throughput-grace=1m"
+            - "--import-throughput-window=1m"
+            - "--import-timeout=6h"
+            - "--leader-elect=true"
+            - "--leader-election-namespace=ectobase-system"
+            - "--lock-timeout=30s"
+            - "--max-concurrent-imports=4"
+            - "--max-import-attempts=5"
+            - "--metrics-bind-address=0"
+            - "--plain-http-registry=registry.e2e:5000"
+            - "--pool=ceph-a"
+            - "--prlimit=prlimit"
+            - "--provisioner=ceph.ectobase.dev"
+            - "--purge-budget=20s"
+            - "--qemu-img=qemu-img"
+            - "--registry-idle-timeout=2m"
+            - "--resync-interval=10s"
+            - "--runtime-endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"
+            - "--snapshot-reap-interval=10m"
+            - "--state-dir=/var/lib/ectobase-ceph"
           env:
             - name: TMPDIR
               value: /tmp

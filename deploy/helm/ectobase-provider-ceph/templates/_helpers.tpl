@@ -1,6 +1,6 @@
 {{- /*
 The helpers every ectobase chart shares: core's chart holds the original,
-the providers' charts a copy (make sync-chart-helpers checks they match).
+the providers' charts a copy, kept the same by hand.
 */ -}}
 
 {{/* The image of a component: (list $ "<image>"). */}}
@@ -10,17 +10,18 @@ the providers' charts a copy (make sync-chart-helpers checks they match).
 {{- end -}}
 
 {{/* A flags map as container args, sorted by name: an empty string or
-list is left out, a list repeats its flag, a number is an integer. */}}
+list is left out, a list repeats its flag, a number is an integer; each arg
+is quoted. */}}
 {{- define "ectobase.flags" -}}
 {{- range $name, $v := . }}
 {{- if kindIs "slice" $v }}
 {{- range $v }}
-- --{{ $name }}={{ . }}
+- {{ printf "--%s=%v" $name . | quote }}
 {{- end }}
 {{- else if kindIs "float64" $v }}
-- --{{ $name }}={{ int64 $v }}
+- {{ printf "--%s=%d" $name (int64 $v) | quote }}
 {{- else if not (or (kindIs "invalid" $v) (eq (toString $v) "")) }}
-- --{{ $name }}={{ $v }}
+- {{ printf "--%s=%v" $name $v | quote }}
 {{- end }}
 {{- end }}
 {{- end -}}

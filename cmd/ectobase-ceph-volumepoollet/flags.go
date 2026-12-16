@@ -34,6 +34,16 @@ type config struct {
 }
 
 func parseFlags(args []string) (*config, error) {
+	fs, finish := newFlagSet()
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	return finish()
+}
+
+// newFlagSet returns the binary's flags, and a function that checks them
+// once parsed and returns the config.
+func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs := flag.NewFlagSet("ectobase-ceph-volumepoollet", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
@@ -96,35 +106,33 @@ func parseFlags(args []string) (*config, error) {
 	})
 	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumepoollet dials it.")
 	c.zap.BindFlags(fs)
-	if err := fs.Parse(args); err != nil {
-		return nil, err
-	}
-
-	if c.options.Pool == "" || c.options.Provisioner == "" || capacity == "" || c.ceph.KeyringPath == "" || c.ceph.Pool == "" {
-		return nil, errors.New("--pool, --provisioner, --capacity, --ceph-keyring and --ceph-pool are required")
-	}
-	if !strings.HasPrefix(c.runtimeEndpoint, "unix:///") {
-		return nil, fmt.Errorf("--runtime-endpoint %q: must be a unix socket, unix:///abs/path", c.runtimeEndpoint)
-	}
-	q, err := resource.ParseQuantity(capacity)
-	if err != nil {
-		return nil, fmt.Errorf("--capacity: %w", err)
-	}
-	c.options.Capacity = q
-	c.options.DisableLeaderElection = !leaderElect
-	if poolLabels != "" {
-		set, err := labels.ConvertSelectorToLabelsMap(poolLabels)
-		if err != nil {
-			return nil, fmt.Errorf("--pool-labels: %w", err)
+	return fs, func() (*config, error) {
+		if c.options.Pool == "" || c.options.Provisioner == "" || capacity == "" || c.ceph.KeyringPath == "" || c.ceph.Pool == "" {
+			return nil, errors.New("--pool, --provisioner, --capacity, --ceph-keyring and --ceph-pool are required")
 		}
-		c.options.Labels = set
-	}
-	if reachableFrom != "" {
-		sel, err := metav1.ParseToLabelSelector(reachableFrom)
-		if err != nil {
-			return nil, fmt.Errorf("--reachable-from: %w", err)
+		if !strings.HasPrefix(c.runtimeEndpoint, "unix:///") {
+			return nil, fmt.Errorf("--runtime-endpoint %q: must be a unix socket, unix:///abs/path", c.runtimeEndpoint)
 		}
-		c.options.ReachableFrom = sel
+		q, err := resource.ParseQuantity(capacity)
+		if err != nil {
+			return nil, fmt.Errorf("--capacity: %w", err)
+		}
+		c.options.Capacity = q
+		c.options.DisableLeaderElection = !leaderElect
+		if poolLabels != "" {
+			set, err := labels.ConvertSelectorToLabelsMap(poolLabels)
+			if err != nil {
+				return nil, fmt.Errorf("--pool-labels: %w", err)
+			}
+			c.options.Labels = set
+		}
+		if reachableFrom != "" {
+			sel, err := metav1.ParseToLabelSelector(reachableFrom)
+			if err != nil {
+				return nil, fmt.Errorf("--reachable-from: %w", err)
+			}
+			c.options.ReachableFrom = sel
+		}
+		return c, nil
 	}
-	return c, nil
 }
