@@ -117,6 +117,11 @@ spec:
       # krbd reaches the monitors and OSDs on the host's routes.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      # Privileged containers run Unconfined whatever the profile, so the
+      # pod says so. (RuntimeDefault would refuse a mapping's keyring calls.)
+      securityContext:
+        seccompProfile:
+          type: Unconfined
       nodeSelector:
         ectobase.dev/host: "true"
       initContainers:
@@ -132,6 +137,12 @@ spec:
             - "#!/bin/sh\n# Copyright ectobase contributors\n# SPDX-License-Identifier: Apache-2.0\n#\n# load-modules.sh MODULE...: the volumenode's init container. Loads each\n# module that /sys/module lacks with modprobe, from the host's module tree\n# mounted at /lib/modules. A loaded (or built-in) module is skipped: kmod\n# fails even for a loaded module when the tree lacks it (NixOS's\n# /lib/modules is empty).\nset -eu\nfor m in \"$@\"; do\n  if [ -d \"/sys/module/$m\" ]; then\n    echo \"$m is loaded\"\n  else\n    modprobe \"$m\"\n    echo \"loaded $m\"\n  fi\ndone\n"
             - load-modules.sh
             - rbd
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
           securityContext:
             privileged: true
           volumeMounts:
@@ -147,6 +158,24 @@ spec:
             - "--log-level=info"
             - "--map-timeout=30s"
             - "--state-dir=/run/ectobase/ceph-volumenode"
+          # The VolumeNode's Identity Probe.
+          readinessProbe:
+            exec:
+              command: [ectobase-ceph-volumenode, probe, "--endpoint=unix:///run/ectobase/ceph-volume-node.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: [ectobase-ceph-volumenode, probe, --live, "--endpoint=unix:///run/ectobase/ceph-volume-node.sock"]
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
           # Mapping needs CAP_SYS_ADMIN and a writable /sys/bus/rbd.
           securityContext:
             privileged: true
@@ -212,6 +241,8 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: volumepoollet
           image: ghcr.io/ectobase/ectobase-ceph-volumepoollet:e2e
@@ -248,6 +279,25 @@ spec:
             - "--runtime-endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"
             - "--snapshot-reap-interval=10m"
             - "--state-dir=/var/lib/ectobase-ceph"
+          # The in-process VolumeRuntime's Identity Probe: ready when Ceph
+          # answers; alive when the socket does.
+          readinessProbe:
+            exec:
+              command: [ectobase-ceph-volumepoollet, probe, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: [ectobase-ceph-volumepoollet, probe, --live, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            limits:
+              memory: 2Gi
+            requests:
+              cpu: 100m
+              memory: 256Mi
           env:
             - name: TMPDIR
               value: /tmp

@@ -21,15 +21,21 @@ import (
 
 	"github.com/ectobase/ectobase/pkg/volumepoollet"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/probe"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
 func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) int {
+	// probe [--endpoint=...] [--live]: the chart's exec probes.
+	if len(args) > 0 && args[0] == "probe" {
+		return probe.Run(args[1:], defaultRuntimeEndpoint, os.Stderr)
+	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumepoollet --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumepoollet probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
 		return 0
 	}
 	if err != nil {

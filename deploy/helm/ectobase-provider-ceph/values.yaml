@@ -30,6 +30,11 @@ volumepoollet:
   # tenant namespaces whose Volumes import from a private registry.
   secretAccess: namespaces
   secretNamespaces: []
+  # Requests, and a memory limit: the qcow2 imports' qemu-img processes
+  # (--max-concurrent-imports) run in the container.
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 2Gi}
   # Scratch space of the qcow2 imports (--state-dir): an emptyDir unless
   # set to a volume source.
   stateVolume:
@@ -79,6 +84,10 @@ volumenode:
   image: ectobase-ceph-volumenode
   nodeSelector: {}
   tolerations: []
+  # The VolumeNode's and the init container's.
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {memory: 256Mi}
   # An init container loads rbd with modprobe, unless /sys/module already
   # has it. false drops it (and its volumes): the host loads rbd at boot
   # (NixOS: boot.kernelModules = [ "rbd" ]).

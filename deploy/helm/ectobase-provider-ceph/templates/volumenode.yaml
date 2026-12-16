@@ -23,6 +23,11 @@ spec:
       # krbd reaches the monitors and OSDs on the host's routes.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      # Privileged containers run Unconfined whatever the profile, so the
+      # pod says so. (RuntimeDefault would refuse a mapping's keyring calls.)
+      securityContext:
+        seccompProfile:
+          type: Unconfined
       {{- with .Values.volumenode.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -45,6 +50,8 @@ spec:
             - {{ .Files.Get "files/load-modules.sh" | quote }}
             - load-modules.sh
             - rbd
+          resources:
+            {{- toYaml .Values.volumenode.resources | nindent 12 }}
           securityContext:
             privileged: true
           volumeMounts:
@@ -66,6 +73,20 @@ spec:
             {{- with .Values.volumenode.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          # The VolumeNode's Identity Probe.
+          readinessProbe:
+            exec:
+              command: [ectobase-ceph-volumenode, probe, {{ printf "--endpoint=%s" .Values.volumenode.flags.endpoint | quote }}]
+            periodSeconds: 10
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: [ectobase-ceph-volumenode, probe, --live, {{ printf "--endpoint=%s" .Values.volumenode.flags.endpoint | quote }}]
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.volumenode.resources | nindent 12 }}
           # Mapping needs CAP_SYS_ADMIN and a writable /sys/bus/rbd.
           securityContext:
             privileged: true

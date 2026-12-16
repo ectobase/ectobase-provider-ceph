@@ -31,8 +31,9 @@ in
 {
   ectobase-ceph-volumepoollet = volumepoollet;
   ectobase-ceph-volumenode = volumenode;
-  # qemu-img with the rbd driver (qemu_full) and prlimit on PATH: the
-  # defaults of --qemu-img and --prlimit.
+  # On PATH: the binary (the chart's exec probes), and qemu-img with the
+  # rbd driver (qemu_full) and prlimit, the defaults of --qemu-img and
+  # --prlimit.
   image-ectobase-ceph-volumepoollet = pkgs.dockerTools.buildLayeredImage {
     name = "ghcr.io/ectobase/ectobase-ceph-volumepoollet";
     tag = rev;
@@ -41,7 +42,7 @@ in
       Entrypoint = [ "${volumepoollet}/bin/ectobase-ceph-volumepoollet" ];
       User = "65532:65532";
       Env = [
-        "PATH=${lib.makeBinPath [ pkgs.qemu_full pkgs.util-linux.bin ]}"
+        "PATH=${lib.makeBinPath [ volumepoollet pkgs.qemu_full pkgs.util-linux.bin ]}"
         "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
       ];
     };
@@ -63,7 +64,8 @@ in
     config = {
       Entrypoint = [ "${volumenode}/bin/ectobase-ceph-volumenode" ];
       User = "0:0";
-      Env = [ "PATH=/opt/ectobase/bin" ];
+      # The binary by name too: the chart's exec probes.
+      Env = [ "PATH=/opt/ectobase/bin:${volumenode}/bin" ];
     };
   };
 }

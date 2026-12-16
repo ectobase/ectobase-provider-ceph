@@ -60,6 +60,10 @@ func TestRun(t *testing.T) {
 	if fi, err := os.Stat(strings.TrimPrefix(c.endpoint, "unix://")); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the VolumeNode socket: %v, %v; want mode 0600", fi.Mode(), err)
 	}
+	// The chart's exec probes: probe, the command.
+	if code := runMain([]string{"probe", "--endpoint=" + c.endpoint}); code != 0 {
+		t.Fatalf("probe: exit %d, want 0", code)
+	}
 	cancel()
 	select {
 	case err := <-done:

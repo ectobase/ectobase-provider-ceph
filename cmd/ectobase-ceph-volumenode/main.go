@@ -22,15 +22,21 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/ctlsock"
+	"github.com/ectobase/ectobase-provider-ceph/internal/probe"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
 )
 
 func main() { os.Exit(runMain(os.Args[1:])) }
 
 func runMain(args []string) int {
+	// probe [--endpoint=...] [--live]: the chart's exec probes.
+	if len(args) > 0 && args[0] == "probe" {
+		return probe.Run(args[1:], defaultEndpoint, os.Stderr)
+	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumenode [--endpoint=unix:///...] [--state-dir=DIR] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumenode probe [--endpoint=unix:///...] [--live] [--timeout=5s]")
 		return 0
 	}
 	if err != nil {

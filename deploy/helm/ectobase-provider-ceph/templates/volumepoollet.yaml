@@ -153,6 +153,8 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: volumepoollet
           image: {{ include "ectobase.image" (list $ $.Values.volumepoollet.image) }}
@@ -162,6 +164,21 @@ spec:
             {{- with $.Values.volumepoollet.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          # The in-process VolumeRuntime's Identity Probe: ready when Ceph
+          # answers; alive when the socket does.
+          readinessProbe:
+            exec:
+              command: [ectobase-ceph-volumepoollet, probe, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]
+            periodSeconds: 10
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: [ectobase-ceph-volumepoollet, probe, --live, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            {{- toYaml $.Values.volumepoollet.resources | nindent 12 }}
           env:
             - name: TMPDIR
               value: /tmp

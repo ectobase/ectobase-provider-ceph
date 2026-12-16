@@ -50,6 +50,10 @@ func TestServeRuntime(t *testing.T) {
 		t.Fatalf("the runtime socket: %v, %v; want mode 0600", fi.Mode(), err)
 	}
 
+	// The chart's exec probes: probe, the command.
+	if code := run([]string{"probe", "--endpoint=unix://" + sock}); code != 0 {
+		t.Fatalf("probe: exit %d, want 0", code)
+	}
 	info, err := volumepoollet.CheckEndpoint(t.Context(), conn)
 	if err != nil {
 		t.Fatalf("the volumepoollet's endpoint check failed: %v", err)
