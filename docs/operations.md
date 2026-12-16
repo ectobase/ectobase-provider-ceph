@@ -208,6 +208,15 @@ Requirements:
 - **root and the `rbd` module.** Mapping needs `CAP_SYS_ADMIN`; load `rbd`
   at boot (the example unit's `ExecStartPre`). The agent parses nothing a
   guest sends.
+- **`/dev`: preferably the host's devtmpfs**, where the kernel makes
+  `/dev/rbd<N>` as it maps (the chart mounts the host's `/dev`). In a
+  container whose `/dev` is a tmpfs (a kind node's, which the chart's
+  hostPath then is) the node never appears: when it has not 2 s after the
+  mapping did, the agent makes it from `/sys/bus/rbd/devices/<N>/major`
+  and `minor` (mode 0600, then `--device-group`'s 0660) and removes it
+  after the unmap. Nodes made before a restart of the agent stay after
+  their unmap; the next mapping of the same id uses them (rbd's single
+  major: an id's major:minor does not change).
 - **msgr2.** The kernel client speaks msgr2 (`ms_mode=prefer-crc`) to the
   monitors' v2 addresses of the connection's `mon_host`; a cluster with
   v1-only monitors is refused per Stage with `InvalidArgument`.

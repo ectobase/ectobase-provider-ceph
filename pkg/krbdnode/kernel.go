@@ -15,8 +15,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
@@ -87,7 +90,21 @@ type sysfsKernel struct {
 	// mapTimeout bounds a mapping: the kernel's mount_timeout, and the
 	// wait for its device.
 	mapTimeout time.Duration
-	log        *slog.Logger
+	// nodeGrace is how long Map waits for the kernel's /dev/rbd<N>
+	// (devtmpfs, udev) before it makes the node itself.
+	nodeGrace time.Duration
+	// mknod makes a device node: unix.Mknod; tests replace it.
+	mknod func(path string, mode uint32, dev uint64) error
+	log   *slog.Logger
+
+	// mu orders the lookups of a new mapping's device with the removals
+	// of mappings and their nodes (findDevice).
+	mu sync.Mutex
+	// made are the mappings whose node awaitDevice made, by id. A restart
+	// forgets them: their nodes stay after the unmap, and the next
+	// mapping of the id uses its node (rbd's single major: an id's
+	// major:minor does not change).
+	made map[int]bool
 }
 
 func (k *sysfsKernel) Device(id int) string { return filepath.Join(k.dev, "rbd"+strconv.Itoa(id)) }
@@ -199,20 +216,26 @@ func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("mapping %s as %s: %w", s.Conn.Handle(), s.User, err)
 	}
-	// The device id: the mapping of this image by this user (one per
-	// attachment), whose device node exists.
-	deadline := start.Add(k.mapTimeout)
+	return k.awaitDevice(ctx, s, start.Add(k.mapTimeout))
+}
+
+// awaitDevice returns the device id of spec's mapping: the mapping of this
+// image by this user (one per attachment), whose device node exists.
+//
+// The kernel makes /dev/rbd<N> on a devtmpfs /dev (udev may then change
+// its mode). A /dev that is no devtmpfs, a container's tmpfs as in a kind
+// node, never gets it: when the node has not appeared nodeGrace after the
+// mapping did, awaitDevice makes it from sysfs's major:minor, mode 0600
+// (share then sets the group's), and Unmap removes it.
+func (k *sysfsKernel) awaitDevice(ctx context.Context, s mapSpec, deadline time.Time) (int, error) {
+	seen := map[int]time.Time{}
 	for {
-		ms, err := k.Mappings()
+		id, ok, err := k.findDevice(s, seen)
 		if err != nil {
 			return 0, err
 		}
-		for _, m := range ms {
-			if m.matches(s) {
-				if _, err := os.Stat(k.Device(m.ID)); err == nil {
-					return m.ID, nil
-				}
-			}
+		if ok {
+			return id, nil
 		}
 		if time.Now().After(deadline) {
 			return 0, fmt.Errorf("mapped %s, but its device did not appear", s.Conn.Handle())
@@ -225,6 +248,73 @@ func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 	}
 }
 
+// findDevice returns the id of spec's mapping whose device node exists, or
+// that it made the node of: a mapping first seen (seen, by id) nodeGrace
+// ago or longer. It holds k.mu, as Unmap does over the removal of a
+// mapping and of its node: the id of a removed mapping may be reused at
+// once, and a lookup in between would find the old node and lose it.
+func (k *sysfsKernel) findDevice(s mapSpec, seen map[int]time.Time) (int, bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	ms, err := k.Mappings()
+	if err != nil {
+		return 0, false, err
+	}
+	now := time.Now()
+	for _, m := range ms {
+		if !m.matches(s) {
+			continue
+		}
+		if _, err := os.Stat(k.Device(m.ID)); err == nil {
+			return m.ID, true, nil
+		}
+		first, ok := seen[m.ID]
+		if !ok {
+			seen[m.ID] = now
+			continue
+		}
+		if now.Sub(first) < k.nodeGrace {
+			continue
+		}
+		if err := k.makeNode(m.ID); err != nil {
+			return 0, false, fmt.Errorf("making %s: %w", k.Device(m.ID), err)
+		}
+		k.log.Info("made the device node: /dev is no devtmpfs", "device", k.Device(m.ID))
+		return m.ID, true, nil
+	}
+	return 0, false, nil
+}
+
+// makeNode makes mapping id's block device node from sysfs's major:minor,
+// mode 0600, and records it as made. k.mu is held.
+func (k *sysfsKernel) makeNode(id int) error {
+	dir := filepath.Join(k.bus, "devices", strconv.Itoa(id))
+	num := func(f string) (uint32, error) {
+		b, err := os.ReadFile(filepath.Join(dir, f))
+		if err != nil {
+			return 0, err
+		}
+		n, err := strconv.ParseUint(strings.TrimSpace(string(b)), 10, 32)
+		return uint32(n), err
+	}
+	major, err := num("major")
+	if err != nil {
+		return err
+	}
+	minor, err := num("minor")
+	if err != nil {
+		return err
+	}
+	if err := k.mknod(k.Device(id), unix.S_IFBLK|0o600, unix.Mkdev(major, minor)); err != nil {
+		return err
+	}
+	if k.made == nil {
+		k.made = map[int]bool{}
+	}
+	k.made[id] = true
+	return nil
+}
+
 // busyGrace is how long Unmap retries a device that is open: udev opens a
 // new device for a moment to probe it, and EBUSY then says nothing about
 // the hypervisor.
@@ -233,9 +323,9 @@ const busyGrace = 3 * time.Second
 func (k *sysfsKernel) Unmap(id int) error {
 	deadline := time.Now().Add(busyGrace)
 	for {
-		err := os.WriteFile(filepath.Join(k.bus, "remove_single_major"), []byte(strconv.Itoa(id)), 0)
+		err := k.remove(id)
 		switch {
-		case errors.Is(err, syscall.ENOENT):
+		case err == nil:
 			return nil
 		case !errors.Is(err, syscall.EBUSY):
 			return err
@@ -244,6 +334,24 @@ func (k *sysfsKernel) Unmap(id int) error {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// remove removes mapping id (gone already: no error), and then the device
+// node awaitDevice made for it, under k.mu (see findDevice).
+func (k *sysfsKernel) remove(id int) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	err := os.WriteFile(filepath.Join(k.bus, "remove_single_major"), []byte(strconv.Itoa(id)), 0)
+	if err != nil && !errors.Is(err, syscall.ENOENT) {
+		return err
+	}
+	if k.made[id] {
+		if err := os.Remove(k.Device(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing the device node it made: %w", err)
+		}
+		delete(k.made, id)
+	}
+	return nil
 }
 
 func (k *sysfsKernel) Mappings() ([]mapping, error) {
