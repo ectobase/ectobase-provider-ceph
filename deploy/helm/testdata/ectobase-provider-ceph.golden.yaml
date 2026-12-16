@@ -158,7 +158,8 @@ spec:
             - "--log-level=info"
             - "--map-timeout=30s"
             - "--state-dir=/run/ectobase/ceph-volumenode"
-          # The VolumeNode's Identity Probe.
+          # The VolumeNode's Identity Probe (readiness) and GetInfo
+          # (liveness, --live).
           readinessProbe:
             exec:
               command: [ectobase-ceph-volumenode, probe, "--endpoint=unix:///run/ectobase/ceph-volume-node.sock"]
@@ -279,8 +280,10 @@ spec:
             - "--runtime-endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"
             - "--snapshot-reap-interval=10m"
             - "--state-dir=/var/lib/ectobase-ceph"
-          # The in-process VolumeRuntime's Identity Probe: ready when Ceph
-          # answers; alive when the socket does.
+          # Readiness: the in-process VolumeRuntime's Identity Probe, an OSD
+          # operation the server bounds to 2 s (not ready when Ceph is slow
+          # or out of reach). Liveness (--live): GetInfo, which never
+          # reaches Ceph, so a degraded cluster does not restart the pod.
           readinessProbe:
             exec:
               command: [ectobase-ceph-volumepoollet, probe, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]

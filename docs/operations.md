@@ -52,11 +52,13 @@ Both are supported, for each part.
     `/opt/ectobase/bin`, outside the store), or load `rbd` at boot
     (`boot.kernelModules = [ "rbd" ]`) and set `volumenode.loadModules:
     false`, which drops the init container and its volumes.
-  - Probes: exec probes run `<binary> probe --endpoint=<its socket>`, the
-    ERI Identity Probe over the socket: readiness wants it ready (the
-    volumepoollet's does an OSD operation), liveness (`--live`) only an
-    answer, so a Ceph cluster out of reach makes the pod unready, not
-    restarted. Every container has `resources` values (requests and a
+  - Probes: exec probes run `<binary> probe --endpoint=<its socket>`.
+    Readiness calls the ERI Identity Probe and wants it ready: the
+    volumepoollet's does an OSD operation, which the server waits for at
+    most 2 s before it answers not ready (one operation at a time; a stuck
+    one is shared by the probes that follow, not repeated). Liveness
+    (`--live`) calls GetInfo, which never reaches Ceph, so a slow or
+    unreachable cluster makes the pod unready, not restarted. Every container has `resources` values (requests and a
     memory limit; the volumepoollet's limit covers its imports' `qemu-img`).
     The volumepoollet runs with `seccompProfile: RuntimeDefault`; the
     volumenode's says `Unconfined`, which privileged containers are anyway

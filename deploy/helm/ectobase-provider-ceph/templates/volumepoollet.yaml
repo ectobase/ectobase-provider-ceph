@@ -164,8 +164,10 @@ spec:
             {{- with $.Values.volumepoollet.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          # The in-process VolumeRuntime's Identity Probe: ready when Ceph
-          # answers; alive when the socket does.
+          # Readiness: the in-process VolumeRuntime's Identity Probe, an OSD
+          # operation the server bounds to 2 s (not ready when Ceph is slow
+          # or out of reach). Liveness (--live): GetInfo, which never
+          # reaches Ceph, so a degraded cluster does not restart the pod.
           readinessProbe:
             exec:
               command: [ectobase-ceph-volumepoollet, probe, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]

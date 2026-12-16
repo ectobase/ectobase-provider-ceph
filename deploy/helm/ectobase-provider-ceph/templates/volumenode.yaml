@@ -73,7 +73,8 @@ spec:
             {{- with .Values.volumenode.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          # The VolumeNode's Identity Probe.
+          # The VolumeNode's Identity Probe (readiness) and GetInfo
+          # (liveness, --live).
           readinessProbe:
             exec:
               command: [ectobase-ceph-volumenode, probe, {{ printf "--endpoint=%s" .Values.volumenode.flags.endpoint | quote }}]
