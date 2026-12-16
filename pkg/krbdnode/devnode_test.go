@@ -160,3 +160,26 @@ func TestDefaultNodeGrace(t *testing.T) {
 		t.Fatalf("the sysfs kernel's node grace %v, mknod set %v", k.nodeGrace, k.mknod != nil)
 	}
 }
+
+// The kernel (or udev) makes the node between the lookup and mknod:
+// mknod's EEXIST is the node being there. awaitDevice uses it, and
+// Unmap leaves it, since it is not the provider's.
+func TestMapUsesANodeMadeDuringMknod(t *testing.T) {
+	k := newDevNodeKernel(t, 3, devNodeSpec(), 251, 48)
+	k.mknod = func(path string, _ uint32, _ uint64) error {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			return err
+		}
+		return &os.PathError{Op: "mknod", Path: path, Err: unix.EEXIST}
+	}
+	id, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(k.mapTimeout))
+	if err != nil || id != 3 {
+		t.Fatalf("awaitDevice with a node made during mknod = %d, %v; want 3", id, err)
+	}
+	if err := k.Unmap(3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(k.dev, "rbd3")); err != nil {
+		t.Fatalf("Unmap removed a node it did not make: %v", err)
+	}
+}
