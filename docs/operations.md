@@ -143,6 +143,53 @@ The keys it hands out:
 | `client.ecto-<attachment>` | `mon 'allow r'`; OSD: its image's objects only (README, *Security*); `rx` for a read-only publish |
 | `client.ectoimport.<volume>.<attempt>` | the same, read-write, for one qcow2 import's `qemu-img`; revoked when the import attempt ends |
 
+### Key types and the hosts' kernel
+
+Ceph 20 (tentacle) makes `aes256k` keys (AES256-CTS-HMAC384-192, a
+32-byte secret) unless told otherwise: a new cluster's monitors allow and
+prefer `aes256k` only (`ceph mon dump`: `auth_allowed_ciphers`,
+`auth_preferred_cipher`). The kernel client that maps the volumes (krbd)
+can use an `aes256k` key from **Linux 7.0** on, and in the 6.18 series
+from **6.18.66** (a backport); no other stable series has it (6.12 does
+not, as of 6.12.122). An older kernel refuses the key as the volumenode
+adds it to the keyring: `EINVAL`, and dmesg says `libceph: secret too big
+32` (kernels before 6.12.75 or 6.18.16 answer `ENOTSUPP`). Stage is then
+`FAILED_PRECONDITION`, saying so, and the Machine stays pending.
+
+For such hosts, give the attachments' users `aes` keys:
+
+1. Allow `aes` on the monitors, besides `aes256k`:
+
+   ```
+   ceph mon set auth_allowed_ciphers aes256k,aes
+   ```
+
+   While an insecure type (`aes`) is allowed, the monitors also allow
+   creating keys of it (`mon_auth_allow_insecure_key` defaults to true,
+   from their next health check, seconds later), and warn
+   `AUTH_INSECURE_KEYS_ALLOWED` and `AUTH_INSECURE_KEYS_CREATABLE`, and
+   `AUTH_INSECURE_CLIENT_KEY_TYPE` for the users with `aes` keys.
+2. Set the volumepoollet's `--attachment-key-type=aes` (chart:
+   `flags.attachment-key-type: aes`).
+
+Leave `auth_preferred_cipher` and `auth_service_cipher` at `aes256k`: the
+preferred cipher is only the type of new keys made without a type (the
+provider's own, the imports' users, and every other client's keep
+`aes256k`). A client's session keys follow its own key's type (the lower of
+it and the service's: Ceph's `KeyServer::_build_session_auth_info`), and
+the tickets the services' `aes256k` secrets seal are opaque to it. Linux
+6.12 maps with an `aes` key against monitors that prefer `aes256k`
+(`make test-vm-6.12`).
+
+Until the monitors allow `aes`, Publish is `FAILED_PRECONDITION` with
+Ceph's answer (`creating key with insecure key type ("aes") not allowed`,
+or `... cannot be used for auth (auth_allowed_ciphers)`); core retries it.
+The monitors check the type at every Publish, of an existing user too, so
+removing `aes` from the allowed ciphers later fails those Publishes, and the
+`aes` keys no longer authenticate. A user that exists keeps its key: the
+flag applies to the users made after it is set (a new attachment, or a
+re-Publish after Unpublish or Fence).
+
 ## ectobase-ceph-volumepoollet
 
 One per VolumePool, next to central (leader election picks one active
@@ -173,6 +220,7 @@ instance).
 | `--snapshot-reap-interval` | `10m` | how often every volume's snapshots are removed; negative: only at Publish, Unpublish and Fence (*Snapshots*) |
 | `--import-min-throughput` | `1048576` | bytes per second a layer download must average over each window, else the attempt fails (retried); negative: no floor |
 | `--import-throughput-window`, `--import-throughput-grace` | `1m`, `1m` | the window the floor is averaged over, and how long after the download's start it applies |
+| `--attachment-key-type` | none (the monitors' `auth_preferred_cipher`) | the key type of the attachments' users, `aes` or `aes256k`: `aes` for hosts whose kernel cannot use `aes256k` keys (*Key types and the hosts' kernel*) |
 | `--runtime-endpoint` | `unix:///run/ectobase/ceph-volume-runtime.sock` | the in-process VolumeRuntime's socket, mode 0600 |
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |
 
@@ -256,6 +304,11 @@ Requirements:
   after the unmap. Nodes made before a restart of the agent stay after
   their unmap; the next mapping of the same id uses them (rbd's single
   major: an id's major:minor does not change).
+- **A kernel that can use the attachments' keys.** Ceph 20 makes
+  `aes256k` keys, which krbd can use from Linux 7.0 and 6.18.66 on. On an
+  older kernel Stage is `FAILED_PRECONDITION` (`the kernel cannot use the
+  key`); give the attachments `aes` keys instead (*Key types and the
+  hosts' kernel*).
 - **msgr2.** The kernel client speaks msgr2 (`ms_mode=prefer-crc`) to the
   monitors' v2 addresses of the connection's `mon_host`; a cluster with
   v1-only monitors is refused per Stage with `InvalidArgument`.

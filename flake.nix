@@ -33,6 +33,13 @@
           name = "krbd";
           testScript = builtins.readFile ./nix/vmtest/gotests.py;
         };
+        # krbd on Linux 6.12, without aes256k keys: attachments with aes
+        # keys (make test-vm-6.12).
+        checks.vm-krbd-6-12 = vmtest.mkTest {
+          name = "krbd-6-12";
+          kernelPackages = pkgs.linuxPackages_6_12;
+          testScript = builtins.readFile ./nix/vmtest/krbd-6-12.py;
+        };
         checks.vm-krbd-facts = vmtest.mkTest {
           name = "krbd-facts";
           hosts = [ "hostA" "hostB" ];

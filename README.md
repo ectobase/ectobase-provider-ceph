@@ -197,6 +197,7 @@ make lint        # golangci-lint
 make image       # build the Ceph test image with Nix and load it into Docker
 make test        # loads the image, then runs every test against real Ceph
 make test-vm     # the krbd tests, as root in NixOS VMs (needs /dev/kvm only)
+make test-vm-6.12  # krbd on Linux 6.12, with aes attachment keys (no aes256k)
 ```
 
 Or from outside the shell: `nix develop -c make test`.
@@ -250,7 +251,13 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   `internal/cephtest` at the VM cluster (`ECTOBASE_CEPH_TEST_CONF`,
   `ECTOBASE_CEPH_TEST_KEYRING`) instead of a container. `make test` runs
   everything else and skips them. `nix/vmtest/krbd-facts.py`
-  (`vm-krbd-facts`) logs the krbd facts the node relies on.
+  (`vm-krbd-facts`) logs the krbd facts the node relies on. The hosts run
+  nixpkgs' default kernel (6.18), which maps with Ceph 20's `aes256k`
+  keys; `make test-vm-6.12` (`vm-krbd-6-12`, `nix/vmtest/krbd-6-12.py`)
+  boots Linux 6.12, which cannot: a Stage with such a key fails, naming
+  the cause, and, the monitors allowing `aes` too, `test/endtoend` maps
+  with the keys of `--attachment-key-type=aes`
+  (`ECTOBASE_ATTACHMENT_KEY_TYPE`).
 - `internal/blockio` reads and writes a staged device with `O_DIRECT`, as a
   hypervisor does, past the page cache.
 - `pkg/rbdruntime` and `pkg/krbdnode` run core's conformance suites

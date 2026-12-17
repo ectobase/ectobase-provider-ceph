@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
@@ -28,6 +29,7 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
@@ -54,6 +56,10 @@ func runTests(m *testing.M) int {
 	return cephtest.Run(m)
 }
 
+// keyTypeEnv, when set (the NixOS VM test of a kernel without aes256k
+// keys: nix/vmtest/krbd-6-12.py), is the provider's AttachmentKeyType.
+const keyTypeEnv = "ECTOBASE_ATTACHMENT_KEY_TYPE"
+
 func id(prefix string) string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
@@ -72,6 +78,7 @@ func TestImportPublishStageRead(t *testing.T) {
 	rt, err := rbdruntime.New(rbdruntime.Config{
 		ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(),
 		PlainHTTPRegistries: []string{registry.Host}, Log: slog.New(slog.DiscardHandler),
+		AttachmentKeyType: os.Getenv(keyTypeEnv),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +138,16 @@ func TestImportPublishStageRead(t *testing.T) {
 	pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if kt := os.Getenv(keyTypeEnv); kt != "" {
+		conn, err := rbdconn.Parse(pub.GetConnection())
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := base64.StdEncoding.DecodeString(conn.Key)
+		if typ, _, _ := rbdconn.KeyType(raw); rbdconn.KeyTypeName(typ) != kt {
+			t.Fatalf("the published key is of type %s, want %s", rbdconn.KeyTypeName(typ), kt)
+		}
 	}
 	st, err := vn.Stage(ctx, &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection()})
 	if err != nil {

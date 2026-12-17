@@ -6,11 +6,13 @@
 # for the tests that need root and krbd. The developer's host needs
 # /dev/kvm only: the VMs run as the user's processes.
 #
-# mkTest { name; hosts ? [ "hostA" ]; testScript; } returns
-# pkgs.testers.runNixOSTest's result. `make test-vm` runs its `.driver`
-# outside the Nix sandbox: the VMs then see the host's whole /nix/store,
-# so the Go test binaries the dev shell builds (and the dev shell's tools,
-# by PATH) run in them; copy_from_host hands the binaries over.
+# mkTest { name; hosts ? [ "hostA" ]; kernelPackages ? null; testScript; }
+# returns pkgs.testers.runNixOSTest's result; kernelPackages, when set,
+# is the hosts' kernel (pkgs.linuxPackages_6_12, say), else NixOS's
+# default. `make test-vm` runs its `.driver` outside the Nix sandbox: the
+# VMs then see the host's whole /nix/store, so the Go test binaries the dev
+# shell builds (and the dev shell's tools, by PATH) run in them;
+# copy_from_host hands the binaries over.
 #
 # The script's prelude (prelude.py) defines ceph_ready() and helpers.
 # ectobase-provider-cloud-hypervisor keeps a copy of this harness, with its
@@ -46,7 +48,8 @@ let
       serviceConfig.ExecStart = "${cephBootstrap}/bin/ceph-test-bootstrap";
     };
   };
-  hostNode = { ... }: common // {
+  hostNode = kernelPackages: { ... }: common // {
+    boot.kernelPackages = lib.mkIf (kernelPackages != null) kernelPackages;
     virtualisation.memorySize = 2048;
     virtualisation.diskSize = 2048;
     boot.kernelModules = [ "rbd" ];
@@ -54,10 +57,10 @@ let
   };
 in
 {
-  mkTest = { name, hosts ? [ "hostA" ], testScript }:
+  mkTest = { name, hosts ? [ "hostA" ], kernelPackages ? null, testScript }:
     pkgs.testers.runNixOSTest {
       inherit name;
-      nodes = { ceph = cephNode; } // lib.genAttrs hosts (_: hostNode);
+      nodes = { ceph = cephNode; } // lib.genAttrs hosts (_: hostNode kernelPackages);
       testScript = builtins.readFile ./prelude.py + "\n" + testScript;
     };
 }

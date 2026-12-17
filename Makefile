@@ -66,6 +66,14 @@ test: image ## Run every test (needs Docker; the Ceph tests start the test image
 VMTEST_BIN ?= $(CURDIR)/bin/vmtest
 VMTEST_RUN ?=
 
+# vmtest-driver runs flake check $(1)'s test driver, with the binaries of
+# $(VMTEST_BIN).
+define vmtest-driver
+	rt=$$(mktemp -d /tmp/vmt.XXXXXX) && trap 'rm -rf "$$rt"' EXIT && trap 'exit 130' INT TERM && \
+	cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' \
+		"$$(nix build --no-link --print-out-paths .#checks.$$(nix eval --raw --impure --expr builtins.currentSystem).$(1).driver)/bin/nixos-test-driver"
+endef
+
 .PHONY: test-vm
 test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
@@ -73,9 +81,16 @@ test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, 
 	echo 'TestCreateAndRemoveImage|TestVolumesAndUsers|TestReadOnlyUser' > $(VMTEST_BIN)/cephtest.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdnode.test ./pkg/krbdnode
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
-	rt=$$(mktemp -d /tmp/vmt.XXXXXX) && trap 'rm -rf "$$rt"' EXIT && trap 'exit 130' INT TERM && \
-	cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' \
-		"$$(nix build --no-link --print-out-paths .#checks.$$(nix eval --raw --impure --expr builtins.currentSystem).vm-krbd.driver)/bin/nixos-test-driver"
+	$(call vmtest-driver,vm-krbd)
+
+.PHONY: test-vm-6.12
+test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --attachment-key-type=aes, in NixOS VMs (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdnode.test ./pkg/krbdnode
+	echo 'TestKrbdOldKernelRefusesAES256K' > $(VMTEST_BIN)/krbdnode.test.run
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
+	echo 'TestImportPublishStageRead' > $(VMTEST_BIN)/endtoend.test.run
+	$(call vmtest-driver,vm-krbd-6-12)
 
 # The package whose vendor directory nix/vendor-hash pins.
 VENDOR_PACKAGE := ectobase-ceph-volumenode

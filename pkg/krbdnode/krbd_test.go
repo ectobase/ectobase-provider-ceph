@@ -6,6 +6,7 @@ package krbdnode
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"log/slog"
 	"os"
@@ -350,6 +351,37 @@ func TestKrbdUnsupportedFeature(t *testing.T) {
 	req := stageReq(t, vol, newID("att"), 1, active, false)
 	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("Stage of a journaling image: %v, want FailedPrecondition", err)
+	}
+}
+
+// noAES256KEnv, set to 1 by the NixOS VM test of a kernel without aes256k
+// keys (nix/vmtest/krbd-6-12.py), runs TestKrbdOldKernelRefusesAES256K.
+const noAES256KEnv = "ECTOBASE_KRBD_NO_AES256K"
+
+// TestKrbdOldKernelRefusesAES256K: on a kernel whose libceph predates
+// aes256k keys, Stage with one (the cluster's preferred type) is
+// FAILED_PRECONDITION naming the cause and the volumepoollet's
+// --attachment-key-type, and leaves no key in a keyring.
+func TestKrbdOldKernelRefusesAES256K(t *testing.T) {
+	requireKrbd(t)
+	if os.Getenv(noAES256KEnv) != "1" {
+		t.Skip("the kernel maps with aes256k keys (the other tests do): " + noAES256KEnv + " is for one that cannot")
+	}
+	n, _ := newNode(t)
+	vol := newVolume(t, nil)
+	req := stageReq(t, vol, newID("att"), 1, active, false)
+	conn, _ := rbdconn.Parse(req.GetConnection())
+	raw, _ := base64.StdEncoding.DecodeString(conn.Key)
+	if typ, _, _ := rbdconn.KeyType(raw); typ != rbdconn.KeyTypeAES256K {
+		t.Fatalf("the test user's key is of type %d, not aes256k: the monitors prefer another", typ)
+	}
+	_, err := n.Stage(t.Context(), req)
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "--attachment-key-type=aes") {
+		t.Fatalf("Stage with an aes256k key: %v; want FailedPrecondition naming --attachment-key-type=aes", err)
+	}
+	t.Logf("Stage with an aes256k key: %v", err)
+	if keys := liveCephKeys(t); len(keys) > 0 {
+		t.Fatalf("a key stayed in a keyring:\n%s", strings.Join(keys, "\n"))
 	}
 }
 
