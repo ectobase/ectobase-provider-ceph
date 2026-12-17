@@ -80,6 +80,9 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if errors.Is(err, errCapsConflict) {
 			return eristatus.Conflict("attachment %s is already published elsewhere: %v", att, err)
 		}
+		if errors.Is(err, errKeyTypeRefused) {
+			return status.Errorf(codes.FailedPrecondition, "publishing %s: %v; allow the key type on the monitors (ceph mon set auth_allowed_ciphers aes256k,aes), or change the attachment key type", att, err)
+		}
 		if err != nil {
 			return err
 		}

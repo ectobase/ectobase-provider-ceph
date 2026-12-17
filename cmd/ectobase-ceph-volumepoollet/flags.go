@@ -104,11 +104,15 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		c.ceph.PlainHTTPRegistries = append(c.ceph.PlainHTTPRegistries, v)
 		return nil
 	})
+	fs.StringVar(&c.ceph.AttachmentKeyType, "attachment-key-type", "", "cephx key type of the attachments' users (client.ecto-*): aes or aes256k; empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must allow it (auth_allowed_ciphers).")
 	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumepoollet dials it.")
 	c.zap.BindFlags(fs)
 	return fs, func() (*config, error) {
 		if c.options.Pool == "" || c.options.Provisioner == "" || capacity == "" || c.ceph.KeyringPath == "" || c.ceph.Pool == "" {
 			return nil, errors.New("--pool, --provisioner, --capacity, --ceph-keyring and --ceph-pool are required")
+		}
+		if err := rbdruntime.CheckKeyType(c.ceph.AttachmentKeyType); err != nil {
+			return nil, fmt.Errorf("--attachment-key-type: %w", err)
 		}
 		if !strings.HasPrefix(c.runtimeEndpoint, "unix:///") {
 			return nil, fmt.Errorf("--runtime-endpoint %q: must be a unix socket, unix:///abs/path", c.runtimeEndpoint)

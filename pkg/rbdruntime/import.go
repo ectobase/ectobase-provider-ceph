@@ -446,10 +446,10 @@ func (r *Runtime) importIdentity(ioctx *rados.IOContext, dir, id, user string) (
 		return "", err
 	}
 	entity := "client." + user
-	key, err := r.cluster.ensureEntity(entity, id, imageID, false)
+	key, err := r.cluster.ensureEntity(entity, id, imageID, false, "")
 	if errors.Is(err, errCapsConflict) {
 		if _, err = r.cluster.revokeEntity(entity, id); err == nil {
-			key, err = r.cluster.ensureEntity(entity, id, imageID, false)
+			key, err = r.cluster.ensureEntity(entity, id, imageID, false, "")
 		}
 	}
 	if err != nil {

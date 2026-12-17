@@ -5,6 +5,7 @@ package rbdconn_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -158,5 +159,34 @@ func TestConnectionRedactsKey(t *testing.T) {
 		if !strings.Contains(s, "rbd/v/disk") {
 			t.Errorf("the handle is not printed: %s", s)
 		}
+	}
+}
+
+// TestKeyType reads the type and secret length of keys ceph-authtool made
+// (--gen-print-key, and --key-type aes), and refuses what is no key.
+func TestKeyType(t *testing.T) {
+	for _, tc := range []struct {
+		key       string
+		typ, size int
+	}{
+		{"AgBBfCNrN0V2NSAAZaYBuqkMTrRirQfW3PnrO5AqEBzAEdos2V4uJQvuq1Y=", rbdconn.KeyTypeAES256K, 32},
+		{"AQBBfCNrbdfjNRAAy8HUjLNoSPOgYxEWQ76+nA==", rbdconn.KeyTypeAES, 16},
+	} {
+		raw, err := base64.StdEncoding.DecodeString(tc.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		typ, size, ok := rbdconn.KeyType(raw)
+		if !ok || typ != tc.typ || size != tc.size {
+			t.Errorf("KeyType(%s) = %d, %d, %v; want %d, %d", tc.key[:4], typ, size, ok, tc.typ, tc.size)
+		}
+	}
+	for _, raw := range [][]byte{nil, {1, 0}, make([]byte, 11)} {
+		if _, _, ok := rbdconn.KeyType(raw); ok {
+			t.Errorf("KeyType(%v) read a key", raw)
+		}
+	}
+	if rbdconn.KeyTypeName(rbdconn.KeyTypeAES) != "aes" || rbdconn.KeyTypeName(rbdconn.KeyTypeAES256K) != "aes256k" || rbdconn.KeyTypeName(7) != "7" {
+		t.Error("KeyTypeName")
 	}
 }

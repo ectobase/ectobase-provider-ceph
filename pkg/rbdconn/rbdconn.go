@@ -9,10 +9,12 @@
 package rbdconn
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
+	"strconv"
 	"strings"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -172,4 +174,39 @@ func Caps(pool, ns, image, imageID string, readOnly bool) (mon, osd string) {
 // CapsOn reports whether osd caps given by Caps are on namespace ns of pool.
 func CapsOn(osd, pool, ns string) bool {
 	return strings.Contains(osd, fmt.Sprintf(" pool=%s namespace=%s object_prefix ", pool, ns))
+}
+
+// The cephx key types (Ceph's CEPH_CRYPTO_*), the first field of a key.
+// Ceph 20's monitors create aes256k keys unless told otherwise
+// (auth_preferred_cipher, or get-or-create's key_type).
+const (
+	// KeyTypeAES ("aes"): AES-128-CBC, a 16-byte secret.
+	KeyTypeAES = 1
+	// KeyTypeAES256K ("aes256k", AES256KRB5): AES256-CTS-HMAC384-192, a
+	// 32-byte secret. The kernel client has it from Linux 7.0 (and 6.18.66).
+	KeyTypeAES256K = 2
+)
+
+// KeyType returns the type and secret length of a cephx key, its base64
+// decoded: a little-endian u16 type, the 8-byte creation time, a u16
+// length, the secret. ok is false for anything shorter than its length
+// says.
+func KeyType(raw []byte) (typ, secretLen int, ok bool) {
+	if len(raw) < 12 {
+		return 0, 0, false
+	}
+	typ, secretLen = int(binary.LittleEndian.Uint16(raw)), int(binary.LittleEndian.Uint16(raw[10:]))
+	return typ, secretLen, len(raw) >= 12+secretLen
+}
+
+// KeyTypeName is Ceph's name of key type typ, as get-or-create's key_type
+// takes it: "aes", "aes256k", or the number.
+func KeyTypeName(typ int) string {
+	switch typ {
+	case KeyTypeAES:
+		return "aes"
+	case KeyTypeAES256K:
+		return "aes256k"
+	}
+	return strconv.Itoa(typ)
 }

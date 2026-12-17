@@ -43,6 +43,7 @@ volumepoollet:
   # --ceph-conf and --ceph-keyring are the mounted Secrets'.
   flags:
     allowed-registry: []
+    attachment-key-type: ""
     blocklist-duration: 2h30m
     call-timeout: 30s
     capacity: ""

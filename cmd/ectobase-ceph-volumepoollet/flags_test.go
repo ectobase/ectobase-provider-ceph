@@ -154,3 +154,23 @@ func TestParseFlagsStorageCIDR(t *testing.T) {
 		t.Fatalf("default storage CIDRs %v", d.ceph.StorageCIDRs)
 	}
 }
+
+// TestParseFlagsAttachmentKeyType: --attachment-key-type takes Ceph's key
+// type names; none by default (the monitors' preferred type).
+func TestParseFlagsAttachmentKeyType(t *testing.T) {
+	for _, kt := range []string{"aes", "aes256k"} {
+		c, err := parseFlags(append(slices.Clone(required), "--attachment-key-type="+kt))
+		if err != nil || c.ceph.AttachmentKeyType != kt {
+			t.Errorf("--attachment-key-type=%s: %v, %+v", kt, err, c)
+		}
+	}
+	for _, bad := range []string{"AES", "des", "none", "preferred"} {
+		if _, err := parseFlags(append(slices.Clone(required), "--attachment-key-type="+bad)); err == nil {
+			t.Errorf("--attachment-key-type=%s was accepted", bad)
+		}
+	}
+	d, err := parseFlags(slices.Clone(required))
+	if err != nil || d.ceph.AttachmentKeyType != "" {
+		t.Fatalf("the default: %v, %q", err, d.ceph.AttachmentKeyType)
+	}
+}

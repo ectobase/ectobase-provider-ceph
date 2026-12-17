@@ -148,6 +148,16 @@ type Config struct {
 	// Unpublish and Fence remove them too. Negative: only those. Default
 	// DefaultSnapshotReapInterval.
 	SnapshotReapInterval time.Duration
+	// AttachmentKeyType is the cephx key type of the attachments' users
+	// (client.ecto-<attachment>), as Ceph names it for get-or-create's
+	// key_type: "aes" or "aes256k". Empty: the monitors'
+	// auth_preferred_cipher, aes256k on a new Ceph 20 cluster. A kernel
+	// client before Linux 7.0 (and 6.18.66) cannot use an aes256k key: for
+	// such hosts set "aes", which the monitors must allow
+	// (auth_allowed_ciphers), or Publish is FAILED_PRECONDITION. A user
+	// that exists keeps its key. The imports' users (qemu-img, librbd) keep
+	// the monitors' type.
+	AttachmentKeyType string
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -171,6 +181,9 @@ func (c *Config) complete() error {
 			return err
 		}
 		*p = abs
+	}
+	if err := CheckKeyType(c.AttachmentKeyType); err != nil {
+		return fmt.Errorf("rbdruntime config: AttachmentKeyType: %w", err)
 	}
 	if c.User == "" {
 		c.User = "admin"
@@ -228,6 +241,19 @@ func (c *Config) complete() error {
 	}
 	if c.Log == nil {
 		c.Log = slog.Default()
+	}
+	return nil
+}
+
+// KeyTypes are the cephx key types AttachmentKeyType takes, as Ceph names
+// them.
+var KeyTypes = []string{"aes", "aes256k"}
+
+// CheckKeyType checks that kt is one of KeyTypes, or empty (the monitors'
+// preferred type).
+func CheckKeyType(kt string) error {
+	if kt != "" && !slices.Contains(KeyTypes, kt) {
+		return fmt.Errorf("key type %q: want one of %s, or empty for the monitors' auth_preferred_cipher", kt, strings.Join(KeyTypes, ", "))
 	}
 	return nil
 }

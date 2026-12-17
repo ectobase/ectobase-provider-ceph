@@ -164,6 +164,17 @@ func errno(err error) int {
 // another volume or another read_only.
 var errCapsConflict = errors.New("the user exists with other caps")
 
+// errKeyTypeRefused: the monitors refuse to create a key of the type asked
+// for (Config.AttachmentKeyType): one they do not allow for auth
+// (auth_allowed_ciphers), or an insecure one (aes) while they allow
+// creating none (mon_auth_allow_insecure_key, which their next health
+// check turns on once aes is allowed).
+var errKeyTypeRefused = errors.New("the monitors refuse the key type")
+
+// keyTypeRefusals are in what the monitors answer, with EINVAL, to a
+// get-or-create whose key_type they refuse (AuthMonitor::get_cipher_type).
+var keyTypeRefusals = []string{"key type", "key with type", "AES256KRB5"}
+
 // mon runs a monitor command given as a JSON object.
 func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
 	b, err := json.Marshal(cmd)
@@ -183,21 +194,30 @@ func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
 }
 
 // ensureUser creates attachment id's cephx user with caps on the image
-// imageID in namespace ns (rbdconn.Caps), or returns the key of the one that
-// exists with the same caps (spec §3). Its errors never contain the key.
+// imageID in namespace ns (rbdconn.Caps), with a key of
+// Config.AttachmentKeyType, or returns the key of the one that exists with
+// the same caps (spec §3). Its errors never contain the key.
 func (c *cluster) ensureUser(attachmentID, ns, imageID string, readOnly bool) (string, error) {
-	return c.ensureEntity("client."+rbdconn.User(attachmentID), ns, imageID, readOnly)
+	return c.ensureEntity("client."+rbdconn.User(attachmentID), ns, imageID, readOnly, c.cfg.AttachmentKeyType)
 }
 
-// ensureEntity is ensureUser for any entity name.
-func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool) (string, error) {
+// ensureEntity is ensureUser for any entity name, with a key of keyType
+// (empty: the monitors' preferred type).
+func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool, keyType string) (string, error) {
 	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, readOnly)
-	out, err := c.mon(map[string]any{
+	cmd := map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": entity,
 		"caps":   []string{"mon", mon, "osd", osd},
 		"format": "json",
-	})
+	}
+	if keyType != "" {
+		cmd["key_type"] = keyType
+	}
+	out, err := c.mon(cmd)
+	if errno(err) == int(syscall.EINVAL) && slices.ContainsFunc(keyTypeRefusals, func(s string) bool { return strings.Contains(err.Error(), s) }) {
+		return "", fmt.Errorf("%s: %w %q: %w", entity, errKeyTypeRefused, keyType, err)
+	}
 	if errno(err) == int(syscall.EINVAL) {
 		return "", fmt.Errorf("%s: %w", entity, errCapsConflict)
 	}
