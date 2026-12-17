@@ -186,9 +186,14 @@ Ceph's answer (`creating key with insecure key type ("aes") not allowed`,
 or `... cannot be used for auth (auth_allowed_ciphers)`); core retries it.
 The monitors check the type at every Publish, of an existing user too, so
 removing `aes` from the allowed ciphers later fails those Publishes, and the
-`aes` keys no longer authenticate. A user that exists keeps its key: the
-flag applies to the users made after it is set (a new attachment, or a
-re-Publish after Unpublish or Fence).
+`aes` keys no longer authenticate. A user that exists keeps its key
+(get-or-create returns it, whatever its type): the flag applies to the
+users made after it is set (a new attachment, or a re-Publish after
+Unpublish or Fence). An attachment published before the flag keeps its
+`aes256k` key, and its Stage keeps failing, until its user is recreated:
+remove it, `ceph auth rm client.ecto-<attachment>`, and the next Publish
+(core's resync) makes it anew with the configured type. The provider never
+replaces a key on its own.
 
 ## ectobase-ceph-volumepoollet
 

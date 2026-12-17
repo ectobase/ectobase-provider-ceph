@@ -167,7 +167,8 @@ func TestKeyRefused(t *testing.T) {
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("keyRefused = %v lost %v", err, tc.err)
 			}
-			if tc.want && (!strings.Contains(err.Error(), "--attachment-key-type=aes") || !strings.Contains(err.Error(), "aes256k")) {
+			if tc.want && (!strings.Contains(err.Error(), "--attachment-key-type=aes") || !strings.Contains(err.Error(), "aes256k") ||
+				!strings.Contains(err.Error(), "until its user is recreated")) {
 				t.Fatalf("keyRefused = %v; want the cause and the volumepoollet's flag named", err)
 			}
 		})

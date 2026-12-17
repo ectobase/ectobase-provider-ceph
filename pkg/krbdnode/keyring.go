@@ -40,7 +40,8 @@ func keyRefused(err error, typ, secretLen int) error {
 	}
 	return fmt.Errorf("%w (key type %s, a %d-byte secret): the kernel's libceph is likely too old for aes256k keys, "+
 		"which it supports from Linux 7.0 and 6.18.66 on; for older kernels set the volumepoollet's --attachment-key-type=aes "+
-		"(the monitors must allow aes: auth_allowed_ciphers): %w",
+		"(the monitors must allow aes: auth_allowed_ciphers); an attachment published before the flag keeps its aes256k key "+
+		"until its user is recreated (ceph auth rm client.<user>; the next Publish makes it anew): %w",
 		errKeyUnsupported, rbdconn.KeyTypeName(typ), secretLen, err)
 }
 
