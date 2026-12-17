@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +77,8 @@ func setAllowedCiphers(t testing.TB, ciphers string) {
 // them, its user has an aes key, which opens the image.
 func TestPublishAttachmentKeyType(t *testing.T) {
 	ctx := context.Background()
+	// Restored last, after the users are gone: cleanups run in reverse.
+	t.Cleanup(func() { setAllowedCiphers(t, "aes256k") })
 	def := newRuntime(t)
 	id := newReadyVolume(t, def)
 	pub, err := publish(t, def, publishReq(newAttachmentID(), id, 1, active))
@@ -96,8 +100,6 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 	}
 	t.Logf("refused: %v", err)
 
-	// Restored last, after the users are gone (cleanups run in reverse).
-	t.Cleanup(func() { setAllowedCiphers(t, "aes256k") })
 	setAllowedCiphers(t, "aes256k,aes")
 	// The monitors allow creating keys of a type they allow (insecure:
 	// mon_auth_allow_insecure_key) from their next health check.
@@ -121,4 +123,54 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 		t.Fatalf("opening the image with the aes key: %v", err)
 	}
 	_ = img.Close()
+}
+
+// cephErr is a rados error with Ceph's errno.
+type cephErr int
+
+func (e cephErr) Error() string  { return fmt.Sprintf("rados: ret=%d", int(e)) }
+func (e cephErr) ErrorCode() int { return int(e) }
+
+// TestGetOrCreateError pins what Ceph 20.2.4's monitors answer to a
+// get-or-create whose key_type they refuse (AuthMonitor::get_cipher_type,
+// all with EINVAL) against a caps conflict (prepare_command), and that an
+// unknown EINVAL of a user that does not exist is the key type too.
+func TestGetOrCreateError(t *testing.T) {
+	monErr := func(errno int, info string) error {
+		return fmt.Errorf("mon command auth get-or-create: %w (%s)", cephErr(errno), info)
+	}
+	exists := func(ok bool) func() (bool, error) { return func() (bool, error) { return ok, nil } }
+	lookupFailed := errors.New("lookup failed")
+	for _, tc := range []struct {
+		name    string
+		keyType string
+		err     error
+		exists  func() (bool, error)
+		want    error
+	}{
+		{"insecure key type", "aes", monErr(-22, `creating key with insecure key type ("aes") not allowed`), exists(true), errKeyTypeRefused},
+		{"not in auth_allowed_ciphers", "aes", monErr(-22, "refusing to create key with type (aes) that cannot be used for auth (auth_allowed_ciphers)"), exists(true), errKeyTypeRefused},
+		{"monitors without AES256KRB5", "aes256k", monErr(-22, "all monitors must support FEATURE_CEPHX_AUTH_AES256K to use AES256KRB5 keys"), exists(true), errKeyTypeRefused},
+		{"the preferred type not allowed", "", monErr(-22, "refusing to create key with type (`preferred' AKA aes256k) that cannot be used for auth (auth_allowed_ciphers)"), exists(true), errKeyTypeRefused},
+		{"caps conflict", "aes", monErr(-22, "key for client.ecto-a exists but cap osd does not match"), exists(true), errCapsConflict},
+		{"caps conflict, no key type", "", monErr(-22, "key for client.ecto-a exists but cap osd does not match"), exists(true), errCapsConflict},
+		{"another EINVAL, the user missing", "aes", monErr(-22, "something new"), exists(false), errKeyTypeRefused},
+		{"another EINVAL, the user there", "aes", monErr(-22, "something new"), exists(true), errCapsConflict},
+		{"another EINVAL, the lookup failed", "aes", monErr(-22, "something new"), func() (bool, error) { return false, lookupFailed }, lookupFailed},
+		{"not EINVAL", "aes", monErr(-13, "access denied"), exists(false), cephErr(-13)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := getOrCreateError("client.ecto-a", tc.keyType, tc.err, tc.exists); !errors.Is(err, tc.want) {
+				t.Fatalf("getOrCreateError = %v; want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestKeyTypeHint(t *testing.T) {
+	for kt, want := range map[string]string{"aes": "auth_allowed_ciphers aes256k,aes", "aes256k": "allow aes256k", "": "auth_preferred_cipher"} {
+		if got := keyTypeHint(kt); !strings.Contains(got, want) {
+			t.Errorf("keyTypeHint(%q) = %q; want it to say %q", kt, got, want)
+		}
+	}
 }

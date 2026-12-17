@@ -171,9 +171,57 @@ var errCapsConflict = errors.New("the user exists with other caps")
 // check turns on once aes is allowed).
 var errKeyTypeRefused = errors.New("the monitors refuse the key type")
 
+// keyTypeHint says what makes the monitors create keys of keyType
+// (Config.AttachmentKeyType).
+func keyTypeHint(keyType string) string {
+	switch keyType {
+	case "aes":
+		return "allow aes on the monitors besides aes256k: ceph mon set auth_allowed_ciphers aes256k,aes"
+	case "aes256k":
+		return "the monitors must allow aes256k (auth_allowed_ciphers), and all of them support it (Ceph 20)"
+	}
+	return "the monitors' auth_preferred_cipher must be one of their auth_allowed_ciphers"
+}
+
 // keyTypeRefusals are in what the monitors answer, with EINVAL, to a
 // get-or-create whose key_type they refuse (AuthMonitor::get_cipher_type).
 var keyTypeRefusals = []string{"key type", "key with type", "AES256KRB5"}
+
+// getOrCreateError classifies the error of a get-or-create of entity with a
+// key of keyType. EINVAL is a key type the monitors refuse when their
+// answer says so (keyTypeRefusals), or, keyType set, when the entity does
+// not exist (exists): only an existing user's caps can conflict. Any other
+// EINVAL is errCapsConflict; other errors are returned as they are.
+func getOrCreateError(entity, keyType string, err error, exists func() (bool, error)) error {
+	if errno(err) != int(syscall.EINVAL) {
+		return err
+	}
+	refused := slices.ContainsFunc(keyTypeRefusals, func(s string) bool { return strings.Contains(err.Error(), s) })
+	if !refused && keyType != "" {
+		ok, xerr := exists()
+		if xerr != nil {
+			return fmt.Errorf("%s: %w; looking the user up: %w", entity, err, xerr)
+		}
+		refused = !ok
+	}
+	if !refused {
+		return fmt.Errorf("%s: %w", entity, errCapsConflict)
+	}
+	name := keyType
+	if name == "" {
+		name = "(the monitors' auth_preferred_cipher)"
+	}
+	return fmt.Errorf("%s: %w %s: %w", entity, errKeyTypeRefused, name, err)
+}
+
+// entityExists reports whether cephx entity exists.
+func (c *cluster) entityExists(entity string) (bool, error) {
+	_, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
+	if errno(err) == int(syscall.ENOENT) {
+		return false, nil
+	}
+	return err == nil, err
+}
 
 // mon runs a monitor command given as a JSON object.
 func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
@@ -215,14 +263,8 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool, keyTyp
 		cmd["key_type"] = keyType
 	}
 	out, err := c.mon(cmd)
-	if errno(err) == int(syscall.EINVAL) && slices.ContainsFunc(keyTypeRefusals, func(s string) bool { return strings.Contains(err.Error(), s) }) {
-		return "", fmt.Errorf("%s: %w %q: %w", entity, errKeyTypeRefused, keyType, err)
-	}
-	if errno(err) == int(syscall.EINVAL) {
-		return "", fmt.Errorf("%s: %w", entity, errCapsConflict)
-	}
 	if err != nil {
-		return "", err
+		return "", getOrCreateError(entity, keyType, err, func() (bool, error) { return c.entityExists(entity) })
 	}
 	var users []struct {
 		Key string `json:"key"`
