@@ -180,10 +180,14 @@ func (n *Node) response(id int) *volumenodev1alpha1.StageResponse {
 
 // mapErr is a failed mapping's status: an image with a feature the kernel
 // lacks (ENXIO) is FAILED_PRECONDITION, a mapping to remove that is open
-// (errBusy) CONFLICT, anything else Unavailable.
+// (errBusy) CONFLICT, a key the kernel cannot use (errKeyUnsupported)
+// FAILED_PRECONDITION too, anything else Unavailable.
 func mapErr(att string, err error) error {
 	if errors.Is(err, errBusy) {
 		return eristatus.Conflict("staging %s: %v", att, err)
+	}
+	if errors.Is(err, errKeyUnsupported) {
+		return status.Errorf(codes.FailedPrecondition, "staging %s: %v", att, err)
 	}
 	if errors.Is(err, syscall.ENXIO) {
 		return status.Errorf(codes.FailedPrecondition, "staging %s: the kernel cannot map the image (a feature it lacks?): %v", att, err)

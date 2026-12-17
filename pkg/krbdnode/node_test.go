@@ -9,11 +9,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -139,6 +141,10 @@ func TestStageRefuses(t *testing.T) {
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("an image with a feature the kernel lacks: %v, want FailedPrecondition", err)
+	}
+	k.mapErr = keyRefused(fmt.Errorf("%w: %w", errAddKey, syscall.EINVAL), rbdconn.KeyTypeAES256K, 32)
+	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "--attachment-key-type") {
+		t.Errorf("an aes256k key the kernel refuses: %v, want FailedPrecondition naming --attachment-key-type", err)
 	}
 	// The failed Stage did not tombstone the attachment.
 	k.mapErr = nil

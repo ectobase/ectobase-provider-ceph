@@ -203,6 +203,9 @@ func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("the key is not base64: %w", err)
 	}
+	// The key's type, read before withKey clears the secret, says why the
+	// keyring may refuse it.
+	typ, secretLen, _ := rbdconn.KeyType(secret)
 	name := keyName(s.User)
 	add, err := addString(s, name, k.mapTimeout)
 	if err != nil {
@@ -214,7 +217,7 @@ func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 		return os.WriteFile(filepath.Join(k.bus, "add_single_major"), []byte(add), 0)
 	})
 	if err != nil {
-		return 0, fmt.Errorf("mapping %s as %s: %w", s.Conn.Handle(), s.User, err)
+		return 0, fmt.Errorf("mapping %s as %s: %w", s.Conn.Handle(), s.User, keyRefused(err, typ, secretLen))
 	}
 	return k.awaitDevice(ctx, s, start.Add(k.mapTimeout))
 }

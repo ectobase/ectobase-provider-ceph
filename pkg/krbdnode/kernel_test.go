@@ -5,9 +5,12 @@ package krbdnode
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -134,5 +137,39 @@ func TestFakeMapRedactsKey(t *testing.T) {
 		if strings.Contains(out, "SECRETKEY") {
 			t.Errorf("the key is printed: %s", out)
 		}
+	}
+}
+
+// TestKeyRefused: the kernel's EINVAL (CEPH_MAX_KEY_LEN, 16 bytes before
+// libceph knew aes256k) or ENOTSUPP (older: an unknown key type) for an
+// aes256k key's add to the keyring says why; another key, errno or step
+// is passed on as it is.
+func TestKeyRefused(t *testing.T) {
+	add := func(e error) error { return fmt.Errorf("%w: %w", errAddKey, e) }
+	for _, tc := range []struct {
+		name      string
+		err       error
+		typ, size int
+		want      bool
+	}{
+		{"EINVAL, aes256k", add(syscall.EINVAL), rbdconn.KeyTypeAES256K, 32, true},
+		{"ENOTSUPP, aes256k", add(enotsupp), rbdconn.KeyTypeAES256K, 32, true},
+		{"EINVAL, a 32-byte secret", add(syscall.EINVAL), 9, 32, true},
+		{"EINVAL, aes", add(syscall.EINVAL), rbdconn.KeyTypeAES, 16, false},
+		{"EPERM, aes256k", add(syscall.EPERM), rbdconn.KeyTypeAES256K, 32, false},
+		{"EINVAL of the add's write", &os.PathError{Op: "write", Path: "/sys/bus/rbd/add_single_major", Err: syscall.EINVAL}, rbdconn.KeyTypeAES256K, 32, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := keyRefused(tc.err, tc.typ, tc.size)
+			if errors.Is(err, errKeyUnsupported) != tc.want {
+				t.Fatalf("keyRefused = %v; want errKeyUnsupported %v", err, tc.want)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("keyRefused = %v lost %v", err, tc.err)
+			}
+			if tc.want && (!strings.Contains(err.Error(), "--attachment-key-type=aes") || !strings.Contains(err.Error(), "aes256k")) {
+				t.Fatalf("keyRefused = %v; want the cause and the volumepoollet's flag named", err)
+			}
+		})
 	}
 }
