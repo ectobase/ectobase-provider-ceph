@@ -6,14 +6,14 @@ Ceph RBD storage for [ectobase](../ectobase):
   imports them from an [OCI disk artifact](../ectobase/docs/oci-disk-artifact.md)
   (raw or qcow2, optionally gzip or zstd), expands, deletes, publishes a cephx
   user per attachment, promotes and fences.
-- **`pkg/krbdnode`**, an ERI **VolumeNode**: stages a published volume on a host
+- **`pkg/krbdplugin`**, an ERI **VolumePlugin**: stages a published volume on a host
   as a kernel RBD (krbd) block device, `/dev/rbd<N>`, mapped as the
   attachment's own cephx user, for cloud-hypervisor (`block_path`).
 - **`cmd/ectobase-ceph-volumepoollet`**: core's volumepoollet with the
-  rbdruntime in-process. **`cmd/ectobase-ceph-volumenode`**: the host agent;
-  point core's poollet `--volume-node-endpoint` at it (core's chart:
-  `poollet.flags.volume-node-endpoint:
-  unix:///run/ectobase/ceph-volume-node.sock`).
+  rbdruntime in-process. **`cmd/ectobase-ceph-volumeplugin`**: the host agent;
+  point core's poollet `--volume-plugin-endpoint` at it (core's chart:
+  `poollet.flags.volume-plugin-endpoint:
+  unix:///run/ectobase/ceph-volume-plugin.sock`).
 
 Both pass core's ERI conformance suites against a real Ceph cluster.
 
@@ -260,8 +260,8 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   (`ECTOBASE_ATTACHMENT_KEY_TYPE`).
 - `internal/blockio` reads and writes a staged device with `O_DIRECT`, as a
   hypervisor does, past the page cache.
-- `pkg/rbdruntime` and `pkg/krbdnode` run core's conformance suites
-  (`TestConformance`; krbdnode's also on a fake kernel,
+- `pkg/rbdruntime` and `pkg/krbdplugin` run core's conformance suites
+  (`TestConformance`; krbdplugin's also on a fake kernel,
   `TestConformanceFake`, in `make test`); `test/endtoend` imports a
   qcow2+zstd disk, publishes, stages and reads it through krbd, and runs a
   volume across two nodes (migration, the lock handover, Promote, Fence,
@@ -287,7 +287,7 @@ provider's cephx caps, host requirements, Fencing and egress.
 
 - No encryption, no QoS (QoS design: spec §7, client-side librbd
   `rbd_qos_*` settings), no snapshots or clones, no image cache across volumes.
-- The VolumeNode needs root and the `rbd` module: krbd, unlike the earlier
+- The VolumePlugin needs root and the `rbd` module: krbd, unlike the earlier
   qemu-storage-daemon node, cannot run unprivileged.
 - A client that meets a dead owner's lock fails its I/O (`EACCES`) until
   the provider's Fence breaks the lock; core fences before the next epoch
@@ -330,7 +330,7 @@ provider's cephx caps, host requirements, Fencing and egress.
 - Nothing is migrated from an earlier layout (the record moved out of the
   volume's namespace): nothing was deployed.
 - Record updates are serialized per volume by its `cls_lock`.
-- The volume node's tombstones and active epochs reset on a host reboot
+- The volume plugin's tombstones and active epochs reset on a host reboot
   (its state is on `/run`); until then they are never pruned.
 - Without `--device-group` the hypervisor must run as root (the staged
   devices are root's, mode 0600).

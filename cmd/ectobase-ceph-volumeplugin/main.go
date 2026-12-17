@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Command ectobase-ceph-volumenode is the VolumeNode of one host (spec §5):
+// Command ectobase-ceph-volumeplugin is the VolumePlugin of one host (spec §5):
 // it stages ceph-rbd volumes as kernel RBD (krbd) block devices (spec §11).
 // It needs root (CAP_SYS_ADMIN) to map. The mappings are the kernel's and
 // outlive the agent, which re-adopts them when it starts.
@@ -23,7 +23,7 @@ import (
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/ctlsock"
 	"github.com/ectobase/ectobase-provider-ceph/internal/probe"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 )
 
 func main() { os.Exit(runMain(os.Args[1:])) }
@@ -35,8 +35,8 @@ func runMain(args []string) int {
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumenode [--endpoint=unix:///...] [--state-dir=DIR] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
-		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumenode probe [--endpoint=unix:///...] [--live] [--timeout=5s]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeplugin [--endpoint=unix:///...] [--state-dir=DIR] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeplugin probe [--endpoint=unix:///...] [--live] [--timeout=5s]")
 		return 0
 	}
 	if err != nil {
@@ -47,16 +47,16 @@ func runMain(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, c, log); err != nil {
-		log.Error("running the VolumeNode", "error", err)
+		log.Error("running the VolumePlugin", "error", err)
 		return 1
 	}
 	return 0
 }
 
-// run serves the VolumeNode until ctx ends. The mappings stay.
+// run serves the VolumePlugin until ctx ends. The mappings stay.
 func run(ctx context.Context, c *config, log *slog.Logger) error {
 	c.node.Log = log
-	n, err := krbdnode.New(c.node)
+	n, err := krbdplugin.New(c.node)
 	if err != nil {
 		return err
 	}
@@ -71,7 +71,7 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 	n.Register(srv)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(lis) }()
-	log.Info("serving the VolumeNode", "endpoint", c.endpoint, "stateDir", c.node.StateDir)
+	log.Info("serving the VolumePlugin", "endpoint", c.endpoint, "stateDir", c.node.StateDir)
 	select {
 	case <-ctx.Done():
 		srv.GracefulStop()

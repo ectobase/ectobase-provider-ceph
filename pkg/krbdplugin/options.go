@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package krbdnode
+package krbdplugin
 
 import (
 	"errors"
@@ -17,14 +17,14 @@ import (
 
 const (
 	// DefaultStateDir holds node.json.
-	DefaultStateDir = "/run/ectobase/ceph-volumenode"
+	DefaultStateDir = "/run/ectobase/ceph-volumeplugin"
 	// DefaultMapTimeout bounds a mapping: the kernel client's wait for the
 	// monitors (its mount_timeout, in whole seconds) and, from the start of
 	// the map, the wait for the new device.
 	DefaultMapTimeout = 30 * time.Second
 )
 
-// Options configure a Node.
+// Options configure a Plugin.
 type Options struct {
 	// StateDir holds node.json. Required. New creates it, mode 0700.
 	StateDir string
@@ -44,7 +44,7 @@ type Options struct {
 
 func (o *Options) complete() error {
 	if o.StateDir == "" {
-		return errors.New("krbdnode options: StateDir required")
+		return errors.New("krbdplugin options: StateDir required")
 	}
 	abs, err := filepath.Abs(o.StateDir)
 	if err != nil {
@@ -64,7 +64,7 @@ func (o *Options) complete() error {
 	if o.DeviceGroup != "" {
 		gid, err := lookupGroup(o.DeviceGroup)
 		if err != nil {
-			return fmt.Errorf("krbdnode options: DeviceGroup %q: %w", o.DeviceGroup, err)
+			return fmt.Errorf("krbdplugin options: DeviceGroup %q: %w", o.DeviceGroup, err)
 		}
 		o.deviceGID = gid
 	}

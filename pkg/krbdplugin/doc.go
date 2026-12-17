@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package krbdnode is ectobase's ERI VolumeNode for Ceph RBD (spec §11): it
+// Package krbdplugin is ectobase's ERI VolumePlugin for Ceph RBD (spec §11): it
 // stages a published ceph-rbd volume on its host as a kernel RBD block
 // device, /dev/rbd<N>, that the hypervisor opens as a block_path. Each
 // staging is one krbd mapping, made as the attachment's own cephx user
@@ -23,4 +23,4 @@
 // the mappings. The central tier's fencing still holds.
 //
 // The agent needs root (CAP_SYS_ADMIN) to map and unmap.
-package krbdnode
+package krbdplugin

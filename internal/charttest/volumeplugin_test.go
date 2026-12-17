@@ -14,9 +14,9 @@ import (
 
 const chart = "../../deploy/helm/ectobase-provider-ceph"
 
-func volumenode(t *testing.T, args ...string) *unstructured.Unstructured {
+func volumeplugin(t *testing.T, args ...string) *unstructured.Unstructured {
 	t.Helper()
-	return charttest.Find(t, charttest.Render(t, chart, args...), "DaemonSet", charttest.Release+"-volumenode")
+	return charttest.Find(t, charttest.Render(t, chart, args...), "DaemonSet", charttest.Release+"-volumeplugin")
 }
 
 // volume returns a pod's volume by name, or nil.
@@ -49,9 +49,9 @@ func hostPath(t *testing.T, v map[string]any) string {
 }
 
 // By default an init container loads rbd with the host's /lib/modules,
-// read-only; the VolumeNode itself needs no modules.
-func TestVolumenodeLoadsModules(t *testing.T) {
-	ds := volumenode(t)
+// read-only; the VolumePlugin itself needs no modules.
+func TestVolumepluginLoadsModules(t *testing.T) {
+	ds := volumeplugin(t)
 	init := charttest.Container(t, ds, "modules")
 	if v := volume(t, ds, "modules"); v == nil || hostPath(t, v) != "/lib/modules" {
 		t.Fatalf("the modules volume: %v, want the host's /lib/modules", v)
@@ -62,8 +62,8 @@ func TestVolumenodeLoadsModules(t *testing.T) {
 	if v := volume(t, ds, "nix-store"); v != nil {
 		t.Fatalf("a nix-store volume by default: %v", v)
 	}
-	if m := mount(charttest.Container(t, ds, "volumenode"), "modules"); m != nil {
-		t.Fatalf("the volumenode mounts the modules: %v", m)
+	if m := mount(charttest.Container(t, ds, "volumeplugin"), "modules"); m != nil {
+		t.Fatalf("the volumeplugin mounts the modules: %v", m)
 	}
 	cmd := strings.Join(strs(init["command"]), " ")
 	if !strings.Contains(cmd, "/sys/module/") || !strings.Contains(cmd, "modprobe") {
@@ -71,10 +71,10 @@ func TestVolumenodeLoadsModules(t *testing.T) {
 	}
 }
 
-// volumenode.loadModules=false drops the init container and its volume:
+// volumeplugin.loadModules=false drops the init container and its volume:
 // the host loads rbd (NixOS: boot.kernelModules).
-func TestVolumenodeLoadModulesOff(t *testing.T) {
-	ds := volumenode(t, "--set", "volumenode.loadModules=false")
+func TestVolumepluginLoadModulesOff(t *testing.T) {
+	ds := volumeplugin(t, "--set", "volumeplugin.loadModules=false")
 	if inits, ok, _ := unstructured.NestedSlice(ds.Object, "spec", "template", "spec", "initContainers"); ok {
 		t.Fatalf("init containers: %v", inits)
 	}
@@ -84,11 +84,11 @@ func TestVolumenodeLoadModulesOff(t *testing.T) {
 }
 
 // On NixOS the modules are under /run/booted-system/kernel-modules, as
-// symlinks into /nix/store, which volumenode.hostNixStore mounts too, in
+// symlinks into /nix/store, which volumeplugin.hostNixStore mounts too, in
 // the init container only.
-func TestVolumenodeNixOSModules(t *testing.T) {
-	ds := volumenode(t, "--set", "volumenode.modulesPath=/run/booted-system/kernel-modules/lib/modules",
-		"--set", "volumenode.hostNixStore=true")
+func TestVolumepluginNixOSModules(t *testing.T) {
+	ds := volumeplugin(t, "--set", "volumeplugin.modulesPath=/run/booted-system/kernel-modules/lib/modules",
+		"--set", "volumeplugin.hostNixStore=true")
 	if v := volume(t, ds, "modules"); v == nil || hostPath(t, v) != "/run/booted-system/kernel-modules/lib/modules" {
 		t.Fatalf("the modules volume: %v", v)
 	}
@@ -98,8 +98,8 @@ func TestVolumenodeNixOSModules(t *testing.T) {
 	if m := mount(charttest.Container(t, ds, "modules"), "nix-store"); m == nil || m["mountPath"] != "/nix/store" || m["readOnly"] != true {
 		t.Fatalf("the init container's nix-store mount: %v", m)
 	}
-	if m := mount(charttest.Container(t, ds, "volumenode"), "nix-store"); m != nil {
-		t.Fatalf("the volumenode mounts the host's /nix/store: %v", m)
+	if m := mount(charttest.Container(t, ds, "volumeplugin"), "nix-store"); m != nil {
+		t.Fatalf("the volumeplugin mounts the host's /nix/store: %v", m)
 	}
 }
 

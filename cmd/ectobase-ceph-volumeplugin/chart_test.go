@@ -15,8 +15,8 @@ const chart = "../../deploy/helm/ectobase-provider-ceph"
 // for each of them.
 func TestChartFlags(t *testing.T) {
 	objs := charttest.Render(t, chart)
-	ds := charttest.Find(t, objs, "DaemonSet", charttest.Release+"-volumenode")
-	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, ds, "volumenode"), parseFlags)
+	ds := charttest.Find(t, objs, "DaemonSet", charttest.Release+"-volumeplugin")
+	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, ds, "volumeplugin"), parseFlags)
 	fs, _ := newFlagSet()
-	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, chart+"/values.yaml", "volumenode"))
+	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, chart+"/values.yaml", "volumeplugin"))
 }

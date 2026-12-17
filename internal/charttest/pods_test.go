@@ -55,16 +55,16 @@ func TestVolumepoolletPod(t *testing.T) {
 	requireProbes(t, c, "ectobase-ceph-volumepoollet", "unix:///run/ectobase/a.sock")
 }
 
-// The volumenode is privileged, which runs Unconfined whatever the
+// The volumeplugin is privileged, which runs Unconfined whatever the
 // profile; the chart says so. (RuntimeDefault would also refuse the
 // keyring calls a mapping makes.)
-func TestVolumenodePod(t *testing.T) {
-	ds := volumenode(t)
+func TestVolumepluginPod(t *testing.T) {
+	ds := volumeplugin(t)
 	if s := seccomp(t, ds); s != "Unconfined" {
-		t.Errorf("the volumenode's seccomp profile: %q, want Unconfined", s)
+		t.Errorf("the volumeplugin's seccomp profile: %q, want Unconfined", s)
 	}
-	c := charttest.Container(t, ds, "volumenode")
+	c := charttest.Container(t, ds, "volumeplugin")
 	requireResources(t, c)
 	requireResources(t, charttest.Container(t, ds, "modules"))
-	requireProbes(t, c, "ectobase-ceph-volumenode", "unix:///run/ectobase/ceph-volume-node.sock")
+	requireProbes(t, c, "ectobase-ceph-volumeplugin", "unix:///run/ectobase/ceph-volume-plugin.sock")
 }

@@ -5,7 +5,7 @@ apiserver.local.config/
 result
 result-*
 /ectobase-ceph-volumepoollet
-/ectobase-ceph-volumenode
+/ectobase-ceph-volumeplugin
 # make dev-workspace writes ../go.work (outside the repository); never one here.
 go.work
 go.work.sum

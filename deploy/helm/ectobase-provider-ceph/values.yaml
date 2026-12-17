@@ -79,13 +79,13 @@ volumepoollet:
     storage-cidr: []
   extraArgs: []
 
-# The krbd VolumeNode on every host (DaemonSet), next to core's poollet.
-volumenode:
+# The krbd VolumePlugin on every host (DaemonSet), next to core's poollet.
+volumeplugin:
   enabled: true
-  image: ectobase-ceph-volumenode
+  image: ectobase-ceph-volumeplugin
   nodeSelector: {}
   tolerations: []
-  # The VolumeNode's and the init container's.
+  # The VolumePlugin's and the init container's.
   resources:
     requests: {cpu: 50m, memory: 64Mi}
     limits: {memory: 256Mi}
@@ -99,11 +99,11 @@ volumenode:
   # Also mount the host's /nix/store (read-only) in the init container: the
   # NixOS module tree is symlinks into it.
   hostNixStore: false
-  # The flags of ectobase-ceph-volumenode, by name, with its defaults.
+  # The flags of ectobase-ceph-volumeplugin, by name, with its defaults.
   flags:
     device-group: ""
-    endpoint: unix:///run/ectobase/ceph-volume-node.sock
+    endpoint: unix:///run/ectobase/ceph-volume-plugin.sock
     log-level: info
     map-timeout: 30s
-    state-dir: /run/ectobase/ceph-volumenode
+    state-dir: /run/ectobase/ceph-volumeplugin
   extraArgs: []

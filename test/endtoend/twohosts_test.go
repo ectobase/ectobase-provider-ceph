@@ -12,14 +12,14 @@ import (
 	"time"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/blockio"
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
@@ -29,10 +29,10 @@ const (
 	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
 )
 
-// host is one host's VolumeNode, with its own state directory.
+// host is one host's VolumePlugin, with its own state directory.
 type host struct {
 	name string
-	vn   volumenodev1alpha1.VolumeNodeClient
+	vn   volumepluginv1alpha1.VolumePluginClient
 }
 
 func newHost(t *testing.T, name string) *host {
@@ -42,11 +42,11 @@ func newHost(t *testing.T, name string) *host {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	node, err := krbdnode.New(krbdnode.Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
+	node, err := krbdplugin.New(krbdplugin.Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &host{name: name, vn: volumenodev1alpha1.NewVolumeNodeClient(eritest.Serve(t, node.Register))}
+	return &host{name: name, vn: volumepluginv1alpha1.NewVolumePluginClient(eritest.Serve(t, node.Register))}
 }
 
 // attachment is a published and staged attachment, with its block device
@@ -82,7 +82,7 @@ func (a *attachment) read(t *testing.T, what string, off int64, want []byte) {
 }
 
 // TestTwoHostsMigrateAndRecover runs a volume across two hosts, each with
-// its own VolumeNode: a live migration's dual hold, both kernel clients writing
+// its own VolumePlugin: a live migration's dual hold, both kernel clients writing
 // the image in turn (its exclusive lock passing between them), Promote on
 // the backend and on the target's node, a Fence of the source's epoch that
 // cuts the source's kernel client off while the target goes on, and the volume
@@ -120,7 +120,7 @@ func TestTwoHostsMigrateAndRecover(t *testing.T) {
 		}
 		a.conn = pub.GetConnection()
 		t.Cleanup(func() { a.unstage(t) })
-		st, err := h.vn.Stage(ctx, &volumenodev1alpha1.StageRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: a.conn})
+		st, err := h.vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: a.conn})
 		if err != nil {
 			t.Fatalf("Stage on %s at epoch %d: %v", h.name, epoch, err)
 		}
@@ -134,7 +134,7 @@ func TestTwoHostsMigrateAndRecover(t *testing.T) {
 		if _, err := vr.Promote(ctx, &volumeruntimev1alpha1.PromoteRequest{AttachmentId: a.id, VolumeId: vol, Epoch: a.epoch}); err != nil {
 			t.Fatalf("Promote on the backend: %v", err)
 		}
-		if _, err := a.host.vn.Promote(ctx, &volumenodev1alpha1.PromoteRequest{AttachmentId: a.id, VolumeId: vol, Epoch: a.epoch}); err != nil {
+		if _, err := a.host.vn.Promote(ctx, &volumepluginv1alpha1.PromoteRequest{AttachmentId: a.id, VolumeId: vol, Epoch: a.epoch}); err != nil {
 			t.Fatalf("Promote on %s: %v", a.host.name, err)
 		}
 	}
@@ -196,7 +196,7 @@ func (a *attachment) unstage(t *testing.T) {
 	}
 	_ = a.disk.Close()
 	a.disk = nil
-	if _, err := a.host.vn.Unstage(context.Background(), &volumenodev1alpha1.UnstageRequest{AttachmentId: a.id, VolumeId: a.vol, Epoch: a.epoch}); err != nil {
+	if _, err := a.host.vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: a.id, VolumeId: a.vol, Epoch: a.epoch}); err != nil {
 		t.Errorf("Unstage on %s: %v", a.host.name, err)
 	}
 }

@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package krbdnode
+package krbdplugin
 
 import (
 	"context"
@@ -25,7 +25,7 @@ import (
 )
 
 // errBusy: the device is open (remove_single_major answers EBUSY).
-var errBusy = errors.New("krbdnode: the device is open")
+var errBusy = errors.New("krbdplugin: the device is open")
 
 // mapSpec is one mapping to make.
 type mapSpec struct {
@@ -41,7 +41,7 @@ func (s mapSpec) String() string {
 }
 
 // GoString is String.
-func (s mapSpec) GoString() string { return "krbdnode.mapSpec{" + s.String() + "}" }
+func (s mapSpec) GoString() string { return "krbdplugin.mapSpec{" + s.String() + "}" }
 
 // LogValue is s without its key.
 func (s mapSpec) LogValue() slog.Value {

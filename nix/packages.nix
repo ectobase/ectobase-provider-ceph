@@ -24,15 +24,15 @@ let
   # qemu-img with the rbd driver.
   qemuImg = pkgs.qemu-utils.override { cephSupport = true; inherit ceph; };
   # krbd through sysfs: no go-ceph, a static binary.
-  volumenode = goModule {
-    pname = "ectobase-ceph-volumenode";
-    subPackages = [ "cmd/ectobase-ceph-volumenode" ];
+  volumeplugin = goModule {
+    pname = "ectobase-ceph-volumeplugin";
+    subPackages = [ "cmd/ectobase-ceph-volumeplugin" ];
     env.CGO_ENABLED = "0";
   };
 in
 {
   ectobase-ceph-volumepoollet = volumepoollet;
-  ectobase-ceph-volumenode = volumenode;
+  ectobase-ceph-volumeplugin = volumeplugin;
   # On PATH: the binary (the chart's exec probes), and qemu-img with the
   # rbd driver and prlimit, the defaults of --qemu-img and --prlimit.
   # qemu-utils (the tools only) with ceph: qemu_full's closure made the
@@ -55,8 +55,8 @@ in
   # outside /nix/store: on NixOS hosts the host's /nix/store is mounted
   # over the image's, for the module tree's symlinks into it. Root:
   # mapping needs CAP_SYS_ADMIN.
-  image-ectobase-ceph-volumenode = pkgs.dockerTools.buildLayeredImage {
-    name = "ghcr.io/ectobase/ectobase-ceph-volumenode";
+  image-ectobase-ceph-volumeplugin = pkgs.dockerTools.buildLayeredImage {
+    name = "ghcr.io/ectobase/ectobase-ceph-volumeplugin";
     tag = rev;
     extraCommands = ''
       mkdir -p opt/ectobase/bin
@@ -65,10 +65,10 @@ in
       ln -s kmod opt/ectobase/bin/modprobe
     '';
     config = {
-      Entrypoint = [ "${volumenode}/bin/ectobase-ceph-volumenode" ];
+      Entrypoint = [ "${volumeplugin}/bin/ectobase-ceph-volumeplugin" ];
       User = "0:0";
       # The binary by name too: the chart's exec probes.
-      Env = [ "PATH=/opt/ectobase/bin:${volumenode}/bin" ];
+      Env = [ "PATH=/opt/ectobase/bin:${volumeplugin}/bin" ];
     };
   };
 }

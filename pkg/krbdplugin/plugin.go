@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package krbdnode
+package krbdplugin
 
 import (
 	"context"
@@ -23,7 +23,7 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
-	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/grant"
@@ -31,9 +31,9 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
-// Node is the VolumeNode of one host.
-type Node struct {
-	volumenodev1alpha1.UnimplementedVolumeNodeServer
+// Plugin is the VolumePlugin of one host.
+type Plugin struct {
+	volumepluginv1alpha1.UnimplementedVolumePluginServer
 
 	opts Options
 	log  *slog.Logger
@@ -51,15 +51,15 @@ type Node struct {
 // staging is a live or pending staging: the request without its
 // credential, the credential's digest, and the mapping's device id.
 type staging struct {
-	req       *volumenodev1alpha1.StageRequest
+	req       *volumepluginv1alpha1.StageRequest
 	keySHA256 string
 	pending   bool
 	device    int
 }
 
-// New returns the Node of opts.StateDir, restoring its state and checking
+// New returns the Plugin of opts.StateDir, restoring its state and checking
 // its stagings' mappings, which outlive the agent.
-func New(opts Options) (*Node, error) {
+func New(opts Options) (*Plugin, error) {
 	if err := opts.complete(); err != nil {
 		return nil, err
 	}
@@ -73,7 +73,7 @@ func New(opts Options) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{
+	n := &Plugin{
 		opts:     opts,
 		log:      opts.Log,
 		k:        opts.kernel,
@@ -90,7 +90,7 @@ func New(opts Options) (*Node, error) {
 		n.released[att] = r
 	}
 	for att, s := range st.Stagings {
-		req := &volumenodev1alpha1.StageRequest{}
+		req := &volumepluginv1alpha1.StageRequest{}
 		if err := proto.Unmarshal(s.Request, req); err != nil {
 			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
 		}
@@ -124,23 +124,23 @@ func New(opts Options) (*Node, error) {
 	return n, nil
 }
 
-// Register installs the VolumeNode and Identity services on s. The node
+// Register installs the VolumePlugin and Identity services on s. The node
 // tier has no fence verbs: they answer Unimplemented.
-func (n *Node) Register(s *grpc.Server) {
+func (n *Plugin) Register(s *grpc.Server) {
 	identityv1alpha1.RegisterIdentityServer(s, n.identity())
-	volumenodev1alpha1.RegisterVolumeNodeServer(s, n)
+	volumepluginv1alpha1.RegisterVolumePluginServer(s, n)
 }
 
-func (n *Node) identity() *identity.Server {
+func (n *Plugin) identity() *identity.Server {
 	return &identity.Server{
-		Services:     []string{volumenodev1alpha1.VolumeNode_ServiceDesc.ServiceName},
+		Services:     []string{volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName},
 		Capabilities: map[string]string{identity.CapabilityVolumeDrivers: rbdconn.Driver},
 	}
 }
 
 // specOf is the mapping a stored staging request (without its key) asks
 // for: the key is not needed to find a mapping.
-func specOf(req *volumenodev1alpha1.StageRequest, att string) (mapSpec, error) {
+func specOf(req *volumepluginv1alpha1.StageRequest, att string) (mapSpec, error) {
 	conn, err := rbdconn.ParseWithoutKey(req.GetConnection())
 	if err != nil {
 		return mapSpec{}, err
@@ -159,7 +159,7 @@ func find(ms []mapping, spec mapSpec) (mapping, bool) {
 }
 
 // findUser returns attachment att's mapping, of whatever image.
-func (n *Node) findUser(att string) (mapping, bool, error) {
+func (n *Plugin) findUser(att string) (mapping, bool, error) {
 	ms, err := n.k.Mappings()
 	if err != nil {
 		return mapping{}, false, err
@@ -172,8 +172,8 @@ func (n *Node) findUser(att string) (mapping, bool, error) {
 	return mapping{}, false, nil
 }
 
-func (n *Node) response(id int) *volumenodev1alpha1.StageResponse {
-	return &volumenodev1alpha1.StageResponse{Device: &corev1alpha1.VolumeDevice{
+func (n *Plugin) response(id int) *volumepluginv1alpha1.StageResponse {
+	return &volumepluginv1alpha1.StageResponse{Device: &corev1alpha1.VolumeDevice{
 		Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: n.k.Device(id)},
 	}}
 }
@@ -203,7 +203,7 @@ func mapErr(att string, err error) error {
 // Otherwise, and for a mapping of another image or another read-only, a
 // mapping of the attachment's user (its key unknown) is removed and made
 // again: errBusy while it is open.
-func (n *Node) ensureMapped(ctx context.Context, att string, spec mapSpec, adopt bool) (int, error) {
+func (n *Plugin) ensureMapped(ctx context.Context, att string, spec mapSpec, adopt bool) (int, error) {
 	if adopt {
 		ms, err := n.k.Mappings()
 		if err != nil {
@@ -233,7 +233,7 @@ func (n *Node) ensureMapped(ctx context.Context, att string, spec mapSpec, adopt
 
 // unmapUser removes attachment att's mapping, if there is one: of an
 // unknown key or another image. An open one is errBusy.
-func (n *Node) unmapUser(att string) error {
+func (n *Plugin) unmapUser(att string) error {
 	m, ok, err := n.findUser(att)
 	if err != nil || !ok {
 		return err
@@ -247,7 +247,7 @@ func (n *Node) unmapUser(att string) error {
 
 // share gives the device to opts.DeviceGroup (0660), or keeps it root's
 // (0600).
-func (n *Node) share(id int) error {
+func (n *Plugin) share(id int) error {
 	dev := n.k.Device(id)
 	if n.opts.deviceGID >= 0 {
 		if err := os.Chown(dev, -1, n.opts.deviceGID); err != nil {
@@ -263,7 +263,7 @@ func (n *Node) share(id int) error {
 // A new staging is persisted as pending before it is mapped, and marked
 // served once the mapping exists: a crash in between leaves a staging the
 // next Stage completes, adopting the mapping, and an Unstage removes.
-func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) (*volumenodev1alpha1.StageResponse, error) {
+func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageRequest) (*volumepluginv1alpha1.StageResponse, error) {
 	att, vol := req.GetAttachmentId(), req.GetVolumeId()
 	if !rbdconn.ValidID(att) || !rbdconn.ValidID(vol) {
 		return nil, status.Errorf(codes.InvalidArgument, "attachment_id %q and volume_id %q must be valid ids", att, vol)
@@ -388,7 +388,7 @@ func (n *Node) Stage(ctx context.Context, req *volumenodev1alpha1.StageRequest) 
 // returns their unlock. Attachment before volume, always: one verb holds
 // one attachment. The volume's lock keeps a failed Stage's restore of the
 // volume's tracker snapshot from undoing another attachment's grant.
-func (n *Node) lockAttachment(att, vol string) (unlock func()) {
+func (n *Plugin) lockAttachment(att, vol string) (unlock func()) {
 	unlockAtt := n.locks.lock("attachment/" + att)
 	if vol == "" {
 		return unlockAtt
@@ -401,7 +401,7 @@ func (n *Node) lockAttachment(att, vol string) (unlock func()) {
 // unknown attachments; a mapping of the attachment's user without a
 // staging (a lost state's) is unmapped all the same. A device still open
 // is Unavailable: the caller retries once the hypervisor let it go.
-func (n *Node) Unstage(_ context.Context, req *volumenodev1alpha1.UnstageRequest) (*volumenodev1alpha1.UnstageResponse, error) {
+func (n *Plugin) Unstage(_ context.Context, req *volumepluginv1alpha1.UnstageRequest) (*volumepluginv1alpha1.UnstageResponse, error) {
 	att := req.GetAttachmentId()
 	if !rbdconn.ValidID(att) {
 		return nil, status.Errorf(codes.InvalidArgument, "attachment_id %q is not a valid id", att)
@@ -441,11 +441,11 @@ func (n *Node) Unstage(_ context.Context, req *volumenodev1alpha1.UnstageRequest
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "unstaging %s: saving the node state: %v", att, err)
 	}
-	return &volumenodev1alpha1.UnstageResponse{}, nil
+	return &volumepluginv1alpha1.UnstageResponse{}, nil
 }
 
 // Promote is node-local bookkeeping: the tracker's promotion.
-func (n *Node) Promote(_ context.Context, req *volumenodev1alpha1.PromoteRequest) (*volumenodev1alpha1.PromoteResponse, error) {
+func (n *Plugin) Promote(_ context.Context, req *volumepluginv1alpha1.PromoteRequest) (*volumepluginv1alpha1.PromoteResponse, error) {
 	att := req.GetAttachmentId()
 	defer n.lockAttachment(att, req.GetVolumeId())()
 	n.mu.Lock()
@@ -463,12 +463,12 @@ func (n *Node) Promote(_ context.Context, req *volumenodev1alpha1.PromoteRequest
 	} else if err != nil {
 		return nil, status.Errorf(codes.Internal, "promoting %s: saving the node state: %v", att, err)
 	}
-	return &volumenodev1alpha1.PromoteResponse{}, nil
+	return &volumepluginv1alpha1.PromoteResponse{}, nil
 }
 
 // holderOf returns the volume and epoch attachment att stages or staged.
 // The caller holds n.mu.
-func (n *Node) holderOf(att string) (string, int64, error) {
+func (n *Plugin) holderOf(att string) (string, int64, error) {
 	if s := n.stagings[att]; s != nil {
 		return s.req.GetVolumeId(), s.req.GetEpoch(), nil
 	}
@@ -480,7 +480,7 @@ func (n *Node) holderOf(att string) (string, int64, error) {
 
 // update applies change under n.mu and writes the node state. The write is
 // under n.mu too, so the file always holds the latest state.
-func (n *Node) update(change func()) error {
+func (n *Plugin) update(change func()) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	change()
@@ -488,7 +488,7 @@ func (n *Node) update(change func()) error {
 }
 
 // persist writes the node state. The caller holds n.mu.
-func (n *Node) persist() error {
+func (n *Plugin) persist() error {
 	st := &nodeState{
 		Version:  stateVersion,
 		Subjects: map[string]subject.SubjectState{},
@@ -512,7 +512,7 @@ func (n *Node) persist() error {
 
 // withoutKey returns a copy of req without the connection's credential,
 // and the credential's hex SHA-256.
-func withoutKey(req *volumenodev1alpha1.StageRequest) (*volumenodev1alpha1.StageRequest, string) {
+func withoutKey(req *volumepluginv1alpha1.StageRequest) (*volumepluginv1alpha1.StageRequest, string) {
 	bare := proto.CloneOf(req)
 	sum := sha256.Sum256(bare.GetConnection().GetCredential())
 	if bare.GetConnection() != nil {

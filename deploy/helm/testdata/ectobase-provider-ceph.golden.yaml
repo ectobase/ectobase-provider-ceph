@@ -83,15 +83,15 @@ subjects:
     namespace: ectobase-system
 
 ---
-# Source: ectobase-provider-ceph/templates/volumenode.yaml
+# Source: ectobase-provider-ceph/templates/volumeplugin.yaml
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: ectobase-provider-ceph-volumenode
+  name: ectobase-provider-ceph-volumeplugin
   namespace: ectobase-system
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
-    app.kubernetes.io/component: volumenode
+    app.kubernetes.io/component: volumeplugin
     app.kubernetes.io/name: ectobase-provider-ceph
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
@@ -99,7 +99,7 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/instance: ectobase-provider-ceph
-      app.kubernetes.io/component: volumenode
+      app.kubernetes.io/component: volumeplugin
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -109,7 +109,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/instance: ectobase-provider-ceph
-        app.kubernetes.io/component: volumenode
+        app.kubernetes.io/component: volumeplugin
         app.kubernetes.io/name: ectobase-provider-ceph
         app.kubernetes.io/version: "e2e"
         app.kubernetes.io/managed-by: Helm
@@ -129,12 +129,12 @@ spec:
         # the image's static sh and modprobe (/opt/ectobase/bin), which the
         # host's /nix/store does not hide.
         - name: modules
-          image: ghcr.io/ectobase/ectobase-ceph-volumenode:e2e
+          image: ghcr.io/ectobase/ectobase-ceph-volumeplugin:e2e
           imagePullPolicy: IfNotPresent
           command:
             - /opt/ectobase/bin/sh
             - -c
-            - "#!/bin/sh\n# Copyright ectobase contributors\n# SPDX-License-Identifier: Apache-2.0\n#\n# load-modules.sh MODULE...: the volumenode's init container. Loads each\n# module that /sys/module lacks with modprobe, from the host's module tree\n# mounted at /lib/modules. A loaded (or built-in) module is skipped: kmod\n# fails even for a loaded module when the tree lacks it (NixOS's\n# /lib/modules is empty).\nset -eu\nfor m in \"$@\"; do\n  if [ -d \"/sys/module/$m\" ]; then\n    echo \"$m is loaded\"\n  else\n    modprobe \"$m\"\n    echo \"loaded $m\"\n  fi\ndone\n"
+            - "#!/bin/sh\n# Copyright ectobase contributors\n# SPDX-License-Identifier: Apache-2.0\n#\n# load-modules.sh MODULE...: the volumeplugin's init container. Loads each\n# module that /sys/module lacks with modprobe, from the host's module tree\n# mounted at /lib/modules. A loaded (or built-in) module is skipped: kmod\n# fails even for a loaded module when the tree lacks it (NixOS's\n# /lib/modules is empty).\nset -eu\nfor m in \"$@\"; do\n  if [ -d \"/sys/module/$m\" ]; then\n    echo \"$m is loaded\"\n  else\n    modprobe \"$m\"\n    echo \"loaded $m\"\n  fi\ndone\n"
             - load-modules.sh
             - rbd
           resources:
@@ -150,24 +150,24 @@ spec:
               mountPath: /lib/modules
               readOnly: true
       containers:
-        - name: volumenode
-          image: ghcr.io/ectobase/ectobase-ceph-volumenode:e2e
+        - name: volumeplugin
+          image: ghcr.io/ectobase/ectobase-ceph-volumeplugin:e2e
           imagePullPolicy: IfNotPresent
           args:
-            - "--endpoint=unix:///run/ectobase/ceph-volume-node.sock"
+            - "--endpoint=unix:///run/ectobase/ceph-volume-plugin.sock"
             - "--log-level=info"
             - "--map-timeout=30s"
-            - "--state-dir=/run/ectobase/ceph-volumenode"
-          # The VolumeNode's Identity Probe (readiness) and GetInfo
+            - "--state-dir=/run/ectobase/ceph-volumeplugin"
+          # The VolumePlugin's Identity Probe (readiness) and GetInfo
           # (liveness, --live).
           readinessProbe:
             exec:
-              command: [ectobase-ceph-volumenode, probe, "--endpoint=unix:///run/ectobase/ceph-volume-node.sock"]
+              command: [ectobase-ceph-volumeplugin, probe, "--endpoint=unix:///run/ectobase/ceph-volume-plugin.sock"]
             periodSeconds: 10
             timeoutSeconds: 10
           livenessProbe:
             exec:
-              command: [ectobase-ceph-volumenode, probe, --live, "--endpoint=unix:///run/ectobase/ceph-volume-node.sock"]
+              command: [ectobase-ceph-volumeplugin, probe, --live, "--endpoint=unix:///run/ectobase/ceph-volume-plugin.sock"]
             periodSeconds: 20
             timeoutSeconds: 10
             failureThreshold: 3

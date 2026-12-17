@@ -1,7 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# krbd facts the krbdnode relies on (spec §11; the krbd plan's Decisions),
+# krbd facts the krbdplugin relies on (spec §11; the krbd plan's Decisions),
 # each logged with a "FACT" prefix. A record, not a test: it fails only when
 # a step it needs fails.
 hosts = [hostA, hostB]
@@ -90,7 +90,7 @@ fact("map of a journaling image (admin)", f"exit {st}: {out}")
 st, out = hostA.execute(f"echo \"{mon.strip('[]').replace('v2:', '')} name=admin,secret=$(ceph auth print-key client.admin),noshare,ms_mode=crc,_pool_ns=vol1 rbd journaled -\" > /sys/bus/rbd/add_single_major 2>&1")
 fact("sysfs add of a journaling image", f"exit {st}: {out} / dmesg: " + hostA.succeed("dmesg | tail -2"))
 
-# 7. Device node ownership, as krbdnode does it: a raw sysfs add (the key
+# 7. Device node ownership, as krbdplugin does it: a raw sysfs add (the key
 # through a keyring), chown and chmod at once, udev settle, then an
 # O_DIRECT write and close (udev watches block devices: a close after a
 # write is a change event that reapplies its rules).
@@ -152,7 +152,7 @@ st, out = hostA.execute(f"sh -c 'echo {dev.replace('/dev/rbd', '')} > /sys/bus/r
 fact("unmap of a blocklisted mapping", f"exit {st}: {out}")
 fact("data on the image", hostB.succeed(f"for i in 0 1 2 3 4; do dd if={devB} bs=512 skip=$i count=1 iflag=direct status=none | head -c 3; echo; done | tr '\\n' ' '"))
 
-# 11. krbdnode's own options: config_info echoes the add string (ro and
+# 11. krbdplugin's own options: config_info echoes the add string (ro and
 # mount_timeout included); mount_timeout bounds an add whose monitors do
 # not answer (the default is 60 s). The driver runs commands under set -e:
 # a failing step is caught with ||.
@@ -163,7 +163,7 @@ out = hostA.succeed(
     f"echo \"{roadd}\" > /sys/bus/rbd/add_single_major && keyctl invalidate $id' && "
     "d=$(grep -l 'name=ecto-ro,' /sys/bus/rbd/devices/*/config_info | head -1 | cut -d/ -f6) && "
     "cat /sys/bus/rbd/devices/$d/config_info && echo getro=$(blockdev --getro /dev/rbd$d) && echo $d > /sys/bus/rbd/remove_single_major")
-fact("config_info of krbdnode's read-only add", out)
+fact("config_info of krbdplugin's read-only add", out)
 st, out = hostA.execute("k=$(ceph auth print-key client.admin) && t0=$(date +%s%N) && rc=0 && { echo \"192.0.2.1:3300 name=admin,secret=$k,noshare,ms_mode=prefer-crc,mount_timeout=3 rbd disk -\" > /sys/bus/rbd/add_single_major; } 2>&1 || rc=$?; echo \"rc=$rc the add took $(( ($(date +%s%N)-t0)/1000000 ))ms\"")
 fact("add with mount_timeout=3 and no monitor answering", out + " / dmesg: " + hostA.succeed("dmesg | grep -i 'libceph\\|rbd' | tail -2"))
 

@@ -29,10 +29,10 @@ github.com/distribution/reference v0.6.0 h1:0IXCQ5g4/QMHHkarYzh5l+u8T3t73zM5Qvfr
 github.com/distribution/reference v0.6.0/go.mod h1:BbU0aIcezP1/5jX/8MP0YiH4SdvB5Y4f/wlDRiLyi3E=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
 github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
-github.com/ectobase/ectobase v0.0.0-20261217072747-bb990ea68cfa h1:z5hxTX5X2ovy7gOvmIZQD2NHseZAL9ZbkTv+0O/b9Ls=
-github.com/ectobase/ectobase v0.0.0-20261217072747-bb990ea68cfa/go.mod h1:ClXhynSzGw4ouXM+cfMwh1vC4LwkRhQSM2vnImTn34A=
-github.com/ectobase/ectobase/eri v0.0.0-20261217072747-bb990ea68cfa h1:9SY8ChqRyujHqpJCPJ2l8D32CfD7NMOR8f7L9J0fRaU=
-github.com/ectobase/ectobase/eri v0.0.0-20261217072747-bb990ea68cfa/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
+github.com/ectobase/ectobase v0.0.0-20261217172042-59f3bed05e22 h1:SNuWSHvPCX6zL4E+krXsXUsYwzxQdtRDx28AvCDiM0w=
+github.com/ectobase/ectobase v0.0.0-20261217172042-59f3bed05e22/go.mod h1:ClXhynSzGw4ouXM+cfMwh1vC4LwkRhQSM2vnImTn34A=
+github.com/ectobase/ectobase/eri v0.0.0-20261217172042-59f3bed05e22 h1:Uq+nHGjSgehuowBE//uEdZqST3iV3k+dyttFx4+8KgQ=
+github.com/ectobase/ectobase/eri v0.0.0-20261217172042-59f3bed05e22/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
 github.com/emicklei/go-restful/v3 v3.13.0 h1:C4Bl2xDndpU6nJ4bc1jXd+uTmYPVUwkD6bFY/oTyCes=
 github.com/emicklei/go-restful/v3 v3.13.0/go.mod h1:6n3XBCmQQb25CM2LCACGz8ukIrRry+4bhvbpWn3mrbc=
 github.com/evanphx/json-patch v5.6.0+incompatible h1:jBYDEEiFBPxA0v50tFdvOzQQTCvpL6mnFh5mB2/l16U=

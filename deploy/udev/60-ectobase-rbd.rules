@@ -1,7 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Example udev rule, belt and braces for ectobase-ceph-volumenode's
+# Example udev rule, belt and braces for ectobase-ceph-volumeplugin's
 # --device-group: the agent chowns each staged /dev/rbd<N> to the group,
 # mode 0660, itself (verified to survive udev settle and the change event
 # of a close after a write); this rule gives the same group and mode on

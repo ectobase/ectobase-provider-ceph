@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package krbdnode
+package krbdplugin
 
 import (
 	"bytes"
@@ -23,7 +23,7 @@ import (
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
@@ -40,8 +40,8 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b)
 }
 
-// fakeNode is a Node on a fake kernel.
-func fakeNode(t testing.TB, dir string, k *fakeKernel) *Node {
+// fakePlugin is a Plugin on a fake kernel.
+func fakePlugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()
 	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), kernel: k})
 	if err != nil {
@@ -58,12 +58,12 @@ func fakeKey() string {
 }
 
 // fakeReq is a Stage request on a fake cluster.
-func fakeReq(vol, att string, epoch int64, mode corev1alpha1.GrantMode) *volumenodev1alpha1.StageRequest {
+func fakeReq(vol, att string, epoch int64, mode corev1alpha1.GrantMode) *volumepluginv1alpha1.StageRequest {
 	conn := rbdconn.Connection{Pool: "rbd", Namespace: vol, Image: "disk", MonHost: "[v2:192.0.2.1:3300,v1:192.0.2.1:6789]", FSID: "f5c7a5d6-1a7e-4b52-9a4e-2f1d7a9b0c11", Key: fakeKey()}
-	return &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto()}
+	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto()}
 }
 
-func device(t testing.TB, resp *volumenodev1alpha1.StageResponse) string {
+func device(t testing.TB, resp *volumepluginv1alpha1.StageResponse) string {
 	t.Helper()
 	p := resp.GetDevice().GetBlockPath()
 	if p == "" {
@@ -74,7 +74,7 @@ func device(t testing.TB, resp *volumenodev1alpha1.StageResponse) string {
 
 func TestStageMapsOnceAndAgain(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakeNode(t, t.TempDir(), k)
+	n := fakePlugin(t, t.TempDir(), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	first, err := n.Stage(t.Context(), req)
 	if err != nil {
@@ -106,7 +106,7 @@ func TestStageMapsOnceAndAgain(t *testing.T) {
 
 func TestStageReadOnly(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakeNode(t, t.TempDir(), k)
+	n := fakePlugin(t, t.TempDir(), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	req.ReadOnly = true
 	if _, err := n.Stage(t.Context(), req); err != nil {
@@ -124,7 +124,7 @@ func TestStageReadOnly(t *testing.T) {
 
 func TestStageRefuses(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakeNode(t, t.TempDir(), k)
+	n := fakePlugin(t, t.TempDir(), k)
 	enc := fakeReq(newID("vol"), newID("att"), 1, active)
 	enc.Encryption = &corev1alpha1.AtRestKey{KeyId: "k"}
 	if _, err := n.Stage(t.Context(), enc); eristatus.Reason(err) != eristatus.ReasonUnsupported {
@@ -156,7 +156,7 @@ func TestStageRefuses(t *testing.T) {
 func TestRestartReadopts(t *testing.T) {
 	k := newFakeKernel(t)
 	dir := t.TempDir()
-	n := fakeNode(t, dir, k)
+	n := fakePlugin(t, dir, k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	resp, err := n.Stage(t.Context(), req)
 	if err != nil {
@@ -166,7 +166,7 @@ func TestRestartReadopts(t *testing.T) {
 	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "x", Image: "disk", MonHost: "192.0.2.1"}, User: "ecto-orphan"}); err != nil {
 		t.Fatal(err)
 	}
-	n2 := fakeNode(t, dir, k)
+	n2 := fakePlugin(t, dir, k)
 	again, err := n2.Stage(t.Context(), req)
 	if err != nil || device(t, again) != device(t, resp) || k.mapCalls != 2 {
 		t.Fatalf("Stage after a restart: %v, %v; %d maps", again, err, k.mapCalls)
@@ -184,7 +184,7 @@ func TestRestartReadopts(t *testing.T) {
 func TestCrashBetweenMapAndRecord(t *testing.T) {
 	k := newFakeKernel(t)
 	dir := t.TempDir()
-	n := fakeNode(t, dir, k)
+	n := fakePlugin(t, dir, k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	// The state a crash after the map, before the record, leaves: a
 	// pending staging, and its mapping.
@@ -199,7 +199,7 @@ func TestCrashBetweenMapAndRecord(t *testing.T) {
 	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId())}); err != nil {
 		t.Fatal(err)
 	}
-	n2 := fakeNode(t, dir, k)
+	n2 := fakePlugin(t, dir, k)
 	if _, err := n2.Stage(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +213,7 @@ func TestCrashBetweenMapAndRecord(t *testing.T) {
 
 func TestReissuedKey(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakeNode(t, t.TempDir(), k)
+	n := fakePlugin(t, t.TempDir(), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	if _, err := n.Stage(t.Context(), req); err != nil {
 		t.Fatal(err)
@@ -247,12 +247,12 @@ func TestReissuedKey(t *testing.T) {
 
 func TestUnstage(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakeNode(t, t.TempDir(), k)
+	n := fakePlugin(t, t.TempDir(), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	if _, err := n.Stage(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
-	un := &volumenodev1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}
+	un := &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}
 	k.setOpen(0, true)
 	if _, err := n.Unstage(t.Context(), un); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Unstage of an open device: %v, want Unavailable", err)
@@ -274,7 +274,7 @@ func TestUnstage(t *testing.T) {
 	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1"}, User: rbdconn.User(lost)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.Unstage(t.Context(), &volumenodev1alpha1.UnstageRequest{AttachmentId: lost, VolumeId: "v", Epoch: 1}); err != nil || k.count() != 0 {
+	if _, err := n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: lost, VolumeId: "v", Epoch: 1}); err != nil || k.count() != 0 {
 		t.Fatalf("Unstage of a lost staging: %v, %d mappings", err, k.count())
 	}
 }
@@ -299,7 +299,7 @@ func TestDeviceGroup(t *testing.T) {
 // pendingWithMapping makes the state a crash after the map, before the
 // record, leaves: a pending staging of req (its key's digest persisted),
 // and a mapping of its image by its user, read-only as given.
-func pendingWithMapping(t *testing.T, n *Node, k *fakeKernel, req *volumenodev1alpha1.StageRequest, readOnly bool) int {
+func pendingWithMapping(t *testing.T, n *Plugin, k *fakeKernel, req *volumepluginv1alpha1.StageRequest, readOnly bool) int {
 	t.Helper()
 	bare, digest := withoutKey(req)
 	if err := n.tracker.Acquire(req.GetVolumeId(), req.GetAttachmentId(), 1, subject.Active); err != nil {
@@ -322,11 +322,11 @@ func TestAdoptedMappingIsShared(t *testing.T) {
 	k := newFakeKernel(t)
 	dir := t.TempDir()
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
-	id := pendingWithMapping(t, fakeNode(t, dir, k), k, req, false)
+	id := pendingWithMapping(t, fakePlugin(t, dir, k), k, req, false)
 	if fi, err := os.Stat(k.Device(id)); err != nil || fi.Mode().Perm() != 0o644 {
 		t.Fatalf("the kernel's device: %v, %v; want mode 0644", fi.Mode(), err)
 	}
-	resp, err := fakeNode(t, dir, k).Stage(t.Context(), req)
+	resp, err := fakePlugin(t, dir, k).Stage(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,8 +345,8 @@ func TestAdoptionChecksReadOnly(t *testing.T) {
 	dir := t.TempDir()
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	req.ReadOnly = true
-	old := pendingWithMapping(t, fakeNode(t, dir, k), k, req, false)
-	resp, err := fakeNode(t, dir, k).Stage(t.Context(), req)
+	old := pendingWithMapping(t, fakePlugin(t, dir, k), k, req, false)
+	resp, err := fakePlugin(t, dir, k).Stage(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +363,7 @@ func TestAdoptionChecksReadOnly(t *testing.T) {
 // again with the Stage's key, and is CONFLICT while it is open.
 func TestMappingWithoutRecordIsRemapped(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakeNode(t, t.TempDir(), k)
+	n := fakePlugin(t, t.TempDir(), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	conn, _ := rbdconn.Parse(req.GetConnection())
 	conn.Key = fakeKey()
@@ -411,10 +411,10 @@ func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
 				t.Fatalf("Stage did not crash in Unmap: %v", r)
 			}
 		}()
-		_, _ = fakeNode(t, dir, k).Stage(t.Context(), req)
+		_, _ = fakePlugin(t, dir, k).Stage(t.Context(), req)
 	}()
 	k.unmapCrash = false
-	resp, err := fakeNode(t, dir, k).Stage(t.Context(), req)
+	resp, err := fakePlugin(t, dir, k).Stage(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +431,7 @@ func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
 // next Stage, which makes it again (its record was forgotten).
 func TestMapThenFail(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakeNode(t, t.TempDir(), k)
+	n := fakePlugin(t, t.TempDir(), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	k.mapThenFail = errors.New("the device did not appear")
 	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.Unavailable {
@@ -452,7 +452,7 @@ func TestMapThenFail(t *testing.T) {
 func TestRestartLogsReadoption(t *testing.T) {
 	k := newFakeKernel(t)
 	dir := t.TempDir()
-	if _, err := fakeNode(t, dir, k).Stage(t.Context(), fakeReq(newID("vol"), newID("att"), 1, active)); err != nil {
+	if _, err := fakePlugin(t, dir, k).Stage(t.Context(), fakeReq(newID("vol"), newID("att"), 1, active)); err != nil {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer

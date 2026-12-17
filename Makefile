@@ -79,23 +79,23 @@ test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, 
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/cephtest.test ./internal/cephtest
 	echo 'TestCreateAndRemoveImage|TestVolumesAndUsers|TestReadOnlyUser' > $(VMTEST_BIN)/cephtest.test.run
-	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdnode.test ./pkg/krbdnode
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdplugin.test ./pkg/krbdplugin
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	$(call vmtest-driver,vm-krbd)
 
 .PHONY: test-vm-6.12
 test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --attachment-key-type=aes, in NixOS VMs (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
-	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdnode.test ./pkg/krbdnode
-	echo 'TestKrbdOldKernelRefusesAES256K' > $(VMTEST_BIN)/krbdnode.test.run
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdplugin.test ./pkg/krbdplugin
+	echo 'TestKrbdOldKernelRefusesAES256K' > $(VMTEST_BIN)/krbdplugin.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	echo 'TestImportPublishStageRead' > $(VMTEST_BIN)/endtoend.test.run
 	$(call vmtest-driver,vm-krbd-6-12)
 
 # The package whose vendor directory nix/vendor-hash pins.
-VENDOR_PACKAGE := ectobase-ceph-volumenode
+VENDOR_PACKAGE := ectobase-ceph-volumeplugin
 # The images (flake outputs image-<name>): ghcr.io/ectobase/<name>:<revision>.
-IMAGES := ectobase-ceph-volumepoollet ectobase-ceph-volumenode
+IMAGES := ectobase-ceph-volumepoollet ectobase-ceph-volumeplugin
 
 .PHONY: vendor-hash
 vendor-hash: ## Set nix/vendor-hash to the Go modules of go.mod and go.sum (after every change of them)
@@ -106,7 +106,7 @@ images: ## Build every image with Nix and load it into Docker
 	@set -e; for i in $(IMAGES); do docker load -i "$$(nix build --no-link --print-out-paths .#image-$$i)"; done
 
 .PHONY: test-images
-test-images: images ## Run each image's binary with --help, by name too (the exec probes), qemu-img's rbd driver, and the chart's module-loading script in the volumenode image
+test-images: images ## Run each image's binary with --help, by name too (the exec probes), qemu-img's rbd driver, and the chart's module-loading script in the volumeplugin image
 	@set -e; for i in $(IMAGES); do \
 		ref="ghcr.io/ectobase/$$i:$$(nix eval --raw .#image-$$i.imageTag)"; \
 		out="$$(docker run --rm "$$ref" --help 2>&1)" || { echo "$$ref --help failed: $$out"; exit 1; }; \
@@ -117,7 +117,7 @@ test-images: images ## Run each image's binary with --help, by name too (the exe
 	ref="ghcr.io/ectobase/ectobase-ceph-volumepoollet:$$(nix eval --raw .#image-ectobase-ceph-volumepoollet.imageTag)"; \
 		docker run --rm --entrypoint qemu-img "$$ref" --help | grep -qw rbd || { echo "$$ref: qemu-img has no rbd driver"; exit 1; }; \
 		echo "ok $$ref: qemu-img with rbd"
-	hack/test-load-modules.sh "ghcr.io/ectobase/ectobase-ceph-volumenode:$$(nix eval --raw .#image-ectobase-ceph-volumenode.imageTag)"
+	hack/test-load-modules.sh "ghcr.io/ectobase/ectobase-ceph-volumeplugin:$$(nix eval --raw .#image-ectobase-ceph-volumeplugin.imageTag)"
 
 .PHONY: push-images
 push-images: images ## Push every image to ghcr.io (for CI; needs a login)

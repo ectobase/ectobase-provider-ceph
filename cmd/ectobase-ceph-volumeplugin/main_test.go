@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/poollet"
 )
 
-// TestRun: the agent serves a VolumeNode that passes the poollet's endpoint
+// TestRun: the agent serves a VolumePlugin that passes the poollet's endpoint
 // check, on a socket of mode 0600 whatever the umask, and stops when its
 // context ends.
 func TestRun(t *testing.T) {
@@ -45,7 +45,7 @@ func TestRun(t *testing.T) {
 	var caps map[string]string
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		caps, err = poollet.CheckEndpoint(t.Context(), conn, volumenodev1alpha1.VolumeNode_ServiceDesc.ServiceName)
+		caps, err = poollet.CheckEndpoint(t.Context(), conn, volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName)
 		if err == nil || time.Now().After(deadline) {
 			break
 		}
@@ -58,7 +58,7 @@ func TestRun(t *testing.T) {
 		t.Fatalf("capabilities %v", caps)
 	}
 	if fi, err := os.Stat(strings.TrimPrefix(c.endpoint, "unix://")); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("the VolumeNode socket: %v, %v; want mode 0600", fi.Mode(), err)
+		t.Fatalf("the VolumePlugin socket: %v, %v; want mode 0600", fi.Mode(), err)
 	}
 	// The chart's exec probes: probe, the command.
 	if code := runMain([]string{"probe", "--endpoint=" + c.endpoint}); code != 0 {

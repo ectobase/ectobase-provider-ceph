@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package ctlsock listens on the binaries' control sockets: the VolumeNode
+// Package ctlsock listens on the binaries' control sockets: the VolumePlugin
 // and the in-process VolumeRuntime. Whoever can connect to one controls
 // the provider's volumes, so they are their owner's alone.
 package ctlsock

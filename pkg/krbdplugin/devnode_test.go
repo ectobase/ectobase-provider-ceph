@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package krbdnode
+package krbdplugin
 
 import (
 	"encoding/base64"

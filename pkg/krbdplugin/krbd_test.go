@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package krbdnode
+package krbdplugin
 
 import (
 	"bytes"
@@ -25,7 +25,7 @@ import (
 
 	"github.com/ectobase/ectobase/eri/conformance"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/blockio"
@@ -54,8 +54,8 @@ func requireKrbd(t testing.TB) {
 	}
 }
 
-// newNode is a Node on the real kernel, its state in a fresh directory.
-func newNode(t testing.TB) (*Node, string) {
+// newPlugin is a Plugin on the real kernel, its state in a fresh directory.
+func newPlugin(t testing.TB) (*Plugin, string) {
 	t.Helper()
 	dir := t.TempDir()
 	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
@@ -78,7 +78,7 @@ func newVolume(t testing.TB, data []byte) string {
 }
 
 // stageReq is a Stage request for attachment att of vol, with a fresh user.
-func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.GrantMode, readOnly bool) *volumenodev1alpha1.StageRequest {
+func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.GrantMode, readOnly bool) *volumepluginv1alpha1.StageRequest {
 	t.Helper()
 	c := cephtest.Shared(t)
 	var key string
@@ -88,14 +88,14 @@ func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.Gran
 		key = c.NewUser(t, rbdconn.User(att), vol)
 	}
 	conn := rbdconn.Connection{Pool: c.Pool, Namespace: vol, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, Key: key}
-	return &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto(), ReadOnly: readOnly}
+	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto(), ReadOnly: readOnly}
 }
 
 // unstageLater unstages req's attachment when the test ends, before its
 // user and volume are removed.
-func unstageLater(t testing.TB, n *Node, req *volumenodev1alpha1.StageRequest) {
+func unstageLater(t testing.TB, n *Plugin, req *volumepluginv1alpha1.StageRequest) {
 	t.Cleanup(func() {
-		_, err := n.Unstage(context.Background(), &volumenodev1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: req.GetEpoch()})
+		_, err := n.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: req.GetEpoch()})
 		if err != nil {
 			t.Errorf("unstaging %s: %v", req.GetAttachmentId(), err)
 		}
@@ -137,7 +137,7 @@ func pattern(seed byte) []byte {
 
 func TestKrbdStage(t *testing.T) {
 	requireKrbd(t)
-	n, _ := newNode(t)
+	n, _ := newPlugin(t)
 	vol := newVolume(t, pattern(1))
 	req := stageReq(t, vol, newID("att"), 1, active, false)
 	unstageLater(t, n, req)
@@ -198,9 +198,9 @@ func TestKrbdConcurrentStagesLeaveNoKey(t *testing.T) {
 		})
 	}
 	idle.Wait()
-	n, _ := newNode(t)
+	n, _ := newPlugin(t)
 	const count = 8
-	reqs := make([]*volumenodev1alpha1.StageRequest, count)
+	reqs := make([]*volumepluginv1alpha1.StageRequest, count)
 	for i := range reqs {
 		reqs[i] = stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
 		unstageLater(t, n, reqs[i])
@@ -233,7 +233,7 @@ func TestKrbdConcurrentStagesLeaveNoKey(t *testing.T) {
 
 func TestKrbdReadOnly(t *testing.T) {
 	requireKrbd(t)
-	n, _ := newNode(t)
+	n, _ := newPlugin(t)
 	vol := newVolume(t, pattern(3))
 	req := stageReq(t, vol, newID("att"), 1, active, true)
 	unstageLater(t, n, req)
@@ -267,7 +267,7 @@ func TestKrbdReadOnly(t *testing.T) {
 
 func TestKrbdUnstageOfAnOpenDevice(t *testing.T) {
 	requireKrbd(t)
-	n, _ := newNode(t)
+	n, _ := newPlugin(t)
 	req := stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
 	resp, err := n.Stage(t.Context(), req)
 	if err != nil {
@@ -277,7 +277,7 @@ func TestKrbdUnstageOfAnOpenDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	un := &volumenodev1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}
+	un := &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}
 	if _, err := n.Unstage(t.Context(), un); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Unstage of an open device: %v, want Unavailable", err)
 	}
@@ -292,7 +292,7 @@ func TestKrbdUnstageOfAnOpenDevice(t *testing.T) {
 
 func TestKrbdRestartReadopts(t *testing.T) {
 	requireKrbd(t)
-	n, dir := newNode(t)
+	n, dir := newPlugin(t)
 	req := stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
 	unstageLater(t, n, req)
 	resp, err := n.Stage(t.Context(), req)
@@ -347,7 +347,7 @@ func TestKrbdUnsupportedFeature(t *testing.T) {
 	if err := rbd.CreateImage(ioctx, cephtest.Image, 16<<20, opts); err != nil {
 		t.Fatal(err)
 	}
-	n, _ := newNode(t)
+	n, _ := newPlugin(t)
 	req := stageReq(t, vol, newID("att"), 1, active, false)
 	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("Stage of a journaling image: %v, want FailedPrecondition", err)
@@ -367,7 +367,7 @@ func TestKrbdOldKernelRefusesAES256K(t *testing.T) {
 	if os.Getenv(noAES256KEnv) != "1" {
 		t.Skip("the kernel maps with aes256k keys (the other tests do): " + noAES256KEnv + " is for one that cannot")
 	}
-	n, _ := newNode(t)
+	n, _ := newPlugin(t)
 	vol := newVolume(t, nil)
 	req := stageReq(t, vol, newID("att"), 1, active, false)
 	conn, _ := rbdconn.Parse(req.GetConnection())
@@ -409,8 +409,8 @@ func TestKrbdFenceCutsOffTheClient(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
 	})
-	n, _ := newNode(t)
-	req := &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Connection: pub.GetConnection()}
+	n, _ := newPlugin(t)
+	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Connection: pub.GetConnection()}
 	unstageLater(t, n, req)
 	resp, err := n.Stage(ctx, req)
 	if err != nil {
@@ -431,9 +431,9 @@ func TestKrbdFenceCutsOffTheClient(t *testing.T) {
 func TestConformance(t *testing.T) {
 	requireKrbd(t)
 	c := cephtest.Shared(t)
-	n, _ := newNode(t)
+	n, _ := newPlugin(t)
 	var made sync.Map
-	conformance.VolumeNode(t, conformance.VolumeNodeFixture{
+	conformance.VolumePlugin(t, conformance.VolumePluginFixture{
 		Dial: eritest.Dialer(eritest.Serve(t, n.Register)),
 		NewConnection: func(t *testing.T, volumeID, attachmentID string) *corev1alpha1.VolumeConnection {
 			if _, loaded := made.LoadOrStore(volumeID, true); !loaded {

@@ -4,12 +4,12 @@
 #
 # hack/test-load-modules.sh IMAGE: runs the chart's module-loading script
 # (deploy/helm/ectobase-provider-ceph/files/load-modules.sh) in the
-# volumenode image as its init container does, against a fake /sys/module:
+# volumeplugin image as its init container does, against a fake /sys/module:
 #   - a module /sys/module has is skipped: no modprobe, which fails on NixOS
 #     even for a loaded module;
 #   - a module it lacks goes to modprobe (which finds no modules here);
 #   - both hold with an empty directory over /nix/store
-#     (volumenode.hostNixStore hides the image's store);
+#     (volumeplugin.hostNixStore hides the image's store);
 #   - on a NixOS host, modprobe resolves rbd and modinfo reads rbd and
 #     libceph in the host's module tree, through a scratch /nix/store that
 #     holds only the module tree's store paths (not the image's).
@@ -45,10 +45,10 @@ for store in "" "-v $tmp/store:/nix/store:ro"; do
 done
 
 # On a NixOS host: the image's modprobe resolves rbd and its dependencies
-# in the host's module tree (volumenode.modulesPath), and its modinfo
+# in the host's module tree (volumeplugin.modulesPath), and its modinfo
 # reads (decompresses) both modules, without loading them. /nix/store is
 # a scratch store holding only the store paths the module tree links to
-# (volumenode.hostNixStore on another host: its store lacks the image's
+# (volumeplugin.hostNixStore on another host: its store lacks the image's
 # paths), so the image's own store paths are hidden; the negative control
 # checks that they are.
 nixos=/run/booted-system/kernel-modules/lib/modules

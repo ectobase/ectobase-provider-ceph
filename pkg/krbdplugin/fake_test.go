@@ -1,7 +1,7 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-package krbdnode
+package krbdplugin
 
 import (
 	"context"
@@ -52,7 +52,7 @@ type fakeMap struct {
 func (m fakeMap) String() string { return m.spec.String() }
 
 // GoString is String.
-func (m fakeMap) GoString() string { return "krbdnode.fakeMap{" + m.String() + "}" }
+func (m fakeMap) GoString() string { return "krbdplugin.fakeMap{" + m.String() + "}" }
 
 // String prints k without its mappings, whose specs fmt would print field
 // by field from the unexported map.

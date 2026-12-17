@@ -1,4 +1,4 @@
-# As the e2e suite deploys it: one VolumePool in central; the VolumeNode
+# As the e2e suite deploys it: one VolumePool in central; the VolumePlugin
 # on the pool clusters' hosts.
 image:
   tag: e2e
@@ -13,6 +13,6 @@ volumePools:
       ceph-pool: ectobase
       ceph-user: ectobase
       plain-http-registry: [registry.e2e:5000]
-volumenode:
+volumeplugin:
   nodeSelector:
     ectobase.dev/host: "true"

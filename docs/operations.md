@@ -4,13 +4,13 @@
 
 Both are supported, for each part.
 
-- **systemd**: the volumenode's example unit is
-  [deploy/systemd](../deploy/systemd/ectobase-ceph-volumenode.service); run
+- **systemd**: the volumeplugin's example unit is
+  [deploy/systemd](../deploy/systemd/ectobase-ceph-volumeplugin.service); run
   the volumepoollet the same way next to central, with its flags below.
 - **Kubernetes**: the Helm chart
   [deploy/helm/ectobase-provider-ceph](../deploy/helm/ectobase-provider-ceph),
   images `ghcr.io/ectobase/ectobase-ceph-volumepoollet` and
-  `…-volumenode` (`make images`; set `image.tag` to the revision it prints).
+  `…-volumeplugin` (`make images`; set `image.tag` to the revision it prints).
   - `volumePools[]`: one volumepoollet Deployment per VolumePool, in
     central, with the Secrets of its `ceph.conf` (key `ceph.conf`) and the
     provider user's keyring (key `keyring`). It runs as uid 65532 with a
@@ -39,23 +39,23 @@ Both are supported, for each part.
     it, logging the `forbidden` error, until its namespace is listed.
     Listing only the tenant namespaces that import from private registries
     keeps a compromised volumepoollet from reading every Secret of central.
-  - `volumenode`: a DaemonSet on the hosts, next to core's poollet:
+  - `volumeplugin`: a DaemonSet on the hosts, next to core's poollet:
     privileged (mapping needs `CAP_SYS_ADMIN` and a writable
     `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
     the host's routes), the host's `/dev`, `/sys` and `/run/ectobase` (the
     socket and the state, shared with the poollet). Point core's poollet
-    at its socket: in core's chart, `poollet.flags.volume-node-endpoint:
-    unix:///run/ectobase/ceph-volume-node.sock` (this chart's
-    `volumenode.flags.endpoint`).
+    at its socket: in core's chart, `poollet.flags.volume-plugin-endpoint:
+    unix:///run/ectobase/ceph-volume-plugin.sock` (this chart's
+    `volumeplugin.flags.endpoint`).
   - Loading `rbd`: an init container (`files/load-modules.sh`) runs
-    `modprobe rbd` with the host's module tree (`volumenode.modulesPath`,
+    `modprobe rbd` with the host's module tree (`volumeplugin.modulesPath`,
     default `/lib/modules`, read-only), unless `/sys/module/rbd` exists.
     On NixOS `/lib/modules` is empty: set `modulesPath` to
     `/run/booted-system/kernel-modules/lib/modules` and `hostNixStore:
     true` (the tree is symlinks into `/nix/store`, mounted read-only in the
     init container only; its `sh` and `modprobe` are static copies in
     `/opt/ectobase/bin`, outside the store), or load `rbd` at boot
-    (`boot.kernelModules = [ "rbd" ]`) and set `volumenode.loadModules:
+    (`boot.kernelModules = [ "rbd" ]`) and set `volumeplugin.loadModules:
     false`, which drops the init container and its volumes.
   - Probes: exec probes run `<binary> probe --endpoint=<its socket>`.
     Readiness calls the ERI Identity Probe and wants it ready: the
@@ -67,7 +67,7 @@ Both are supported, for each part.
     container has `resources` values (requests and a memory limit; the
     volumepoollet's limit covers its imports' `qemu-img`). The
     volumepoollet runs with `seccompProfile: RuntimeDefault`; the
-    volumenode's says `Unconfined`, which privileged containers are anyway
+    volumeplugin's says `Unconfined`, which privileged containers are anyway
     (and RuntimeDefault refuses the keyring calls a mapping makes).
   - Every flag is a `flags` value, at the binary's default.
 
@@ -151,7 +151,7 @@ prefer `aes256k` only (`ceph mon dump`: `auth_allowed_ciphers`,
 `auth_preferred_cipher`). The kernel client that maps the volumes (krbd)
 can use an `aes256k` key from **Linux 7.0** on, and in the 6.18 series
 from **6.18.66** (a backport); no other stable series has it (6.12 does
-not, as of 6.12.122). An older kernel refuses the key as the volumenode
+not, as of 6.12.122). An older kernel refuses the key as the volumeplugin
 adds it to the keyring: `EINVAL`, and dmesg says `libceph: secret too big
 32` (kernels before 6.12.75 or 6.18.16 answer `ENOTSUPP`). Stage is then
 `FAILED_PRECONDITION`, saying so, and the Machine stays pending.
@@ -280,18 +280,18 @@ or another provider) reconnects as a new client on the first `-108`
 ready until then. A provider never blocklists a client it cannot prove its
 own import's.
 
-## ectobase-ceph-volumenode
+## ectobase-ceph-volumeplugin
 
-One per host, next to core's poollet (`--volume-node-endpoint` = this
-`--endpoint`; with core's chart, `poollet.flags.volume-node-endpoint:
-unix:///run/ectobase/ceph-volume-node.sock`). It maps each staged volume
+One per host, next to core's poollet (`--volume-plugin-endpoint` = this
+`--endpoint`; with core's chart, `poollet.flags.volume-plugin-endpoint:
+unix:///run/ectobase/ceph-volume-plugin.sock`). It maps each staged volume
 with kernel RBD (krbd), as the attachment's own cephx user, and hands the
 hypervisor the block device (`VolumeDevice.block_path`, `/dev/rbd<N>`).
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--endpoint` | `unix:///run/ectobase/ceph-volume-node.sock` | the VolumeNode socket, mode 0600 |
-| `--state-dir` | `/run/ectobase/ceph-volumenode` | node state (`node.json`) |
+| `--endpoint` | `unix:///run/ectobase/ceph-volume-plugin.sock` | the VolumePlugin socket, mode 0600 |
+| `--state-dir` | `/run/ectobase/ceph-volumeplugin` | node state (`node.json`) |
 | `--device-group` | none | group that may open the staged devices (mode 0660); none: root's, 0600 |
 | `--map-timeout` | `30s` | how long a mapping may take: the kernel client's `mount_timeout` (whole seconds; the add to `add_single_major` fails after it when no monitor answers) and the wait for `/dev/rbd<N>` |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |

@@ -94,7 +94,7 @@ func TestCreateAndRemoveImage(t *testing.T) {
 	}
 }
 
-// TestVolumesAndUsers checks the helpers the VolumeNode tests use: a user
+// TestVolumesAndUsers checks the helpers the VolumePlugin tests use: a user
 // made by NewUser opens the image of its own namespace only.
 func TestVolumesAndUsers(t *testing.T) {
 	c := cephtest.Shared(t)

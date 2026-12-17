@@ -21,14 +21,14 @@ import (
 	"time"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumenodev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumenode/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/blockio"
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdnode"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
@@ -90,11 +90,11 @@ func TestImportPublishStageRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
-	node, err := krbdnode.New(krbdnode.Options{StateDir: stateDir, Log: slog.New(slog.DiscardHandler)})
+	node, err := krbdplugin.New(krbdplugin.Options{StateDir: stateDir, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	vn := volumenodev1alpha1.NewVolumeNodeClient(eritest.Serve(t, node.Register))
+	vn := volumepluginv1alpha1.NewVolumePluginClient(eritest.Serve(t, node.Register))
 
 	vol, att := id("vol"), id("att")
 	deleteVolume := func() error {
@@ -106,7 +106,7 @@ func TestImportPublishStageRead(t *testing.T) {
 		return err
 	}
 	unstage := func() error {
-		_, err := vn.Unstage(context.Background(), &volumenodev1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
+		_, err := vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
 		return err
 	}
 	t.Cleanup(func() { _ = deleteVolume() })
@@ -149,7 +149,7 @@ func TestImportPublishStageRead(t *testing.T) {
 			t.Fatalf("the published key is of type %s, want %s", rbdconn.KeyTypeName(typ), kt)
 		}
 	}
-	st, err := vn.Stage(ctx, &volumenodev1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection()})
+	st, err := vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection()})
 	if err != nil {
 		t.Fatal(err)
 	}

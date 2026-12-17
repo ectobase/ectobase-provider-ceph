@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package rbdconn is the ceph-rbd VolumeConnection rbdruntime publishes and
-// krbdnode stages (spec §3, §11): driver "ceph-rbd", handle
+// krbdplugin stages (spec §3, §11): driver "ceph-rbd", handle
 // <pool>/<namespace>/<image>, attributes mon_host and cluster_fsid, and the
 // attachment's cephx key as the credential. The cephx user is not in the
 // connection: it is derived from the attachment id (User).
