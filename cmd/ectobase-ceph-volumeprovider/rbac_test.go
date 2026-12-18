@@ -29,7 +29,7 @@ import (
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 	storageac "github.com/ectobase/ectobase/client-go/applyconfigurations/storage/v1alpha1"
-	"github.com/ectobase/ectobase/pkg/volumepoollet"
+	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/centraltest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
@@ -64,7 +64,7 @@ func (h refusals) WithGroup(name string) slog.Handler {
 	return refusals{Handler: h.Handler.WithGroup(name), n: h.n}
 }
 
-// applyChartRBAC creates the chart's volumepoollet ServiceAccount and the
+// applyChartRBAC creates the chart's volumeprovider ServiceAccount and the
 // roles and bindings it renders for it (in charttest.Namespace), and
 // returns the ServiceAccount's user.
 func applyChartRBAC(t *testing.T, c client.Client) string {
@@ -83,7 +83,7 @@ func applyChartRBAC(t *testing.T, c client.Client) string {
 		default:
 			continue
 		}
-		if !strings.Contains(o.GetName(), "volumepoollet") {
+		if !strings.Contains(o.GetName(), "volumeprovider") {
 			continue
 		}
 		if o.GetKind() == "ServiceAccount" {
@@ -94,7 +94,7 @@ func applyChartRBAC(t *testing.T, c client.Client) string {
 		}
 	}
 	if sa == "" {
-		t.Fatal("the chart renders no volumepoollet ServiceAccount")
+		t.Fatal("the chart renders no volumeprovider ServiceAccount")
 	}
 	return sa
 }
@@ -105,8 +105,8 @@ func impersonating(t *testing.T, cen *centraltest.Central, user string) string {
 	cfg := cen.Config
 	kc := clientcmdapi.NewConfig()
 	kc.Clusters["central"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
-	kc.AuthInfos["volumepoollet"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user}
-	kc.Contexts["central"] = &clientcmdapi.Context{Cluster: "central", AuthInfo: "volumepoollet"}
+	kc.AuthInfos["volumeprovider"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData, Token: cfg.BearerToken, Impersonate: user}
+	kc.Contexts["central"] = &clientcmdapi.Context{Cluster: "central", AuthInfo: "volumeprovider"}
 	kc.CurrentContext = "central"
 	p := filepath.Join(t.TempDir(), "kubeconfig")
 	if err := clientcmd.WriteToFile(*kc, p); err != nil {
@@ -139,7 +139,7 @@ func gone(err error) bool {
 	return false
 }
 
-// TestRunWithTheChartsRBAC runs the volumepoollet as the binary does
+// TestRunWithTheChartsRBAC runs the volumeprovider as the binary does
 // (leader election on), with --kubeconfig acting as the chart's
 // ServiceAccount and only the chart's roles, against central and the
 // Ceph test cluster: it reports its pool, creates a Volume and publishes a
@@ -170,7 +170,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	klog.SetLogger(log)
 	t.Cleanup(func() {
 		if n := forbidden.n.Load(); n > 0 {
-			t.Errorf("the volumepoollet logged %d requests its RBAC forbids", n)
+			t.Errorf("the volumeprovider logged %d requests its RBAC forbids", n)
 		}
 	})
 
@@ -200,14 +200,14 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(60 * time.Second):
-			t.Error("the volumepoollet did not stop")
+			t.Error("the volumeprovider did not stop")
 		}
 	})
 	running := func() {
 		t.Helper()
 		select {
 		case <-done:
-			t.Fatalf("the volumepoollet stopped: exit %d", code)
+			t.Fatalf("the volumeprovider stopped: exit %d", code)
 		default:
 		}
 	}
@@ -310,11 +310,11 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	applies := map[string]func() error{
 		"Volume": func() error {
 			return sa.Apply(ctx, storageac.Volume(deleted.Name, ns).WithUID(deleted.UID).WithResourceVersion(deleted.ResourceVersion).
-				WithFinalizers(storagev1alpha1.FinalizerVolumePoollet), client.FieldOwner(volumepoollet.FieldManager), client.ForceOwnership)
+				WithFinalizers(storagev1alpha1.FinalizerVolumeProvider), client.FieldOwner(volumeprovider.FieldManager), client.ForceOwnership)
 		},
 		"VolumeAttachment": func() error {
 			return sa.Apply(ctx, runtimeac.VolumeAttachment(deletedVA.Name, ns).WithUID(deletedVA.UID).WithResourceVersion(deletedVA.ResourceVersion).
-				WithFinalizers(storagev1alpha1.FinalizerVolumePoollet), client.FieldOwner(volumepoollet.FieldManager), client.ForceOwnership)
+				WithFinalizers(storagev1alpha1.FinalizerVolumeProvider), client.FieldOwner(volumeprovider.FieldManager), client.ForceOwnership)
 		},
 	}
 	for kind, apply := range applies {

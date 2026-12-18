@@ -35,7 +35,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs := flag.NewFlagSet("ectobase-ceph-volumeplugin", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
-	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the VolumePlugin listens on; the poollet's --volume-plugin-endpoint.")
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the VolumePlugin listens on; the computelet's --volume-plugin-endpoint.")
 	fs.StringVar(&c.node.StateDir, "state-dir", krbdplugin.DefaultStateDir, "Node state (node.json).")
 	fs.StringVar(&c.node.DeviceGroup, "device-group", "", "Group (name or id) that may open the staged /dev/rbd<N> devices: mode 0660 of that group. Empty: root's, 0600; the hypervisor must then run as root.")
 	fs.DurationVar(&c.node.MapTimeout, "map-timeout", krbdplugin.DefaultMapTimeout, "How long a mapping may take: the kernel client's mount_timeout and the wait for its device.")

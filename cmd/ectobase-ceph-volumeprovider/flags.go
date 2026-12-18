@@ -16,19 +16,19 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
-	"github.com/ectobase/ectobase/pkg/volumepoollet"
+	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
 const defaultRuntimeEndpoint = "unix:///run/ectobase/ceph-volume-runtime.sock"
 
-// config is the parsed command line. The volumepoollet options lack
+// config is the parsed command line. The volumeprovider options lack
 // central's config and the VolumeRuntime connection, which main builds.
 type config struct {
 	kubeconfig      string
 	runtimeEndpoint string
-	options         volumepoollet.Options
+	options         volumeprovider.Options
 	ceph            rbdruntime.Config
 	zap             zap.Options
 }
@@ -44,23 +44,23 @@ func parseFlags(args []string) (*config, error) {
 // newFlagSet returns the binary's flags, and a function that checks them
 // once parsed and returns the config.
 func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
-	fs := flag.NewFlagSet("ectobase-ceph-volumepoollet", flag.ContinueOnError)
+	fs := flag.NewFlagSet("ectobase-ceph-volumeprovider", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
 	var capacity, poolLabels, reachableFrom string
 	var leaderElect bool
 
-	// Core's volumepoollet flags, as cmd/ectobase-volumepoollet names them.
+	// Core's volumeprovider flags, as cmd/ectobase-volumeprovider names them.
 	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Kubeconfig of central; empty uses the in-cluster config or $KUBECONFIG.")
-	fs.StringVar(&c.options.Pool, "pool", "", "VolumePool this volumepoollet serves (required).")
+	fs.StringVar(&c.options.Pool, "pool", "", "VolumePool this volumeprovider serves (required).")
 	fs.StringVar(&c.options.Provisioner, "provisioner", "", "Provisioner of the VolumeClasses the pool serves (required).")
 	fs.StringVar(&capacity, "capacity", "", "Total size the pool offers, e.g. 10Ti (required).")
 	fs.StringVar(&poolLabels, "pool-labels", "", "Topology labels of the VolumePool, as k=v,k2=v2.")
 	fs.StringVar(&reachableFrom, "reachable-from", "", "Label selector over MachinePool labels from which the pool's volumes can be attached; empty means every pool.")
-	fs.DurationVar(&c.options.ResyncInterval, "resync-interval", volumepoollet.DefaultResyncInterval, "How often the endpoint is checked and the pool reported.")
-	fs.DurationVar(&c.options.CallTimeout, "call-timeout", volumepoollet.DefaultCallTimeout, "How long one ERI call may take.")
-	fs.BoolVar(&leaderElect, "leader-elect", true, "Enable leader election in central, so one volumepoollet per pool is active.")
-	fs.StringVar(&c.options.LeaderElectionNamespace, "leader-election-namespace", volumepoollet.DefaultLeaderElectionNamespace, "Namespace of the leader-election Lease in central.")
+	fs.DurationVar(&c.options.ResyncInterval, "resync-interval", volumeprovider.DefaultResyncInterval, "How often the endpoint is checked and the pool reported.")
+	fs.DurationVar(&c.options.CallTimeout, "call-timeout", volumeprovider.DefaultCallTimeout, "How long one ERI call may take.")
+	fs.BoolVar(&leaderElect, "leader-elect", true, "Enable leader election in central, so one volumeprovider per pool is active.")
+	fs.StringVar(&c.options.LeaderElectionNamespace, "leader-election-namespace", volumeprovider.DefaultLeaderElectionNamespace, "Namespace of the leader-election Lease in central.")
 	fs.StringVar(&c.options.MetricsBindAddress, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
 
 	// The Ceph backend.
@@ -105,7 +105,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		return nil
 	})
 	fs.StringVar(&c.ceph.AttachmentKeyType, "attachment-key-type", "", "cephx key type of the attachments' users (client.ecto-*): aes or aes256k; empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must allow it (auth_allowed_ciphers).")
-	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumepoollet dials it.")
+	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumeprovider dials it.")
 	c.zap.BindFlags(fs)
 	return fs, func() (*config, error) {
 		if c.options.Pool == "" || c.options.Provisioner == "" || capacity == "" || c.ceph.KeyringPath == "" || c.ceph.Pool == "" {

@@ -3,7 +3,7 @@
 #
 # krbd on Linux 6.12, whose libceph cannot use aes256k keys (Ceph 20's
 # default; the kernel has them from 7.0 and 6.18.66): mapping with one
-# fails, and the volumepoollet's --attachment-key-type=aes makes mapping
+# fails, and the volumeprovider's --attachment-key-type=aes makes mapping
 # work, with the monitors allowing aes besides aes256k and still
 # preferring aes256k (make test-vm-6.12). The Go tests are those of
 # $ECTOBASE_VMTEST_BIN, as in gotests.py.

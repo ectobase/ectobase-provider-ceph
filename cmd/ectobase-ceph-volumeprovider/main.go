@@ -1,8 +1,8 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Command ectobase-ceph-volumepoollet is the volumepoollet of one Ceph-backed
-// VolumePool: core's volumepoollet with the rbdruntime VolumeRuntime served
+// Command ectobase-ceph-volumeprovider is the volumeprovider of one Ceph-backed
+// VolumePool: core's volumeprovider with the rbdruntime VolumeRuntime served
 // in-process over a unix socket (spec §5).
 package main
 
@@ -20,7 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
-	"github.com/ectobase/ectobase/pkg/volumepoollet"
+	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/probe"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
@@ -35,8 +35,8 @@ func run(args []string) int {
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumepoollet --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
-		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumepoollet probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
 		return 0
 	}
 	if err != nil {
@@ -47,7 +47,7 @@ func run(args []string) int {
 	return start(ctrl.SetupSignalHandler(), c)
 }
 
-// start runs the volumepoollet with c until ctx ends, and returns the exit
+// start runs the volumeprovider with c until ctx ends, and returns the exit
 // status.
 func start(ctx context.Context, c *config) int {
 	log := ctrl.Log.WithName("setup")
@@ -72,13 +72,13 @@ func start(ctx context.Context, c *config) int {
 	defer stop()
 	opts.VolumeRuntime = conn
 
-	p, err := volumepoollet.New(opts)
+	p, err := volumeprovider.New(opts)
 	if err != nil {
-		log.Error(err, "creating the volumepoollet")
+		log.Error(err, "creating the volumeprovider")
 		return 1
 	}
 	if err := p.Start(ctx); err != nil {
-		log.Error(err, "running the volumepoollet")
+		log.Error(err, "running the volumeprovider")
 		return 1
 	}
 	return 0

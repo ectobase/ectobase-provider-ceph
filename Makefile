@@ -11,7 +11,7 @@ TEST_TIMEOUT ?= 30m
 # ceph version. internal/cephtest's DefaultImage must match.
 CEPH_TEST_IMAGE ?= localhost/ectobase/ceph-test:20.2.4
 # envtest's kube-apiserver and etcd (setup-envtest, a tool of go.mod),
-# downloaded into bin/k8s: the volumepoollet's RBAC test runs central.
+# downloaded into bin/k8s: the volumeprovider's RBAC test runs central.
 ENVTEST_K8S_VERSION ?= 1.33.0
 
 .PHONY: all
@@ -95,7 +95,7 @@ test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --a
 # The package whose vendor directory nix/vendor-hash pins.
 VENDOR_PACKAGE := ectobase-ceph-volumeplugin
 # The images (flake outputs image-<name>): ghcr.io/ectobase/<name>:<revision>.
-IMAGES := ectobase-ceph-volumepoollet ectobase-ceph-volumeplugin
+IMAGES := ectobase-ceph-volumeprovider ectobase-ceph-volumeplugin
 
 .PHONY: vendor-hash
 vendor-hash: ## Set nix/vendor-hash to the Go modules of go.mod and go.sum (after every change of them)
@@ -114,7 +114,7 @@ test-images: images ## Run each image's binary with --help, by name too (the exe
 		docker run --rm --entrypoint "$$i" "$$ref" --help >/dev/null 2>&1 || { echo "$$ref: $$i is not on PATH (the chart's exec probes run it by name)"; exit 1; }; \
 		echo "ok $$ref"; \
 	done
-	ref="ghcr.io/ectobase/ectobase-ceph-volumepoollet:$$(nix eval --raw .#image-ectobase-ceph-volumepoollet.imageTag)"; \
+	ref="ghcr.io/ectobase/ectobase-ceph-volumeprovider:$$(nix eval --raw .#image-ectobase-ceph-volumeprovider.imageTag)"; \
 		docker run --rm --entrypoint qemu-img "$$ref" --help | grep -qw rbd || { echo "$$ref: qemu-img has no rbd driver"; exit 1; }; \
 		echo "ok $$ref: qemu-img with rbd"
 	hack/test-load-modules.sh "ghcr.io/ectobase/ectobase-ceph-volumeplugin:$$(nix eval --raw .#image-ectobase-ceph-volumeplugin.imageTag)"

@@ -4,8 +4,8 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# One volumepoollet Deployment per VolumePool, in central. Each entry's
-# flags are merged over volumepoollet.flags; its ceph.conf and keyring come
+# One volumeprovider Deployment per VolumePool, in central. Each entry's
+# flags are merged over volumeprovider.flags; its ceph.conf and keyring come
 # from Secrets (keys "ceph.conf" and "keyring").
 #   - name: ceph-a
 #     cephConfSecret: ceph-conf
@@ -17,9 +17,9 @@ image:
 #       ceph-pool: ectobase
 #       ceph-user: ectobase
 volumePools: []
-volumepoollet:
-  image: ectobase-ceph-volumepoollet
-  # Where the volumepoollet may read Secrets: the pull Secret a sourced
+volumeprovider:
+  image: ectobase-ceph-volumeprovider
+  # Where the volumeprovider may read Secrets: the pull Secret a sourced
   # Volume names (spec.source.image.pullSecretRef), read in the Volume's
   # namespace when its import starts. Nothing else reads Secrets.
   #   namespaces: in those of secretNamespaces (a RoleBinding each);
@@ -39,7 +39,7 @@ volumepoollet:
   # set to a volume source.
   stateVolume:
     emptyDir: {}
-  # The flags of ectobase-ceph-volumepoollet, by name, with its defaults.
+  # The flags of ectobase-ceph-volumeprovider, by name, with its defaults.
   # --ceph-conf and --ceph-keyring are the mounted Secrets'.
   flags:
     allowed-registry: []
@@ -79,7 +79,7 @@ volumepoollet:
     storage-cidr: []
   extraArgs: []
 
-# The krbd VolumePlugin on every host (DaemonSet), next to core's poollet.
+# The krbd VolumePlugin on every host (DaemonSet), next to core's computelet.
 volumeplugin:
   enabled: true
   image: ectobase-ceph-volumeplugin

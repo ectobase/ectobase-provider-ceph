@@ -1,7 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Example unit of the Ceph VolumePlugin, one per host next to core's poollet
+# Example unit of the Ceph VolumePlugin, one per host next to core's computelet
 # (its --volume-plugin-endpoint is this --endpoint).
 #
 # It maps each staged volume with kernel RBD (krbd) and runs as root
@@ -14,7 +14,7 @@
 # root; with --device-group=<group> (e.g. kvm) they are of that group, mode
 # 0660 (deploy/udev has a udev rule that sets the same, belt and braces).
 # The VolumePlugin socket (--endpoint) is 0600: only root may connect,
-# so core's poollet runs as root.
+# so core's computelet runs as root.
 #
 # The state directory is on /run (tmpfs): a reboot clears the node's state
 # together with the mappings. The node-tier tombstones and active epochs

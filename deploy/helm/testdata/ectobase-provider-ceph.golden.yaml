@@ -1,20 +1,20 @@
 ---
-# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: ectobase-provider-ceph-volumepoollet
+  name: ectobase-provider-ceph-volumeprovider
   namespace: ectobase-system
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
-    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/component: volumeprovider
     app.kubernetes.io/name: ectobase-provider-ceph
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
 
 ---
-# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
-# What core's volumepoollet (pkg/volumepoollet) does in central: it caches
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
+# What core's volumeprovider (pkg/volumeprovider) does in central: it caches
 # the pool's Volumes and VolumeAttachments, the VolumeClasses, VolumePools
 # and Fences; adds and drops its finalizers (patch) and applies their
 # status; applies its VolumePool (create on the first apply) and updates
@@ -22,10 +22,10 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: ectobase-provider-ceph-volumepoollet
+  name: ectobase-provider-ceph-volumeprovider
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
-    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/component: volumeprovider
     app.kubernetes.io/name: ectobase-provider-ceph
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
@@ -62,24 +62,24 @@ rules:
     verbs: ["create", "patch"]
 
 ---
-# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: ectobase-provider-ceph-volumepoollet
+  name: ectobase-provider-ceph-volumeprovider
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
-    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/component: volumeprovider
     app.kubernetes.io/name: ectobase-provider-ceph
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: ectobase-provider-ceph-volumepoollet
+  name: ectobase-provider-ceph-volumeprovider
 subjects:
   - kind: ServiceAccount
-    name: ectobase-provider-ceph-volumepoollet
+    name: ectobase-provider-ceph-volumeprovider
     namespace: ectobase-system
 
 ---
@@ -206,15 +206,15 @@ spec:
             type: Directory
 
 ---
-# Source: ectobase-provider-ceph/templates/volumepoollet.yaml
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ectobase-provider-ceph-volumepoollet-ceph-a
+  name: ectobase-provider-ceph-volumeprovider-ceph-a
   namespace: ectobase-system
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
-    app.kubernetes.io/component: volumepoollet
+    app.kubernetes.io/component: volumeprovider
     app.kubernetes.io/name: ectobase-provider-ceph
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
@@ -224,19 +224,19 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/instance: ectobase-provider-ceph
-      app.kubernetes.io/component: volumepoollet
+      app.kubernetes.io/component: volumeprovider
       ectobase.dev/volume-pool: ceph-a
   template:
     metadata:
       labels:
         app.kubernetes.io/instance: ectobase-provider-ceph
-        app.kubernetes.io/component: volumepoollet
+        app.kubernetes.io/component: volumeprovider
         app.kubernetes.io/name: ectobase-provider-ceph
         app.kubernetes.io/version: "e2e"
         app.kubernetes.io/managed-by: Helm
         ectobase.dev/volume-pool: ceph-a
     spec:
-      serviceAccountName: ectobase-provider-ceph-volumepoollet
+      serviceAccountName: ectobase-provider-ceph-volumeprovider
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -245,8 +245,8 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: volumepoollet
-          image: ghcr.io/ectobase/ectobase-ceph-volumepoollet:e2e
+        - name: volumeprovider
+          image: ghcr.io/ectobase/ectobase-ceph-volumeprovider:e2e
           imagePullPolicy: IfNotPresent
           args:
             - "--blocklist-duration=2h30m"
@@ -286,12 +286,12 @@ spec:
           # reaches Ceph, so a degraded cluster does not restart the pod.
           readinessProbe:
             exec:
-              command: [ectobase-ceph-volumepoollet, probe, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]
+              command: [ectobase-ceph-volumeprovider, probe, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]
             periodSeconds: 10
             timeoutSeconds: 10
           livenessProbe:
             exec:
-              command: [ectobase-ceph-volumepoollet, probe, --live, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]
+              command: [ectobase-ceph-volumeprovider, probe, --live, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]
             periodSeconds: 20
             timeoutSeconds: 10
             failureThreshold: 3

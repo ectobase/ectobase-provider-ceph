@@ -17,9 +17,9 @@ const chart = "../../deploy/helm/ectobase-provider-ceph"
 func TestChartFlags(t *testing.T) {
 	objs := charttest.Render(t, chart, "--set-json",
 		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p","provisioner":"x","capacity":"1Gi","ceph-pool":"rbd"}}]`)
-	d := charttest.Find(t, objs, "Deployment", charttest.Release+"-volumepoollet-a")
-	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, d, "volumepoollet"), parseFlags,
+	d := charttest.Find(t, objs, "Deployment", charttest.Release+"-volumeprovider-a")
+	charttest.FlagsAreTheDefaults(t, charttest.ContainerArgs(t, d, "volumeprovider"), parseFlags,
 		"pool", "provisioner", "capacity", "ceph-pool", "ceph-conf", "ceph-keyring")
 	fs, _ := newFlagSet()
-	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, chart+"/values.yaml", "volumepoollet"), "ceph-conf", "ceph-keyring")
+	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, chart+"/values.yaml", "volumeprovider"), "ceph-conf", "ceph-keyring")
 }

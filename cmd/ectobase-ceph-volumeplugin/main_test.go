@@ -15,10 +15,10 @@ import (
 
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
-	"github.com/ectobase/ectobase/pkg/poollet"
+	"github.com/ectobase/ectobase/pkg/computelet"
 )
 
-// TestRun: the agent serves a VolumePlugin that passes the poollet's endpoint
+// TestRun: the agent serves a VolumePlugin that passes the computelet's endpoint
 // check, on a socket of mode 0600 whatever the umask, and stops when its
 // context ends.
 func TestRun(t *testing.T) {
@@ -45,14 +45,14 @@ func TestRun(t *testing.T) {
 	var caps map[string]string
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		caps, err = poollet.CheckEndpoint(t.Context(), conn, volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName)
+		caps, err = computelet.CheckEndpoint(t.Context(), conn, volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName)
 		if err == nil || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	if err != nil {
-		t.Fatalf("the poollet's endpoint check failed: %v", err)
+		t.Fatalf("the computelet's endpoint check failed: %v", err)
 	}
 	if caps["eri.ectobase.dev/volume-drivers"] != "ceph-rbd" {
 		t.Fatalf("capabilities %v", caps)

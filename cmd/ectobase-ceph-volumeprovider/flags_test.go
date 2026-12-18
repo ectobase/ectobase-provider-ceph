@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ectobase/ectobase/pkg/volumepoollet"
+	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
@@ -28,7 +28,7 @@ func TestParseFlags(t *testing.T) {
 	}
 	o := c.options
 	if o.Pool != "ceph-a" || o.Provisioner != "ceph.ectobase.dev" || o.Capacity.String() != "10Ti" || !o.DisableLeaderElection {
-		t.Fatalf("volumepoollet options %+v", o)
+		t.Fatalf("volumeprovider options %+v", o)
 	}
 	ceph := c.ceph
 	if ceph.ConfPath != "/etc/ceph/ceph.conf" || ceph.KeyringPath != "/etc/ceph/ceph.client.ectobase.keyring" ||
@@ -81,8 +81,8 @@ func TestParseFlagsCoreDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := c.options
-	if o.DisableLeaderElection || o.LeaderElectionNamespace != volumepoollet.DefaultLeaderElectionNamespace ||
-		o.ResyncInterval != volumepoollet.DefaultResyncInterval || o.CallTimeout != volumepoollet.DefaultCallTimeout ||
+	if o.DisableLeaderElection || o.LeaderElectionNamespace != volumeprovider.DefaultLeaderElectionNamespace ||
+		o.ResyncInterval != volumeprovider.DefaultResyncInterval || o.CallTimeout != volumeprovider.DefaultCallTimeout ||
 		o.MetricsBindAddress != "0" || o.ReachableFrom != nil || o.Labels != nil {
 		t.Fatalf("defaults %+v", o)
 	}

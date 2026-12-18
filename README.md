@@ -9,10 +9,10 @@ Ceph RBD storage for [ectobase](../ectobase):
 - **`pkg/krbdplugin`**, an ERI **VolumePlugin**: stages a published volume on a host
   as a kernel RBD (krbd) block device, `/dev/rbd<N>`, mapped as the
   attachment's own cephx user, for cloud-hypervisor (`block_path`).
-- **`cmd/ectobase-ceph-volumepoollet`**: core's volumepoollet with the
+- **`cmd/ectobase-ceph-volumeprovider`**: core's volumeprovider with the
   rbdruntime in-process. **`cmd/ectobase-ceph-volumeplugin`**: the host agent;
-  point core's poollet `--volume-plugin-endpoint` at it (core's chart:
-  `poollet.flags.volume-plugin-endpoint:
+  point core's computelet `--volume-plugin-endpoint` at it (core's chart:
+  `computelet.flags.volume-plugin-endpoint:
   unix:///run/ectobase/ceph-volume-plugin.sock`).
 
 Both pass core's ERI conformance suites against a real Ceph cluster.
@@ -120,7 +120,7 @@ interface) and any address of a monitor, mgr or OSD (`mon dump`, `mgr
 dump`, `osd dump`) are refused with a logged error, as is an address Ceph
 itself refuses (`EINVAL`), and the rest is fenced. Unfence leaves the
 addresses to expire; `ceph osd blocklist range rm <ip>/32` readmits a host
-earlier. In production, set core's `--storage-address` on every poollet,
+earlier. In production, set core's `--storage-address` on every computelet,
 and keep core's `--lost-host-quarantine` (3 h) at least the blocklist
 expiry below ([docs/operations.md](docs/operations.md), *Fencing*).
 **Manual and Migration fences** (a live host; no addresses) cut off the
@@ -266,10 +266,10 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   qcow2+zstd disk, publishes, stages and reads it through krbd, and runs a
   volume across two nodes (migration, the lock handover, Promote, Fence,
   a re-stage).
-- `cmd/ectobase-ceph-volumepoollet`'s `TestRunWithTheChartsRBAC` runs
+- `cmd/ectobase-ceph-volumeprovider`'s `TestRunWithTheChartsRBAC` runs
   central (envtest's kube-apiserver and etcd, downloaded into `bin/k8s` by
   `make envtest-assets`, and core's `ectobase-apiserver`, a Go tool of
-  `go.mod`) and the volumepoollet as the chart's ServiceAccount, with
+  `go.mod`) and the volumeprovider as the chart's ServiceAccount, with
   only the chart's roles: a Volume and a grant are made and removed, and
   no request is refused.
 - A whole `make test` takes a few minutes.

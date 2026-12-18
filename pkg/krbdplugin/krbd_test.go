@@ -360,7 +360,7 @@ const noAES256KEnv = "ECTOBASE_KRBD_NO_AES256K"
 
 // TestKrbdOldKernelRefusesAES256K: on a kernel whose libceph predates
 // aes256k keys, Stage with one (the cluster's preferred type) is
-// FAILED_PRECONDITION naming the cause and the volumepoollet's
+// FAILED_PRECONDITION naming the cause and the volumeprovider's
 // --attachment-key-type, and leaves no key in a keyring.
 func TestKrbdOldKernelRefusesAES256K(t *testing.T) {
 	requireKrbd(t)

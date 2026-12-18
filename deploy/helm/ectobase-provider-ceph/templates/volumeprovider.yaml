@@ -1,17 +1,17 @@
 {{- if .Values.volumePools }}
-{{- $access := .Values.volumepoollet.secretAccess }}
+{{- $access := .Values.volumeprovider.secretAccess }}
 {{- if not (has $access (list "cluster" "namespaces" "none")) }}
-{{- fail (printf "volumepoollet.secretAccess must be cluster, namespaces or none, not %q" (toString $access)) }}
+{{- fail (printf "volumeprovider.secretAccess must be cluster, namespaces or none, not %q" (toString $access)) }}
 {{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .Release.Name }}-volumepoollet
+  name: {{ .Release.Name }}-volumeprovider
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
 ---
-# What core's volumepoollet (pkg/volumepoollet) does in central: it caches
+# What core's volumeprovider (pkg/volumeprovider) does in central: it caches
 # the pool's Volumes and VolumeAttachments, the VolumeClasses, VolumePools
 # and Fences; adds and drops its finalizers (patch) and applies their
 # status; applies its VolumePool (create on the first apply) and updates
@@ -19,9 +19,9 @@ metadata:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ .Release.Name }}-volumepoollet
+  name: {{ .Release.Name }}-volumeprovider
   labels:
-    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
 rules:
   - apiGroups: ["storage.ectobase.dev"]
     resources: ["volumes"]
@@ -57,18 +57,18 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ .Release.Name }}-volumepoollet
+  name: {{ .Release.Name }}-volumeprovider
   labels:
-    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ .Release.Name }}-volumepoollet
+  name: {{ .Release.Name }}-volumeprovider
 subjects:
   - kind: ServiceAccount
-    name: {{ .Release.Name }}-volumepoollet
+    name: {{ .Release.Name }}-volumeprovider
     namespace: {{ .Release.Namespace }}
-{{- if or (eq $access "cluster") (and (eq $access "namespaces") .Values.volumepoollet.secretNamespaces) }}
+{{- if or (eq $access "cluster") (and (eq $access "namespaces") .Values.volumeprovider.secretNamespaces) }}
 ---
 # The pull Secrets of sourced Volumes (spec.source.image.pullSecretRef),
 # read in the Volume's namespace when an import starts: in every namespace
@@ -76,9 +76,9 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ .Release.Name }}-volumepoollet-secrets
+  name: {{ .Release.Name }}-volumeprovider-secrets
   labels:
-    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
@@ -88,42 +88,42 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ .Release.Name }}-volumepoollet-secrets
+  name: {{ .Release.Name }}-volumeprovider-secrets
   labels:
-    {{- include "ectobase.labels" (list . "volumepoollet") | nindent 4 }}
+    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ .Release.Name }}-volumepoollet-secrets
+  name: {{ .Release.Name }}-volumeprovider-secrets
 subjects:
   - kind: ServiceAccount
-    name: {{ .Release.Name }}-volumepoollet
+    name: {{ .Release.Name }}-volumeprovider
     namespace: {{ .Release.Namespace }}
 {{- else }}
-{{- range .Values.volumepoollet.secretNamespaces }}
+{{- range .Values.volumeprovider.secretNamespaces }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ $.Release.Name }}-volumepoollet-secrets
+  name: {{ $.Release.Name }}-volumeprovider-secrets
   namespace: {{ . }}
   labels:
-    {{- include "ectobase.labels" (list $ "volumepoollet") | nindent 4 }}
+    {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ $.Release.Name }}-volumepoollet-secrets
+  name: {{ $.Release.Name }}-volumeprovider-secrets
 subjects:
   - kind: ServiceAccount
-    name: {{ $.Release.Name }}-volumepoollet
+    name: {{ $.Release.Name }}-volumeprovider
     namespace: {{ $.Release.Namespace }}
 {{- end }}
 {{- end }}
 {{- end }}
 {{- end }}
 {{- range .Values.volumePools }}
-{{- $name := printf "%s-volumepoollet-%s" $.Release.Name (required "volumePools[].name is required" .name) }}
-{{- $flags := mergeOverwrite (deepCopy $.Values.volumepoollet.flags) (deepCopy (.flags | default dict)) }}
+{{- $name := printf "%s-volumeprovider-%s" $.Release.Name (required "volumePools[].name is required" .name) }}
+{{- $flags := mergeOverwrite (deepCopy $.Values.volumeprovider.flags) (deepCopy (.flags | default dict)) }}
 {{- $_ := set $flags "ceph-conf" "/etc/ceph/ceph.conf" }}
 {{- $_ := set $flags "ceph-keyring" "/etc/ceph/keyring" }}
 ---
@@ -133,21 +133,21 @@ metadata:
   name: {{ $name }}
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "ectobase.labels" (list $ "volumepoollet") | nindent 4 }}
+    {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
     ectobase.dev/volume-pool: {{ .name }}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      {{- include "ectobase.selectorLabels" (list $ "volumepoollet") | nindent 6 }}
+      {{- include "ectobase.selectorLabels" (list $ "volumeprovider") | nindent 6 }}
       ectobase.dev/volume-pool: {{ .name }}
   template:
     metadata:
       labels:
-        {{- include "ectobase.labels" (list $ "volumepoollet") | nindent 8 }}
+        {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 8 }}
         ectobase.dev/volume-pool: {{ .name }}
     spec:
-      serviceAccountName: {{ $.Release.Name }}-volumepoollet
+      serviceAccountName: {{ $.Release.Name }}-volumeprovider
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -156,12 +156,12 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: volumepoollet
-          image: {{ include "ectobase.image" (list $ $.Values.volumepoollet.image) }}
+        - name: volumeprovider
+          image: {{ include "ectobase.image" (list $ $.Values.volumeprovider.image) }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           args:
             {{- include "ectobase.flags" $flags | trim | nindent 12 }}
-            {{- with $.Values.volumepoollet.extraArgs }}
+            {{- with $.Values.volumeprovider.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           # Readiness: the in-process VolumeRuntime's Identity Probe, an OSD
@@ -170,17 +170,17 @@ spec:
           # reaches Ceph, so a degraded cluster does not restart the pod.
           readinessProbe:
             exec:
-              command: [ectobase-ceph-volumepoollet, probe, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]
+              command: [ectobase-ceph-volumeprovider, probe, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]
             periodSeconds: 10
             timeoutSeconds: 10
           livenessProbe:
             exec:
-              command: [ectobase-ceph-volumepoollet, probe, --live, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]
+              command: [ectobase-ceph-volumeprovider, probe, --live, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]
             periodSeconds: 20
             timeoutSeconds: 10
             failureThreshold: 3
           resources:
-            {{- toYaml $.Values.volumepoollet.resources | nindent 12 }}
+            {{- toYaml $.Values.volumeprovider.resources | nindent 12 }}
           env:
             - name: TMPDIR
               value: /tmp
@@ -213,7 +213,7 @@ spec:
             secretName: {{ required "volumePools[].keyringSecret is required" .keyringSecret }}
             defaultMode: 0440
         - name: state
-          {{- toYaml $.Values.volumepoollet.stateVolume | nindent 10 }}
+          {{- toYaml $.Values.volumeprovider.stateVolume | nindent 10 }}
         - name: run
           emptyDir: {}
         - name: tmp

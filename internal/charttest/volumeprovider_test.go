@@ -20,7 +20,7 @@ func pool(t *testing.T, args ...string) []*unstructured.Unstructured {
 		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p","provisioner":"x","capacity":"1Gi","ceph-pool":"rbd"}}]`}, args...)...)
 }
 
-const serviceAccount = charttest.Release + "-volumepoollet"
+const serviceAccount = charttest.Release + "-volumeprovider"
 
 func rules(t *testing.T, role *unstructured.Unstructured) []map[string]any {
 	t.Helper()
@@ -48,7 +48,7 @@ func grants(rules []map[string]any, group, resource, verb string) bool {
 	return false
 }
 
-// bound returns the roles bound to the volumepoollet's ServiceAccount: the
+// bound returns the roles bound to the volumeprovider's ServiceAccount: the
 // ClusterRoles of ClusterRoleBindings by name, and of RoleBindings by
 // "<namespace>/<name>".
 func bound(t *testing.T, objs []*unstructured.Unstructured) (cluster []string, namespaced []string) {
@@ -78,7 +78,7 @@ func bound(t *testing.T, objs []*unstructured.Unstructured) (cluster []string, n
 	return cluster, namespaced
 }
 
-// secretScopes returns where the volumepoollet may get Secrets: "*" for
+// secretScopes returns where the volumeprovider may get Secrets: "*" for
 // every namespace, else the namespaces.
 func secretScopes(t *testing.T, objs []*unstructured.Unstructured) []string {
 	t.Helper()
@@ -99,48 +99,48 @@ func secretScopes(t *testing.T, objs []*unstructured.Unstructured) []string {
 	return out
 }
 
-// By default the volumepoollet reads no Secret: a sourced Volume's pull
-// Secret is read in its namespace only where volumepoollet.secretNamespaces
+// By default the volumeprovider reads no Secret: a sourced Volume's pull
+// Secret is read in its namespace only where volumeprovider.secretNamespaces
 // lists it.
-func TestVolumepoolletReadsNoSecretsByDefault(t *testing.T) {
+func TestVolumeproviderReadsNoSecretsByDefault(t *testing.T) {
 	if got := secretScopes(t, pool(t)); len(got) != 0 {
-		t.Fatalf("the volumepoollet may get Secrets in %v, want nowhere", got)
+		t.Fatalf("the volumeprovider may get Secrets in %v, want nowhere", got)
 	}
 }
 
-func TestVolumepoolletReadsSecretsInTheListedNamespaces(t *testing.T) {
-	got := secretScopes(t, pool(t, "--set-json", `volumepoollet.secretNamespaces=["tenant-a","tenant-b"]`))
+func TestVolumeproviderReadsSecretsInTheListedNamespaces(t *testing.T) {
+	got := secretScopes(t, pool(t, "--set-json", `volumeprovider.secretNamespaces=["tenant-a","tenant-b"]`))
 	if want := []string{"tenant-a", "tenant-b"}; !slices.Equal(got, want) {
-		t.Fatalf("the volumepoollet may get Secrets in %v, want %v", got, want)
+		t.Fatalf("the volumeprovider may get Secrets in %v, want %v", got, want)
 	}
 }
 
-func TestVolumepoolletSecretAccessCluster(t *testing.T) {
-	got := secretScopes(t, pool(t, "--set", "volumepoollet.secretAccess=cluster"))
+func TestVolumeproviderSecretAccessCluster(t *testing.T) {
+	got := secretScopes(t, pool(t, "--set", "volumeprovider.secretAccess=cluster"))
 	if want := []string{"*"}; !slices.Equal(got, want) {
-		t.Fatalf("the volumepoollet may get Secrets in %v, want %v", got, want)
+		t.Fatalf("the volumeprovider may get Secrets in %v, want %v", got, want)
 	}
 }
 
-func TestVolumepoolletSecretAccessNone(t *testing.T) {
-	got := secretScopes(t, pool(t, "--set", "volumepoollet.secretAccess=none",
-		"--set-json", `volumepoollet.secretNamespaces=["tenant-a"]`))
+func TestVolumeproviderSecretAccessNone(t *testing.T) {
+	got := secretScopes(t, pool(t, "--set", "volumeprovider.secretAccess=none",
+		"--set-json", `volumeprovider.secretNamespaces=["tenant-a"]`))
 	if len(got) != 0 {
-		t.Fatalf("the volumepoollet may get Secrets in %v, want nowhere", got)
+		t.Fatalf("the volumeprovider may get Secrets in %v, want nowhere", got)
 	}
 }
 
-func TestVolumepoolletSecretAccessInvalid(t *testing.T) {
+func TestVolumeproviderSecretAccessInvalid(t *testing.T) {
 	out := charttest.RenderError(t, chart, "--set-json",
-		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k"}]`, "--set", "volumepoollet.secretAccess=all")
-	if !strings.Contains(out, "volumepoollet.secretAccess") {
-		t.Fatalf("the render's error does not name volumepoollet.secretAccess: %s", out)
+		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k"}]`, "--set", "volumeprovider.secretAccess=all")
+	if !strings.Contains(out, "volumeprovider.secretAccess") {
+		t.Fatalf("the render's error does not name volumeprovider.secretAccess: %s", out)
 	}
 }
 
-// The volumepoollet's role grants what core's pkg/volumepoollet does, and
+// The volumeprovider's role grants what core's pkg/volumeprovider does, and
 // no more: no wildcard, no delete, no other group.
-func TestVolumepoolletRole(t *testing.T) {
+func TestVolumeproviderRole(t *testing.T) {
 	objs := pool(t)
 	cluster, _ := bound(t, objs)
 	var all []map[string]any
@@ -183,6 +183,6 @@ func TestVolumepoolletRole(t *testing.T) {
 		}
 	}
 	if grants(all, storage, "volumes", "update") || grants(all, storage, "volumeclasses", "patch") || grants(all, runtime, "fences", "patch") {
-		t.Errorf("the role grants more than core's volumepoollet uses: %v", all)
+		t.Errorf("the role grants more than core's volumeprovider uses: %v", all)
 	}
 }

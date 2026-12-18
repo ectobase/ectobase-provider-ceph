@@ -6,17 +6,17 @@ Both are supported, for each part.
 
 - **systemd**: the volumeplugin's example unit is
   [deploy/systemd](../deploy/systemd/ectobase-ceph-volumeplugin.service); run
-  the volumepoollet the same way next to central, with its flags below.
+  the volumeprovider the same way next to central, with its flags below.
 - **Kubernetes**: the Helm chart
   [deploy/helm/ectobase-provider-ceph](../deploy/helm/ectobase-provider-ceph),
-  images `ghcr.io/ectobase/ectobase-ceph-volumepoollet` and
+  images `ghcr.io/ectobase/ectobase-ceph-volumeprovider` and
   `…-volumeplugin` (`make images`; set `image.tag` to the revision it prints).
-  - `volumePools[]`: one volumepoollet Deployment per VolumePool, in
+  - `volumePools[]`: one volumeprovider Deployment per VolumePool, in
     central, with the Secrets of its `ceph.conf` (key `ceph.conf`) and the
     provider user's keyring (key `keyring`). It runs as uid 65532 with a
     read-only root; `--state-dir` (the imports' scratch space) is an
-    emptyDir unless `volumepoollet.stateVolume` names a larger volume.
-  - The volumepoollet's RBAC in central is what core's volumepoollet
+    emptyDir unless `volumeprovider.stateVolume` names a larger volume.
+  - The volumeprovider's RBAC in central is what core's volumeprovider
     does: it watches the pool's Volumes and VolumeAttachments, the
     VolumeClasses, VolumePools and Fences; patches its finalizers and the
     status of Volumes, VolumeAttachments and Fences; creates (applies) its
@@ -26,25 +26,25 @@ Both are supported, for each part.
     need no `create`: a finalizer apply to one deleted since the cache
     read it is guarded by its UID, and the apiserver answers it with a
     "uid mismatch" conflict, not a create. `TestRunWithTheChartsRBAC`
-    shows the rules suffice: it runs the volumepoollet as the chart's
+    shows the rules suffice: it runs the volumeprovider as the chart's
     ServiceAccount (impersonated) against envtest and core's apiserver.
-  - Secrets: the volumepoollet reads one kind, the pull Secret a sourced
+  - Secrets: the volumeprovider reads one kind, the pull Secret a sourced
     Volume names (`spec.source.image.pullSecretRef`), in the Volume's
-    namespace when its import starts. `volumepoollet.secretAccess` says
+    namespace when its import starts. `volumeprovider.secretAccess` says
     where it may: `namespaces` (the default) in those listed in
-    `volumepoollet.secretNamespaces`, through a RoleBinding each; `cluster`
+    `volumeprovider.secretNamespaces`, through a RoleBinding each; `cluster`
     in every namespace (central's own Secrets too); `none` nowhere. The
     default lists no namespace, so it reads no Secret: a Volume with a
-    pull Secret outside the list is not created; the volumepoollet retries
+    pull Secret outside the list is not created; the volumeprovider retries
     it, logging the `forbidden` error, until its namespace is listed.
     Listing only the tenant namespaces that import from private registries
-    keeps a compromised volumepoollet from reading every Secret of central.
-  - `volumeplugin`: a DaemonSet on the hosts, next to core's poollet:
+    keeps a compromised volumeprovider from reading every Secret of central.
+  - `volumeplugin`: a DaemonSet on the hosts, next to core's computelet:
     privileged (mapping needs `CAP_SYS_ADMIN` and a writable
     `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
     the host's routes), the host's `/dev`, `/sys` and `/run/ectobase` (the
-    socket and the state, shared with the poollet). Point core's poollet
-    at its socket: in core's chart, `poollet.flags.volume-plugin-endpoint:
+    socket and the state, shared with the computelet). Point core's computelet
+    at its socket: in core's chart, `computelet.flags.volume-plugin-endpoint:
     unix:///run/ectobase/ceph-volume-plugin.sock` (this chart's
     `volumeplugin.flags.endpoint`).
   - Loading `rbd`: an init container (`files/load-modules.sh`) runs
@@ -59,14 +59,14 @@ Both are supported, for each part.
     false`, which drops the init container and its volumes.
   - Probes: exec probes run `<binary> probe --endpoint=<its socket>`.
     Readiness calls the ERI Identity Probe and wants it ready: the
-    volumepoollet's does an OSD operation, which the server waits for at
+    volumeprovider's does an OSD operation, which the server waits for at
     most 2 s before it answers not ready (one operation at a time; a stuck
     one is shared by the probes that follow, not repeated). Liveness
     (`--live`) calls GetInfo, which never reaches Ceph, so a slow or
     unreachable cluster makes the pod unready, not restarted. Every
     container has `resources` values (requests and a memory limit; the
-    volumepoollet's limit covers its imports' `qemu-img`). The
-    volumepoollet runs with `seccompProfile: RuntimeDefault`; the
+    volumeprovider's limit covers its imports' `qemu-img`). The
+    volumeprovider runs with `seccompProfile: RuntimeDefault`; the
     volumeplugin's says `Unconfined`, which privileged containers are anyway
     (and RuntimeDefault refuses the keyring calls a mapping makes).
   - Every flag is a `flags` value, at the binary's default.
@@ -117,7 +117,7 @@ volume id, so this cannot happen under core.
 
 ## The provider's cephx user
 
-`ectobase-ceph-volumepoollet` acts as one cephx user (`--ceph-user`, keyring
+`ectobase-ceph-volumeprovider` acts as one cephx user (`--ceph-user`, keyring
 `--ceph-keyring`). It creates and deletes the per-attachment and per-import
 users, blocklists revoked clients, reads the monitors' session lists, breaks
 a fenced client's image lock and purges deleted volumes' snapshots, so it
@@ -169,7 +169,7 @@ For such hosts, give the attachments' users `aes` keys:
    from their next health check, seconds later), and warn
    `AUTH_INSECURE_KEYS_ALLOWED` and `AUTH_INSECURE_KEYS_CREATABLE`, and
    `AUTH_INSECURE_CLIENT_KEY_TYPE` for the users with `aes` keys.
-2. Set the volumepoollet's `--attachment-key-type=aes` (chart:
+2. Set the volumeprovider's `--attachment-key-type=aes` (chart:
    `flags.attachment-key-type: aes`).
 
 Leave `auth_preferred_cipher` and `auth_service_cipher` at `aes256k`: the
@@ -195,14 +195,14 @@ remove it, `ceph auth rm client.ecto-<attachment>`, and the next Publish
 (core's resync) makes it anew with the configured type. The provider never
 replaces a key on its own.
 
-## ectobase-ceph-volumepoollet
+## ectobase-ceph-volumeprovider
 
 One per VolumePool, next to central (leader election picks one active
 instance).
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--pool`, `--provisioner`, `--capacity` | required | as core's `ectobase-volumepoollet` |
+| `--pool`, `--provisioner`, `--capacity` | required | as core's `ectobase-volumeprovider` |
 | `--ceph-conf` | `/etc/ceph/ceph.conf` | the cluster |
 | `--ceph-keyring` | required | the provider user's keyring |
 | `--ceph-user` | `admin` | the provider user, without `client.` |
@@ -241,7 +241,7 @@ Requirements:
   as its only environment, as its import's own cephx user, and with SIGKILL
   as its parent-death signal, armed from a thread kept for its lifetime
   (the signal follows the thread that forked the child). It never sees the provider's keyring. Running
-  the volumepoollet (or `qemu-img` through a wrapper `--qemu-img`) under a
+  the volumeprovider (or `qemu-img` through a wrapper `--qemu-img`) under a
   separate uid, or in a sandbox (systemd `DynamicUser=`, `ProtectSystem=`,
   bubblewrap), is a further recommendation: `qemu-img` parses untrusted
   images.
@@ -259,7 +259,7 @@ Requirements:
   remote answered; the provider's log has the details.
 
 Imports: a sourced Volume is pulled with the credentials of its pull Secret,
-which core's volumepoollet sends on every poll. Credentials are never
+which core's volumeprovider sends on every poll. Credentials are never
 written to Ceph or logged. A provider restart in the middle of an import
 restarts it from scratch on the next poll, pinned to the manifest digest the
 first attempt resolved. A source that is no acceptable disk fails the
@@ -282,8 +282,8 @@ own import's.
 
 ## ectobase-ceph-volumeplugin
 
-One per host, next to core's poollet (`--volume-plugin-endpoint` = this
-`--endpoint`; with core's chart, `poollet.flags.volume-plugin-endpoint:
+One per host, next to core's computelet (`--volume-plugin-endpoint` = this
+`--endpoint`; with core's chart, `computelet.flags.volume-plugin-endpoint:
 unix:///run/ectobase/ceph-volume-plugin.sock`). It maps each staged volume
 with kernel RBD (krbd), as the attachment's own cephx user, and hands the
 hypervisor the block device (`VolumeDevice.block_path`, `/dev/rbd<N>`).
@@ -360,7 +360,7 @@ the volume again with the new key when the device is not open, and is
 `CONFLICT` while it is: a kernel client's key cannot change.
 
 Unstage unmaps without force: a device still open (the hypervisor has not
-let go yet) is `Unavailable`, and the poollet retries. udev opens a new
+let go yet) is `Unavailable`, and the computelet retries. udev opens a new
 device for a moment to probe it; the agent retries `EBUSY` for 3 s.
 
 Locks: two hosts of a live migration hand the image's exclusive lock over
@@ -404,7 +404,7 @@ at the host's storage addresses is cut off, whatever it holds: also one
 with no monitor session, watch or lock at the time (a partitioned client,
 which can come back with tickets that still work), and every other
 volume's kernel clients on that host. The provider defends itself against a wrong
-address list (a compromised or misconfigured poollet writes its own Host's
+address list (a compromised or misconfigured computelet writes its own Host's
 addresses); it skips, with an error in its log (`not blocklisting a lost
 host's address`), and fences the rest:
 - a range wider than one address (`127.0.0.4/30` would cut off a healthy
@@ -424,8 +424,8 @@ the entries expire. To readmit a recovered host earlier, list them (`ceph
 osd blocklist ls`, the `cidr:` entries) and remove each (`ceph osd
 blocklist range rm <ip>/32`), once its clients are gone.
 
-**In production**, give every poollet core's `--storage-address` for each
-of its host's storage-network addresses: without it the poollet reports the
+**In production**, give every computelet core's `--storage-address` for each
+of its host's storage-network addresses: without it the computelet reports the
 addresses it detects, `docker0` and shared VIPs included (core drops an
 address another live host reports, and the provider those above). Set
 `--storage-cidr` here to the storage networks, too. Core keeps a lost host

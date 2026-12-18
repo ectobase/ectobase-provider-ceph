@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
-	"github.com/ectobase/ectobase/pkg/volumepoollet"
+	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
@@ -20,7 +20,7 @@ import (
 
 func TestMain(m *testing.M) { os.Exit(cephtest.Run(m)) }
 
-// TestServeRuntime: the in-process runtime passes the volumepoollet's own
+// TestServeRuntime: the in-process runtime passes the volumeprovider's own
 // endpoint check over the socket, advertising ceph-rbd and oci-disk, so the
 // pool gets the oci-disk capability. The socket is 0600 whatever the umask.
 func TestServeRuntime(t *testing.T) {
@@ -54,14 +54,14 @@ func TestServeRuntime(t *testing.T) {
 	if code := run([]string{"probe", "--endpoint=unix://" + sock}); code != 0 {
 		t.Fatalf("probe: exit %d, want 0", code)
 	}
-	info, err := volumepoollet.CheckEndpoint(t.Context(), conn)
+	info, err := volumeprovider.CheckEndpoint(t.Context(), conn)
 	if err != nil {
-		t.Fatalf("the volumepoollet's endpoint check failed: %v", err)
+		t.Fatalf("the volumeprovider's endpoint check failed: %v", err)
 	}
-	if !slices.Equal(info.Drivers, []string{"ceph-rbd"}) || !slices.Equal(info.Sources, []string{volumepoollet.SourceOCIDisk}) {
+	if !slices.Equal(info.Drivers, []string{"ceph-rbd"}) || !slices.Equal(info.Sources, []string{volumeprovider.SourceOCIDisk}) {
 		t.Fatalf("endpoint info %+v, want drivers [ceph-rbd] and sources [oci-disk]", info)
 	}
-	if got := volumepoollet.PoolCapabilities(info.Sources); !slices.Equal(got, []string{storagev1alpha1.VolumePoolCapabilityOCIDisk}) {
+	if got := volumeprovider.PoolCapabilities(info.Sources); !slices.Equal(got, []string{storagev1alpha1.VolumePoolCapabilityOCIDisk}) {
 		t.Fatalf("pool capabilities %v", got)
 	}
 }

@@ -44,15 +44,15 @@ func requireProbes(t *testing.T, c map[string]any, binary, endpoint string) {
 	}
 }
 
-func TestVolumepoolletPod(t *testing.T) {
+func TestVolumeproviderPod(t *testing.T) {
 	objs := pool(t, "--set-json", `volumePools[0].flags.runtime-endpoint="unix:///run/ectobase/a.sock"`)
-	d := charttest.Find(t, objs, "Deployment", charttest.Release+"-volumepoollet-a")
+	d := charttest.Find(t, objs, "Deployment", charttest.Release+"-volumeprovider-a")
 	if s := seccomp(t, d); s != "RuntimeDefault" {
-		t.Errorf("the volumepoollet's seccomp profile: %q, want RuntimeDefault", s)
+		t.Errorf("the volumeprovider's seccomp profile: %q, want RuntimeDefault", s)
 	}
-	c := charttest.Container(t, d, "volumepoollet")
+	c := charttest.Container(t, d, "volumeprovider")
 	requireResources(t, c)
-	requireProbes(t, c, "ectobase-ceph-volumepoollet", "unix:///run/ectobase/a.sock")
+	requireProbes(t, c, "ectobase-ceph-volumeprovider", "unix:///run/ectobase/a.sock")
 }
 
 // The volumeplugin is privileged, which runs Unconfined whatever the
