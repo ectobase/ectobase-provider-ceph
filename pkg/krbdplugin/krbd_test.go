@@ -462,6 +462,9 @@ const fencedClientWait = 45 * time.Second
 // reinstalled. The release on evidence (the device unmapped) removes it.
 func TestKrbdFencedClientStaysCutOff(t *testing.T) {
 	requireKrbd(t)
+	// Each run marks osd.0 down twice (reconnect); past
+	// osd_max_markdown_count (5) in 10 min, the OSD shuts itself down.
+	monCmd(t, map[string]any{"prefix": "config set", "who": "osd", "name": "osd_max_markdown_count", "value": "1000"})
 	for _, reason := range []string{"Manual", "Migration", "HostLost"} {
 		t.Run(reason, func(t *testing.T) { fencedClientStaysCutOff(t, reason) })
 	}
@@ -498,7 +501,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 		_, _ = n.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
 	})
 	path := device(t, resp)
-	addr := verifyDevice(t, path, c.Pool, vol, cephtest.Image)
+	devID, addr := verifyDevice(t, path, c.Pool, vol, cephtest.Image)
 	d := openDev(t, path, false)
 	if _, err := d.WriteAt(pattern(1), 0); err != nil {
 		t.Fatal(err)
@@ -512,10 +515,35 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	if _, err := vr.Fence(ctx, freq); err != nil {
 		t.Fatal(err)
 	}
+	// A fenced client's write fails, or, once it has no OSD map to send it
+	// with (its user is gone, so it gets none), waits: either way it must
+	// not land, then or later (checked again after the unmap).
+	var pending sync.WaitGroup
+	stuck := false
+	tryWrite := func(data []byte, off int64) (error, bool) {
+		done := make(chan error, 1)
+		pending.Go(func() {
+			_, err := d.WriteAt(data, off)
+			done <- err
+		})
+		select {
+		case err := <-done:
+			return err, true
+		case <-time.After(20 * time.Second):
+			stuck = true
+			return nil, false
+		}
+	}
+	var tried []int64
 	noWrite := func(when string, off int64) {
 		t.Helper()
-		if _, err := d.WriteAt(pattern(9), off); err == nil {
+		tried = append(tried, off)
+		err, returned := tryWrite(pattern(9), off)
+		if returned && err == nil {
 			t.Fatalf("the fenced kernel client wrote %s", when)
+		}
+		if !returned {
+			t.Logf("the fenced kernel client's write %s waits", when)
 		}
 		if got := readImage(t, vol, off); bytes.Equal(got, pattern(9)) {
 			t.Fatalf("a write of the fenced kernel client landed %s", when)
@@ -545,8 +573,8 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	// meanwhile; that is why it is one.
 	monCmd(t, map[string]any{"prefix": "osd blocklist", "blocklistop": "rm", "addr": addr})
 	reconnect(t)
-	_, werr := d.WriteAt(pattern(5), 4<<20)
-	t.Logf("the kernel client's write while its entry was removed: %v (landed: %v)", werr, bytes.Equal(readImage(t, vol, 4<<20), pattern(5)))
+	werr, returned := tryWrite(pattern(5), 4<<20)
+	t.Logf("the kernel client's write while its entry was removed: returned %v, %v (landed: %v)", returned, werr, bytes.Equal(readImage(t, vol, 4<<20), pattern(5)))
 	if _, err := rt2.AuditFences(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -561,8 +589,24 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	reconnect(t)
 	noWrite("after the incident's reinstall", 5<<20)
 
-	// The release on evidence: the device unmapped, the user gone.
+	// The release on evidence: the device unmapped, the user gone. A
+	// write still waiting holds the device: the unmap is forced, which
+	// fails it (the device checked again first).
+	if stuck {
+		if again, _ := verifyDevice(t, path, c.Pool, vol, cephtest.Image); again != devID {
+			t.Fatalf("%s is rbd%s now, not rbd%s", path, again, devID)
+		}
+		if err := os.WriteFile("/sys/bus/rbd/remove_single_major", []byte(devID+" force"), 0); err != nil {
+			t.Fatalf("forcing the unmap of rbd%s: %v", devID, err)
+		}
+	}
+	pending.Wait()
 	_ = d.Close()
+	for _, off := range tried {
+		if bytes.Equal(readImage(t, vol, off), pattern(9)) {
+			t.Fatalf("a write of the fenced kernel client at %d landed late", off)
+		}
+	}
 	if _, err := n.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -576,8 +620,8 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 
 // verifyDevice checks that the block device at path is krbd's mapping of
 // pool/ns/image, from sysfs, before the test writes to it, and returns its
-// client's address (ip:port/nonce).
-func verifyDevice(t testing.TB, path, pool, ns, image string) string {
+// device id (N of /dev/rbdN) and its client's address (ip:port/nonce).
+func verifyDevice(t testing.TB, path, pool, ns, image string) (string, string) {
 	t.Helper()
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -597,7 +641,7 @@ func verifyDevice(t testing.TB, path, pool, ns, image string) string {
 	if got := [3]string{sys("pool"), sys("pool_ns"), sys("name")}; got != [3]string{pool, ns, image} {
 		t.Fatalf("%s maps %v, want %s/%s/%s: refusing to write to it", real, got, pool, ns, image)
 	}
-	return sys("client_addr")
+	return id, sys("client_addr")
 }
 
 // reconnect marks osd.0 down: it says it is alive and comes back up, and
