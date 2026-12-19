@@ -10,17 +10,25 @@
 package centraltest
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"time"
 
 	utilsenvtest "github.com/ironcore-dev/ironcore/utils/envtest"
 	utilapiserver "github.com/ironcore-dev/ironcore/utils/envtest/apiserver"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -29,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
+	runtimeapi "github.com/ectobase/ectobase/api/runtime"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 )
@@ -90,6 +99,7 @@ func Start(out io.Writer) (*Central, error) {
 		return nil, fmt.Errorf("%w (stopping: %v)", err, stopEnv())
 	}
 	opts := utilapiserver.Options{
+		Args:        utilapiserver.EmptyProcessArgs().Set("mode", "central"),
 		ETCDServers: []string{env.ControlPlane.Etcd.URL.String()},
 		Host:        ext.APIServiceInstallOptions.LocalServingHost,
 		Port:        ext.APIServiceInstallOptions.LocalServingPort,
@@ -117,7 +127,7 @@ func Start(out io.Writer) (*Central, error) {
 		}
 		return err
 	}
-	if err := utilsenvtest.WaitUntilAPIServicesReadyWithTimeout(5*time.Minute, ext, cfg, c, scheme); err != nil {
+	if err := utilsenvtest.WaitUntilAPIServicesReadyWithTimeout(5*time.Minute, ext, cfg, c, centralKinds(scheme)); err != nil {
 		return nil, fmt.Errorf("%w (stopping: %v)", err, stop())
 	}
 	return &Central{Client: c, Config: cfg, stop: stop}, nil
@@ -144,4 +154,71 @@ func apiServerCommand() (command []string, remove func(), err error) {
 		return nil, nil, fmt.Errorf("building core's ectobase-apiserver: %w: %s", err, out)
 	}
 	return []string{bin}, remove, nil
+}
+
+// centralKinds is s without the runtime kinds only a cell serves
+// (runtimeapi.CellOnlyKinds) and their lists: the readiness wait asks for
+// every kind of the scheme in the APIServices' groups.
+func centralKinds(s *runtime.Scheme) *runtime.Scheme {
+	cellOnly := func(gvk schema.GroupVersionKind) bool {
+		return gvk.GroupVersion() == runtimev1alpha1.SchemeGroupVersion &&
+			slices.ContainsFunc(runtimeapi.CellOnlyKinds, func(k string) bool { return gvk.Kind == k || gvk.Kind == k+"List" })
+	}
+	r := runtime.NewScheme()
+	for gvk, typ := range s.AllKnownTypes() {
+		if cellOnly(gvk) {
+			continue
+		}
+		obj, ok := reflect.New(typ).Interface().(runtime.Object)
+		if !ok {
+			continue
+		}
+		if unversioned, _ := s.IsUnversioned(obj); unversioned {
+			r.AddUnversionedTypes(gvk.GroupVersion(), obj)
+			continue
+		}
+		r.AddKnownTypeWithName(gvk, obj)
+	}
+	return r
+}
+
+// EnsureInstance returns the UID of the instance namespace/name on c,
+// creating it (Active, class "small", its Machine the name before ".e")
+// if there is none, and committing it to pool unless pool is empty or it
+// is committed already: central creates a grant only for an existing
+// instance (spec.instanceUID) and assigns it only to the pool its
+// instance is committed to. Core's testenv.EnsureInstance, for plain Go
+// tests.
+func EnsureInstance(ctx context.Context, c client.Client, namespace, name, pool string) (types.UID, error) {
+	inst := &runtimev1alpha1.MachineInstance{}
+	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, inst)
+	if apierrors.IsNotFound(err) {
+		machine, _, _ := strings.Cut(name, ".e")
+		inst = &runtimev1alpha1.MachineInstance{
+			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
+			Spec: runtimev1alpha1.MachineInstanceSpec{
+				MachineRef: runtimev1alpha1.MachineReference{Name: machine},
+				Epoch:      1,
+				Role:       runtimev1alpha1.RoleActive,
+				Class:      runtimev1alpha1.InstanceClass{Name: "small"},
+			},
+		}
+		if pool != "" {
+			inst.Spec.PoolRef = &runtimev1alpha1.LocalObjectReference{Name: pool}
+		}
+		if err := c.Create(ctx, inst); err != nil {
+			return "", fmt.Errorf("creating the instance %s/%s: %w", namespace, name, err)
+		}
+		return inst.UID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if pool != "" && inst.Spec.PoolRef == nil {
+		inst.Spec.PoolRef = &runtimev1alpha1.LocalObjectReference{Name: pool}
+		if err := c.Update(ctx, inst); err != nil {
+			return "", fmt.Errorf("committing the instance %s/%s to %s: %w", namespace, name, pool, err)
+		}
+	}
+	return inst.UID, nil
 }

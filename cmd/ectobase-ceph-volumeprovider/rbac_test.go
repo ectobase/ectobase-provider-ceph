@@ -246,13 +246,17 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	}
 	newGrant := func(vol *storagev1alpha1.Volume, name string) *runtimev1alpha1.VolumeAttachment {
 		t.Helper()
+		instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", "pool-a")
+		if err != nil {
+			t.Fatal(err)
+		}
 		va := &runtimev1alpha1.VolumeAttachment{
 			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Labels: map[string]string{
 				storagev1alpha1.LabelVolumePool: pool, storagev1alpha1.LabelVolumeUID: string(vol.UID),
 				runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelMachineUID: "m-web",
 			}},
 			Spec: runtimev1alpha1.VolumeAttachmentSpec{
-				VolumeRef: runtimev1alpha1.LocalObjectReference{Name: vol.Name}, InstanceName: "web.e1", Volume: "root",
+				VolumeRef: runtimev1alpha1.LocalObjectReference{Name: vol.Name}, InstanceName: "web.e1", InstanceUID: instance, Volume: "root",
 				Epoch: 1, Mode: runtimev1alpha1.GrantModeActive, PoolRef: &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
 			},
 		}
