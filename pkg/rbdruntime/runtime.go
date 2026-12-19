@@ -28,6 +28,7 @@ type Runtime struct {
 	store     *store
 	imports   *imports
 	reaper    *reaper
+	auditor   *auditor
 	log       *slog.Logger
 	calls     calls
 	closeOnce sync.Once
@@ -68,13 +69,13 @@ func New(cfg Config) (*Runtime, error) {
 		log:     cfg.Log,
 		calls:   calls{closing: make(chan struct{})},
 	}
-	// Logs the blocklist expiry at startup (core's --lost-host-quarantine
-	// must be at least as long); a failure is retried at the first
-	// revocation.
+	// Logs the blocklist expiry of the imports' users at startup; a
+	// failure is retried at the first revocation.
 	if _, err := c.blocklistExpiry(); err != nil {
 		r.log.Warn("reading the blocklist expiry", "error", err)
 	}
 	r.reaper = r.startReaper()
+	r.auditor = r.startAuditor()
 	return r, nil
 }
 
@@ -93,6 +94,7 @@ func (r *Runtime) Close() {
 		r.calls.close()
 		r.imports.close()
 		r.reaper.stop()
+		r.auditor.stop()
 		r.cluster.close()
 	})
 }

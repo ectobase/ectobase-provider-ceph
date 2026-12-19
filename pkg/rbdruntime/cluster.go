@@ -278,17 +278,33 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool, keyTyp
 // revokeUser revokes attachment id's cephx user, if its caps are on
 // namespace ns (an attachment id released here may since have been
 // published on another volume, whose user this volume must leave alone): it
-// blocklists every monitor session of the user, deletes the user, and
-// blocklists any session opened in between. Deleting the user alone ends
-// no session: a client keeps its connections, and the service tickets it
-// holds, which carry its caps. The entries last blocklistExpiry. It
-// returns the addresses it blocklisted. A missing user is fine.
-func (c *cluster) revokeUser(attachmentID, ns string) ([]string, error) {
-	return c.revokeEntity("client."+rbdconn.User(attachmentID), ns)
+// blocklists every monitor session of the user with block, deletes the
+// user, and blocklists any session opened in between. Deleting the user
+// alone ends no session: a client keeps its connections, and the service
+// tickets it holds, which carry its caps. An attachment's client is krbd,
+// which writes again once its entry is gone: block is a fence batch's,
+// never to expire (fenceBatch.addHolder). It returns the addresses it
+// blocklisted. A missing user is fine.
+func (c *cluster) revokeUser(attachmentID, ns string, block func(addr string) error) ([]string, error) {
+	return c.revokeEntity("client."+rbdconn.User(attachmentID), ns, block)
+}
+
+// revokeImport revokes an import's user (revokeEntity), its sessions
+// blocklisted for blocklistExpiry: the import's qemu-img is librbd, which
+// stays cut off once it learned it is blocklisted, and the provider kills
+// it.
+func (c *cluster) revokeImport(user, ns string) ([]string, error) {
+	return c.revokeEntity("client."+user, ns, func(addr string) error {
+		exp, err := c.blocklistExpiry()
+		if err != nil {
+			return err
+		}
+		return c.blocklist(addr, exp.Expire)
+	})
 }
 
 // revokeEntity is revokeUser for any entity name.
-func (c *cluster) revokeEntity(entity, ns string) ([]string, error) {
+func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error) ([]string, error) {
 	out, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
 	if errno(err) == int(syscall.ENOENT) {
 		return nil, nil
@@ -306,11 +322,6 @@ func (c *cluster) revokeEntity(entity, ns string) ([]string, error) {
 	if !rbdconn.CapsOn(users[0].Caps["osd"], c.pool, ns) {
 		return nil, nil
 	}
-	exp, err := c.blocklistExpiry()
-	if err != nil {
-		return nil, err
-	}
-	expire := exp.Expire
 	done := map[string]bool{}
 	blocklistSessions := func() error {
 		ss, err := c.sessions()
@@ -325,7 +336,7 @@ func (c *cluster) revokeEntity(entity, ns string) ([]string, error) {
 				if done[a] {
 					continue
 				}
-				if err := c.blocklist(a, expire); err != nil {
+				if err := block(a); err != nil {
 					return err
 				}
 				done[a] = true

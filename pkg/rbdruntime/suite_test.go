@@ -52,6 +52,9 @@ func testConfig(t testing.TB) Config {
 		PlainHTTPRegistries: []string{registry.Host},
 		// A failed attempt's successor may start at once.
 		ImportRetryBackoff: 100 * time.Millisecond,
+		// The fence obligations are audited only when a test asks: an
+		// audit reinstalls every test's entries.
+		FenceAuditInterval: -1,
 		Log:                slog.New(slog.DiscardHandler),
 	}
 }

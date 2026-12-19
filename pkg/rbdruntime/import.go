@@ -145,7 +145,7 @@ func (r *Runtime) claimImport(ctx context.Context, id, reference string) (c clai
 		// The previous attempt's user, if a crash left it: no qemu-img of
 		// a superseded attempt writes on.
 		if rec.ImportAttempts > 0 {
-			if _, err := r.cluster.revokeEntity("client."+importUser(id, rec.ImportAttempts), id); err != nil {
+			if _, err := r.cluster.revokeImport(importUser(id, rec.ImportAttempts), id); err != nil {
 				return err
 			}
 		}
@@ -408,7 +408,7 @@ func (r *Runtime) convertQCOW2(ctx context.Context, ioctx *rados.IOContext, id s
 		return err
 	}
 	revoke := func() {
-		if _, err := r.cluster.revokeEntity("client."+user, id); err != nil {
+		if _, err := r.cluster.revokeImport(user, id); err != nil {
 			r.log.Error("revoking the import's user", "volume", id, "user", user, "error", err)
 		}
 	}
@@ -448,7 +448,7 @@ func (r *Runtime) importIdentity(ioctx *rados.IOContext, dir, id, user string) (
 	entity := "client." + user
 	key, err := r.cluster.ensureEntity(entity, id, imageID, false, "")
 	if errors.Is(err, errCapsConflict) {
-		if _, err = r.cluster.revokeEntity(entity, id); err == nil {
+		if _, err = r.cluster.revokeImport(user, id); err == nil {
 			key, err = r.cluster.ensureEntity(entity, id, imageID, false, "")
 		}
 	}

@@ -4,18 +4,10 @@
 package rbdruntime
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"strings"
 	"testing"
 	"time"
-
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
-
-	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 )
 
 func TestDeriveBlocklistExpiry(t *testing.T) {
@@ -111,8 +103,9 @@ func TestReadBlocklistExpiry(t *testing.T) {
 
 // TestBlocklistExpiryFromTheCluster reads the options from the test
 // cluster: Ceph's defaults, then an OSD's idle timeout raised for one OSD
-// (osd.0) and the monitors' ticket ttl; a lost host's Fence blocklists its
-// address until then.
+// (osd.0) and the monitors' ticket ttl. Only an import's users are
+// blocklisted for it: a Fence's entries never expire
+// (TestFenceEntriesNeverExpire).
 func TestBlocklistExpiryFromTheCluster(t *testing.T) {
 	c, _ := testStore(t)
 	e, err := readBlocklistExpiry(c.mon, time.Second)
@@ -132,50 +125,4 @@ func TestBlocklistExpiryFromTheCluster(t *testing.T) {
 	if e.IdleTimeout != 2*time.Hour || e.TicketTTL != 90*time.Minute || e.Expire != want {
 		t.Fatalf("with osd.0's idle timeout 2 h and a ttl of 90 min: %+v, want an expiry of %v", e, want)
 	}
-
-	rt := newRuntime(t)
-	id := newReadyVolume(t, rt)
-	removeRangesLater(t, "192.0.2.40/32")
-	before := time.Now()
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"192.0.2.40"}}); err != nil {
-		t.Fatal(err)
-	}
-	until := rangeUntil(t, "192.0.2.40:0/32")
-	if lo, hi := before.Add(want-time.Minute), time.Now().Add(want+time.Minute); until.Before(lo) || until.After(hi) {
-		t.Fatalf("the range is blocklisted until %v, want about %v from now", until, want)
-	}
-}
-
-// rangeUntil returns when the blocklist range rng (as Ceph prints it,
-// ip:0/bits) expires.
-func rangeUntil(t *testing.T, rng string) time.Time {
-	t.Helper()
-	out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"osd blocklist ls","format":"json"}`))
-	if err != nil {
-		t.Fatalf("osd blocklist ls: %v (%s)", err, info)
-	}
-	dec := json.NewDecoder(bytes.NewReader(out))
-	var addrs []json.RawMessage
-	if err := dec.Decode(&addrs); err != nil {
-		t.Fatal(err)
-	}
-	var entries []struct {
-		Range string `json:"range"`
-		Until string `json:"until"`
-	}
-	if err := dec.Decode(&entries); err != nil && err != io.EOF {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if e.Range != rng {
-			continue
-		}
-		until, err := time.Parse("2006-01-02T15:04:05.999999-0700", strings.TrimSpace(e.Until))
-		if err != nil {
-			t.Fatalf("the range's expiry %q: %v", e.Until, err)
-		}
-		return until
-	}
-	t.Fatalf("%s is not blocklisted: %v", rng, entries)
-	return time.Time{}
 }

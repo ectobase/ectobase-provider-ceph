@@ -33,10 +33,15 @@ func run(args []string) int {
 	if len(args) > 0 && args[0] == "probe" {
 		return probe.Run(args[1:], defaultRuntimeEndpoint, os.Stderr)
 	}
+	// fence list|audit|release: an operator's fence obligations.
+	if len(args) > 0 && args[0] == "fence" {
+		return runFence(args[1:], os.Stdout, os.Stderr)
+	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)")
 		return 0
 	}
 	if err != nil {
@@ -58,6 +63,10 @@ func start(ctx context.Context, c *config) int {
 		return 1
 	}
 	c.ceph.Log = slog.New(logr.ToSlogHandler(ctrl.Log.WithName("rbdruntime")))
+	if c.ceph.FenceIncident, err = incidentReporter(ctx, opts.Config, c.options.Pool); err != nil {
+		log.Error(err, "recording events in central")
+		return 1
+	}
 	rt, err := rbdruntime.New(c.ceph)
 	if err != nil {
 		log.Error(err, "connecting to Ceph", "conf", c.ceph.ConfPath, "pool", c.ceph.Pool)

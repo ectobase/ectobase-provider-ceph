@@ -20,21 +20,24 @@ import (
 // fenceHosts cuts off every Ceph client at a lost host's addresses (the
 // FenceRequest's host_addresses: core sets them only for the reasons
 // HostLost and PoolLost): each address becomes an OSD blocklist range of
-// that one IP (a /32 or /128) for blocklistExpiry. That catches a
-// client Fence cannot see by its entity: one of the host that had no
-// monitor session, watch or lock at the Fence, but whose tickets still
-// work once it is back (spec §10).
+// that one IP (a /32 or /128), a fence obligation of batch b, never to
+// expire. That catches a client Fence cannot see by its entity: one of the
+// host that had no monitor session, watch or lock at the Fence, but whose
+// tickets still work once it is back (spec §10).
 //
 // An address hostRanges refuses (a range wider than one address, the
 // provider host's or a Ceph daemon's, one outside Config.StorageCIDRs) is
 // logged as an error, and the others are still blocklisted. A repeated
-// Fence adds the ranges again: Ceph keeps an entry that exists, with its
-// first expiry. Unfence removes none: the host is lost, and the ranges
-// expire. It returns the ranges it blocklisted.
-func (r *Runtime) fenceHosts(id string, addrs []string) ([]string, error) {
+// Fence records the obligation again (once per volume and address) and
+// adds the range again. Unfence removes none: the host is lost, and only
+// an operator's release on evidence (ReleaseFence) removes them. Several
+// volumes' Fences share one range: each is an obligation of its own, and
+// the range goes with the last. It returns the ranges it blocklisted.
+func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string) ([]string, error) {
 	if len(addrs) == 0 {
 		return nil, nil
 	}
+	id := b.volume
 	protected, err := r.cluster.protectedIPs()
 	if err != nil {
 		return nil, err
@@ -43,14 +46,9 @@ func (r *Runtime) fenceHosts(id string, addrs []string) ([]string, error) {
 	for _, ref := range refused {
 		r.log.Error("not blocklisting a lost host's address", "volume", id, "addr", ref.addr, "why", ref.why)
 	}
-	exp, err := r.cluster.blocklistExpiry()
-	if err != nil {
-		return nil, err
-	}
 	done, skipped, err := blocklistHostRanges(ranges, func(cidr string) error {
-		r.log.Info("blocklisting a lost host's address", "volume", id, "range", cidr, "expire", exp.Expire,
-			"ms_connection_idle_timeout", exp.IdleTimeout, "auth_service_ticket_ttl", exp.TicketTTL)
-		return r.cluster.blocklistRange(cidr, exp.Expire)
+		r.log.Info("blocklisting a lost host's address", "volume", id, "range", cidr)
+		return b.add(hostHolder(netip.MustParsePrefix(cidr).Addr()), true, cidr)
 	})
 	for _, s := range skipped {
 		r.log.Error("not blocklisting a lost host's address: Ceph refused it", "volume", id, "range", s.addr, "why", s.why)

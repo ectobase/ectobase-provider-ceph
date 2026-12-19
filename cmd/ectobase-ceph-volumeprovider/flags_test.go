@@ -4,6 +4,8 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"net/netip"
 	"slices"
 	"strings"
@@ -172,5 +174,48 @@ func TestParseFlagsAttachmentKeyType(t *testing.T) {
 	d, err := parseFlags(slices.Clone(required))
 	if err != nil || d.ceph.AttachmentKeyType != "" {
 		t.Fatalf("the default: %v, %q", err, d.ceph.AttachmentKeyType)
+	}
+}
+
+func TestParseFenceFlags(t *testing.T) {
+	base := []string{"--ceph-keyring=/k", "--ceph-pool=volumes"}
+	c, err := parseFenceFlags(append([]string{"release"}, append(base, "--volume=v1", "--holder=attachment/a1", "--holder=host/192.0.2.1", "--evidence=rebooted", "--note=host A rebooted, checked by ops")...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.release
+	if c.verb != "release" || c.ceph.Pool != "volumes" || c.ceph.KeyringPath != "/k" || c.ceph.User != "admin" ||
+		r.Volume != "v1" || !slices.Equal(r.Holders, []string{"attachment/a1", "host/192.0.2.1"}) || r.Evidence != rbdruntime.EvidenceRebooted || r.Note == "" {
+		t.Fatalf("parsed %+v", c)
+	}
+	if c, err := parseFenceFlags(append([]string{"list"}, base...)); err != nil || c.verb != "list" {
+		t.Fatalf("fence list: %+v, %v", c, err)
+	}
+	for _, args := range [][]string{
+		{"remove"},
+		{"list", "--ceph-pool=volumes"},
+		{"list", "--volume=v1", "--ceph-keyring=/k", "--ceph-pool=volumes"},
+		append([]string{"release", "--volume=v1", "--evidence=rebooted"}, base...),
+		append([]string{"release", "--volume=v1", "--note=n"}, base...),
+		append([]string{"release", "--evidence=rebooted", "--note=n"}, base...),
+	} {
+		if _, err := parseFenceFlags(args); err == nil {
+			t.Errorf("fence %v parsed", args)
+		}
+	}
+	for _, args := range [][]string{nil, {"--help"}, {"help"}} {
+		if _, err := parseFenceFlags(args); !errors.Is(err, flag.ErrHelp) {
+			t.Errorf("fence %v: %v, want the usage", args, err)
+		}
+	}
+}
+
+func TestEventNote(t *testing.T) {
+	long := strings.Repeat("x", 2000)
+	if n := eventNote(long); len(n) != 1024 || !strings.HasSuffix(n, "...") {
+		t.Fatalf("a 2000-byte note became %d bytes", len(n))
+	}
+	if eventNote("short") != "short" {
+		t.Fatal("a short note changed")
 	}
 }

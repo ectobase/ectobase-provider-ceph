@@ -178,7 +178,7 @@ func (l *locked) save(rec *record) error {
 	if err != nil {
 		return err
 	}
-	if err := l.operate("writing", func(op *rados.WriteOp) { op.WriteFull(b) }); err != nil {
+	if err := l.operate("writing the volume record", func(op *rados.WriteOp) { op.WriteFull(b) }); err != nil {
 		return err
 	}
 	l.rec = rec
@@ -188,7 +188,7 @@ func (l *locked) save(rec *record) error {
 // drop deletes the record, under the same condition as save; the lock goes
 // with it.
 func (l *locked) drop() error {
-	err := l.operate("deleting", func(op *rados.WriteOp) { op.Remove() })
+	err := l.operate("deleting the volume record", func(op *rados.WriteOp) { op.Remove() })
 	if err != nil && !errors.Is(err, rados.ErrNotFound) {
 		return err
 	}
@@ -208,7 +208,7 @@ func (l *locked) operate(what string, add func(*rados.WriteOp)) error {
 		if e := errno(err); e == int(syscall.ERANGE) || e == int(syscall.EOVERFLOW) {
 			return errRecordChanged
 		}
-		return fmt.Errorf("%s the volume record: %w", what, err)
+		return fmt.Errorf("%s: %w", what, err)
 	}
 	v, err := l.sys.GetLastVersion()
 	if err != nil {

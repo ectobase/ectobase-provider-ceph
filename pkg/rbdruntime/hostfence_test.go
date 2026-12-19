@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -297,25 +298,57 @@ func blocklistedRanges(t testing.TB) []string {
 	return ranges
 }
 
-// removeRangesLater removes the blocklist ranges of cidrs when the test
-// ends: Fence leaves them to expire.
+// removeRangesLater releases, when the test ends, every fence obligation
+// on the blocklist ranges of cidrs, which removes them: they never expire.
 func removeRangesLater(t testing.TB, cidrs ...string) {
 	t.Helper()
-	c := cephtest.Shared(t)
-	t.Cleanup(func() {
-		conn, err := c.Connect()
+	keys := map[string]bool{}
+	for _, cidr := range cidrs {
+		key, err := entryKey(true, cidr)
 		if err != nil {
-			t.Error(err)
-			return
+			t.Fatal(err)
 		}
-		defer conn.Shutdown()
-		for _, cidr := range cidrs {
-			cmd, _ := json.Marshal(map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": cidr})
-			if _, info, err := conn.MonCommand(cmd); err != nil {
-				t.Errorf("osd blocklist range rm %s: %v (%s)", cidr, err, info)
-			}
-		}
+		keys[key] = true
+	}
+	cfg := testConfig(t)
+	t.Cleanup(func() {
+		releaseWhere(t, cfg, func(o FenceObligation) bool {
+			return slices.ContainsFunc(o.Entries, func(e string) bool { return keys[e] })
+		})
 	})
+}
+
+// releaseLater releases, when the test ends, every fence obligation of
+// volume id, which removes the entries no other obligation needs.
+func releaseLater(t testing.TB, _ *Runtime, id string) {
+	t.Helper()
+	cfg := testConfig(t)
+	t.Cleanup(func() { releaseWhere(t, cfg, func(o FenceObligation) bool { return o.Volume == id }) })
+}
+
+// releaseWhere releases the fence obligations that match, as an operator
+// would after fencing their hosts physically.
+func releaseWhere(t testing.TB, cfg Config, match func(FenceObligation) bool) {
+	t.Helper()
+	a, err := NewAdmin(cfg)
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	defer a.Close()
+	obs, err := a.FenceObligations(context.Background())
+	if err != nil {
+		t.Error(err)
+		return
+	}
+	for _, o := range obs {
+		if !match(o) {
+			continue
+		}
+		if _, err := a.ReleaseFence(context.Background(), FenceRelease{Volume: o.Volume, Holders: []string{o.Holder}, Evidence: EvidencePhysicallyFenced, Note: "test cleanup"}); err != nil {
+			t.Errorf("releasing %s: %v", o.ID, err)
+		}
+	}
 }
 
 // TestFenceNeverBlocklistsTheProviderOrTheMonitors: the provider and the

@@ -84,15 +84,17 @@ type Config struct {
 	// manifest) may take, before the attempt fails (transiently: the next
 	// CreateVolume retries it). Default DefaultRegistryIdleTimeout.
 	RegistryIdleTimeout time.Duration
-	// BlocklistDuration is the least time Fence, Unpublish and an import's
-	// end keep a revoked client's addresses, and Fence a lost host's, on
-	// the OSD blocklist. The time is read from the cluster (blocklistExpiry):
-	// its OSDs' ms_connection_idle_timeout plus twice its monitors'
-	// auth_service_ticket_ttl, plus 30 min, as a revoked client keeps its
-	// service tickets until the rotating secret that sealed them is gone
-	// (twice the ttl) and its open OSD connections until they idle out.
-	// Raise it for options set outside the configuration database (a
-	// daemon's ceph.conf). Default DefaultBlocklistDuration.
+	// BlocklistDuration is the least time an import's end keeps its
+	// revoked qemu-img client's addresses on the OSD blocklist. The time is
+	// read from the cluster (blocklistExpiry): its OSDs'
+	// ms_connection_idle_timeout plus twice its monitors'
+	// auth_service_ticket_ttl, plus 30 min. That bound serves qemu-img
+	// only: the provider kills it when the import ends, and it is a librbd
+	// client, which stays cut off once it learned it is blocklisted. An attachment's client is krbd, which does
+	// not: Fence, Unpublish and DeleteVolume blocklist it for good (fence
+	// obligations, obligations.go). Raise it for options set outside the
+	// configuration database (a daemon's ceph.conf). Default
+	// DefaultBlocklistDuration.
 	BlocklistDuration time.Duration
 	// FenceBlocklistsHosts makes Fence also blocklist the whole IP address
 	// (ip:0/0) of every client it blocklists, whatever the fence's reason.
@@ -158,6 +160,15 @@ type Config struct {
 	// that exists keeps its key. The imports' users (qemu-img, librbd) keep
 	// the monitors' type.
 	AttachmentKeyType string
+	// FenceAuditInterval is how often every fence obligation's blocklist
+	// entry is checked, and reinstalled if it is missing or would expire
+	// (a data-integrity incident: FenceIncident); the first check runs at
+	// startup. Negative: none, not even at startup (tests only). Default
+	// DefaultFenceAuditInterval.
+	FenceAuditInterval time.Duration
+	// FenceIncident, when set, receives every incident the checks find,
+	// besides the log (an error).
+	FenceIncident func(FenceIncident)
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -223,6 +234,9 @@ func (c *Config) complete() error {
 	}
 	if c.BlocklistDuration <= 0 {
 		c.BlocklistDuration = DefaultBlocklistDuration
+	}
+	if c.FenceAuditInterval == 0 {
+		c.FenceAuditInterval = DefaultFenceAuditInterval
 	}
 	if c.MaxConcurrentImports <= 0 {
 		c.MaxConcurrentImports = DefaultMaxConcurrentImports

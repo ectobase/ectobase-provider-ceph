@@ -110,8 +110,11 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 }
 
 // Unpublish releases an attachment and revokes its user: deletes it and
-// blocklists its sessions (revokeUser). Like every cleanup verb it succeeds
-// for unknown volumes and attachments.
+// blocklists its sessions (revokeUser). A session it still has is a
+// client that was not unmapped, which may write: it is fenced for good, a
+// fence obligation an operator releases on evidence (ReleaseFence), like
+// a Fence's. Like every cleanup verb it succeeds for unknown volumes and
+// attachments.
 func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -142,7 +145,11 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		// unknown here may hold a user for another volume.
 		if a := rec.Attachments[att]; a != nil {
 			a.Released = true
-			if _, err := r.cluster.revokeUser(att, id); err != nil {
+			b := r.newFenceBatch(ctx, id, "Unpublish")
+			if _, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att))); err != nil {
+				return err
+			}
+			if err := b.establish(); err != nil {
 				return err
 			}
 		}

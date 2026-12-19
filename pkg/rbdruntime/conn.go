@@ -39,6 +39,10 @@ type cluster struct {
 	expiry   blocklistExpiry
 	expiryAt time.Time
 
+	// fenceExpire is how long fence obligations' entries are added for:
+	// the package's fenceExpire, which a test may shorten.
+	fenceExpire time.Duration
+
 	// monSessionsHook, a test hook, filters what monitor name answers.
 	monSessionsHook func(name string, ss []monSession) []monSession
 }
@@ -61,7 +65,7 @@ func dialCluster(cfg Config) (*cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &cluster{cfg: cfg, pool: cfg.Pool, log: cfg.Log, cur: s}
+	c := &cluster{cfg: cfg, pool: cfg.Pool, log: cfg.Log, cur: s, fenceExpire: fenceExpire}
 	if c.fsid, err = s.conn.GetFSID(); err == nil {
 		c.monHost, err = s.conn.GetConfigOption("mon_host")
 	}

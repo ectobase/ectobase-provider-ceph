@@ -218,7 +218,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// watcher, even one of the provider's own entity, may be another
 		// provider's live connection, and is never blocklisted.
 		if rec != nil && rec.ImportAttempts > 0 {
-			if _, err := r.cluster.revokeEntity("client."+importUser(id, rec.ImportAttempts), id); err != nil {
+			if _, err := r.cluster.revokeImport(importUser(id, rec.ImportAttempts), id); err != nil {
 				return err
 			}
 		}
@@ -231,12 +231,17 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		}
 		// Users that outlived their Unpublish (spec §3: "deletes leftover
 		// per-attachment users"), before the purge: no key then reaches
-		// the namespace.
+		// the namespace. A session one of them still has is a client
+		// that may write: it is fenced for good (a fence obligation).
 		if rec != nil {
+			b := r.newFenceBatch(ctx, id, "DeleteVolume")
 			for att := range rec.Attachments {
-				if _, err := r.cluster.revokeUser(att, id); err != nil {
+				if _, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att))); err != nil {
 					return err
 				}
+			}
+			if err := b.establish(); err != nil {
+				return err
 			}
 		}
 		if rec == nil {

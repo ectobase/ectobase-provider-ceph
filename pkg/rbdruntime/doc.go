@@ -18,7 +18,10 @@
 // client.ecto-<attachment> whose caps cover only the objects of its
 // volume's image, and no monitor command but reads (rbdconn.Caps). Fence
 // deletes the fenced holders' users and blocklists their sessions, and,
-// for a lost host, every client at the host's addresses.
+// for a lost host, every client at the host's addresses, never to expire:
+// each entry is a fence obligation, recorded in the pool, checked by an
+// auditor, and removed only on an operator's release on evidence
+// (obligations.go, release.go).
 // DeleteVolume purges the namespace (every object, and the snapshots its
 // images' headers name) without librbd, within each call's deadline, over
 // as many calls as it takes. ectobase makes no snapshots: the provider

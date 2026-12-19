@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log/slog"
+	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -443,4 +446,240 @@ func TestConformance(t *testing.T) {
 			return rbdconn.Connection{Pool: c.Pool, Namespace: volumeID, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, Key: key}.Proto()
 		},
 	})
+}
+
+// fencedClientWait is how long TestKrbdFencedClientStaysCutOff waits after
+// the Fence: past the expiry of a fence entry added for a short time (a
+// mutation that reintroduces an expiring fence adds it for 20 s), and the
+// monitors' tick (5 s) that drops an expired entry.
+const fencedClientWait = 45 * time.Second
+
+// TestKrbdFencedClientStaysCutOff: a fenced krbd client, which has no
+// blocklist latch, writes nothing after its fence entry would have
+// expired, after a reconnection (its OSD marked down and back up), nor
+// after the provider was stopped for that time and restarted. An entry
+// removed out of band is a data-integrity incident, reported and
+// reinstalled. The release on evidence (the device unmapped) removes it.
+func TestKrbdFencedClientStaysCutOff(t *testing.T) {
+	requireKrbd(t)
+	for _, reason := range []string{"Manual", "Migration", "HostLost"} {
+		t.Run(reason, func(t *testing.T) { fencedClientStaysCutOff(t, reason) })
+	}
+}
+
+// fencedClientStaysCutOff is TestKrbdFencedClientStaysCutOff for a Fence
+// of reason. A HostLost Fence names the host's address too, which the
+// provider refuses here: the kernel client runs on the provider's own host.
+func fencedClientStaysCutOff(t *testing.T, reason string) {
+	c := cephtest.Shared(t)
+	cfg := rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)}
+	rt, err := rbdruntime.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
+	ctx := t.Context()
+	vol, att := newID("vol"), newID("att")
+	if _, err := vr.CreateVolume(ctx, &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: vol, SizeBytes: 16 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := newPlugin(t)
+	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Connection: pub.GetConnection()}
+	resp, err := n.Stage(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unmapped, should the test fail first (a second Unstage is a no-op).
+	t.Cleanup(func() {
+		_, _ = n.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
+	})
+	path := device(t, resp)
+	addr := verifyDevice(t, path, c.Pool, vol, cephtest.Image)
+	d := openDev(t, path, false)
+	if _, err := d.WriteAt(pattern(1), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	freq := &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 1, Reason: reason}
+	if reason == "HostLost" {
+		ip, _, _ := strings.Cut(addr, ":")
+		freq.HostAddresses = []string{ip}
+	}
+	if _, err := vr.Fence(ctx, freq); err != nil {
+		t.Fatal(err)
+	}
+	noWrite := func(when string, off int64) {
+		t.Helper()
+		if _, err := d.WriteAt(pattern(9), off); err == nil {
+			t.Fatalf("the fenced kernel client wrote %s", when)
+		}
+		if got := readImage(t, vol, off); bytes.Equal(got, pattern(9)) {
+			t.Fatalf("a write of the fenced kernel client landed %s", when)
+		}
+	}
+	noWrite("after the Fence", 1<<20)
+	// The provider is down for longer than an expiring entry would last.
+	rt.Close()
+	t.Logf("waiting %v, past a short fence entry's expiry", fencedClientWait)
+	time.Sleep(fencedClientWait)
+	reconnect(t)
+	noWrite("after its entry's old expiry and a reconnection", 2<<20)
+
+	incidents := make(chan rbdruntime.FenceIncident, 4)
+	cfg.FenceIncident = func(i rbdruntime.FenceIncident) { incidents <- i }
+	rt2, err := rbdruntime.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt2.Close()
+	if until, ok := listed(t)[addr]; !ok || until.Unix() != math.MaxUint32 {
+		t.Fatalf("the client's entry %s after the restart: until %v (%v), want 2106-02-07T06:28:15Z", addr, until, ok)
+	}
+	noWrite("after the provider's restart", 3<<20)
+
+	// Removed out of band: an incident. The kernel client may write
+	// meanwhile; that is why it is one.
+	monCmd(t, map[string]any{"prefix": "osd blocklist", "blocklistop": "rm", "addr": addr})
+	reconnect(t)
+	_, werr := d.WriteAt(pattern(5), 4<<20)
+	t.Logf("the kernel client's write while its entry was removed: %v (landed: %v)", werr, bytes.Equal(readImage(t, vol, 4<<20), pattern(5)))
+	if _, err := rt2.AuditFences(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case i := <-incidents:
+		if i.Kind != rbdruntime.IncidentMissing || !i.Reinstalled || !strings.Contains(i.Message(), "cannot prove") {
+			t.Fatalf("incident %+v", i)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("no incident for the entry removed out of band")
+	}
+	reconnect(t)
+	noWrite("after the incident's reinstall", 5<<20)
+
+	// The release on evidence: the device unmapped, the user gone.
+	_ = d.Close()
+	if _, err := n.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt2.ReleaseFence(ctx, rbdruntime.FenceRelease{Volume: vol, Evidence: rbdruntime.EvidenceUnmapped, Note: "unmapped by the test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := listed(t)[addr]; ok {
+		t.Fatalf("the released entry %s is still listed", addr)
+	}
+}
+
+// verifyDevice checks that the block device at path is krbd's mapping of
+// pool/ns/image, from sysfs, before the test writes to it, and returns its
+// client's address (ip:port/nonce).
+func verifyDevice(t testing.TB, path, pool, ns, image string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ok := strings.CutPrefix(real, "/dev/rbd")
+	if _, err := strconv.Atoi(id); !ok || err != nil {
+		t.Fatalf("%s is %s, not a krbd device", path, real)
+	}
+	sys := func(f string) string {
+		b, err := os.ReadFile("/sys/bus/rbd/devices/" + id + "/" + f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	if got := [3]string{sys("pool"), sys("pool_ns"), sys("name")}; got != [3]string{pool, ns, image} {
+		t.Fatalf("%s maps %v, want %s/%s/%s: refusing to write to it", real, got, pool, ns, image)
+	}
+	return sys("client_addr")
+}
+
+// reconnect marks osd.0 down: it says it is alive and comes back up, and
+// every client opens a new connection to it. It returns once osd.0 is up.
+func reconnect(t testing.TB) {
+	t.Helper()
+	monCmd(t, map[string]any{"prefix": "osd down", "ids": []string{"0"}})
+	deadline := time.Now().Add(2 * time.Minute)
+	for time.Now().Before(deadline) {
+		out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"osd dump","format":"json"}`))
+		if err != nil {
+			t.Fatalf("osd dump: %v (%s)", err, info)
+		}
+		var dump struct {
+			OSDs []struct {
+				OSD int `json:"osd"`
+				Up  int `json:"up"`
+			} `json:"osds"`
+		}
+		if err := json.Unmarshal(out, &dump); err != nil {
+			t.Fatal(err)
+		}
+		if len(dump.OSDs) > 0 && dump.OSDs[0].Up == 1 {
+			time.Sleep(2 * time.Second)
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	t.Fatal("osd.0 did not come back up")
+}
+
+// readImage reads 64 KiB of volume vol's image at off, as the admin.
+func readImage(t testing.TB, vol string, off int64) []byte {
+	t.Helper()
+	c := cephtest.Shared(t)
+	ioctx, err := c.Admin(t).OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	ioctx.SetNamespace(vol)
+	img, err := rbd.OpenImageReadOnly(ioctx, cephtest.Image, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = img.Close() }()
+	got := make([]byte, 64<<10)
+	if _, err := img.ReadAt(got, off); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+// listed returns the OSD blocklist's addresses with their expiries.
+func listed(t testing.TB) map[string]time.Time {
+	t.Helper()
+	out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"osd blocklist ls","format":"json"}`))
+	if err != nil {
+		t.Fatalf("osd blocklist ls: %v (%s)", err, info)
+	}
+	var entries []struct {
+		Addr  string `json:"addr"`
+		Until string `json:"until"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(out)).Decode(&entries); err != nil {
+		t.Fatal(err)
+	}
+	all := map[string]time.Time{}
+	for _, e := range entries {
+		until, err := time.Parse("2006-01-02T15:04:05.999999-0700", e.Until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all[e.Addr] = until
+	}
+	return all
+}
+
+func monCmd(t testing.TB, cmd map[string]any) {
+	t.Helper()
+	b, _ := json.Marshal(cmd)
+	if _, info, err := cephtest.Shared(t).Admin(t).MonCommand(b); err != nil {
+		t.Fatalf("%v: %v (%s)", cmd, err, info)
+	}
 }

@@ -31,6 +31,15 @@ import (
 // owns it (spec §3). A lost host's addresses (host_addresses) are
 // blocklisted first, as ranges: every client there is cut off
 // (fenceHosts).
+//
+// Every entry it adds is a fence obligation (obligations.go): recorded
+// durably before it is added, added never to expire, and checked listed
+// so before Fence answers. A krbd client has no blocklist latch, and
+// writes again once its entry is gone; so the entries stay until an
+// operator releases them on evidence (ReleaseFence), whatever Unfence,
+// Unpublish, DeleteVolume or a restart do. A Fence that cannot record or
+// establish an entry fails: never does it answer OK for an exclusion
+// that may lapse.
 func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceRequest) (*volumeruntimev1alpha1.FenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -54,9 +63,10 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if err := t.Fence(id, upTo); err != nil {
 			return err
 		}
+		b := r.newFenceBatch(ctx, id, req.GetReason())
 		// A lost host first: every client at its addresses, whatever it
 		// holds (fenceHosts).
-		if ranges, err = r.fenceHosts(id, req.GetHostAddresses()); err != nil {
+		if ranges, err = r.fenceHosts(b, req.GetHostAddresses()); err != nil {
 			return err
 		}
 		set := map[string]bool{}
@@ -74,7 +84,10 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 				set[att] = true
 			}
 		}
-		if blocked, err = r.fence(l.ioctx, id, set); err != nil {
+		if blocked, err = r.fence(b, l.ioctx, set); err != nil {
+			return err
+		}
+		if err := b.establish(); err != nil {
 			return err
 		}
 		fenced = slices.Sorted(maps.Keys(set))
@@ -98,7 +111,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 }
 
 // fence cuts the attachments in fenced of volume id off, and returns the
-// addresses it blocklisted:
+// addresses it blocklisted, each a fence obligation of batch b (b.add):
 //   - each attachment's user is revoked: every monitor session of it is
 //     blocklisted, then the user deleted (revokeUser);
 //   - every watcher of the image that is a fenced attachment's client, or
@@ -117,32 +130,28 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 // With Config.FenceBlocklistsHosts, every IP blocklisted is also
 // blocklisted as a whole (ip:0/0), except the provider host's and the Ceph
 // daemons' (protectedIPs).
-func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]bool) ([]string, error) {
+func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, fenced map[string]bool) ([]string, error) {
 	if len(fenced) == 0 {
 		return nil, nil
 	}
-	exp, err := r.cluster.blocklistExpiry()
-	if err != nil {
-		return nil, err
-	}
-	expire := exp.Expire
+	id := b.volume
 	done := map[string]bool{}
 	for att := range fenced {
-		addrs, err := r.cluster.revokeUser(att, id)
+		addrs, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att)))
 		if err != nil {
 			return nil, err
 		}
 		for _, a := range addrs {
-			done[a] = true
+			done[bareAddr(a)] = true
 		}
 	}
-	block := func(addr, why string) error {
+	block := func(addr, holder, why string) error {
 		addr = bareAddr(addr)
 		if done[addr] {
 			return nil
 		}
 		r.log.Info("blocklisting a fenced client", "volume", id, "addr", addr, "why", why)
-		if err := r.cluster.blocklist(addr, expire); err != nil {
+		if err := b.add(holder, false, addr); err != nil {
 			return err
 		}
 		done[addr] = true
@@ -175,13 +184,13 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 			entity, ok := entities[c.gid]
 			switch {
 			case !ok && last:
-				c.why = "no monitor session"
+				c.why, c.holder = "no monitor session", clientHolder(c.gid)
 				cut = append(cut, c)
 			case !ok:
 				unknown = append(unknown, c)
 			default:
 				if att, ok := rbdconn.AttachmentOf(entity); ok && fenced[att] {
-					c.why = "fenced attachment " + att
+					c.why, c.holder = "fenced attachment "+att, attachmentHolder(att)
 					cut = append(cut, c)
 				}
 			}
@@ -203,7 +212,7 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 		judge(entities, again, true)
 	}
 	for _, c := range cut {
-		if err := block(c.addr, c.what+": "+c.why); err != nil {
+		if err := block(c.addr, c.holder, c.what+": "+c.why); err != nil {
 			return nil, err
 		}
 		if c.cookie == "" {
@@ -227,7 +236,8 @@ func (r *Runtime) fence(ioctx *rados.IOContext, id string, fenced map[string]boo
 				r.log.Warn("not blocklisting the host of a fenced client: it is the provider's host or a Ceph daemon's", "volume", id, "addr", addr)
 				continue
 			}
-			if err := block(host, "the host of "+addr); err != nil {
+			ip, _ := addrIP(addr)
+			if err := block(host, hostHolder(ip), "the host of "+addr); err != nil {
 				return nil, err
 			}
 		}
@@ -244,6 +254,8 @@ type imageClient struct {
 	addr string
 	what string
 	why  string
+	// holder is the fence obligation it is cut off for (fenceRef).
+	holder string
 	// locker and cookie name a lock owner's lock.
 	locker, cookie string
 }
@@ -302,8 +314,9 @@ func hostEntry(addr string, protected []netip.Addr) (string, bool) {
 	return netip.AddrPortFrom(ip, 0).String() + "/0", true
 }
 
-// Unfence lifts the watermark. Deleted users stay deleted; blocklist
-// entries expire (blocklistExpiry).
+// Unfence lifts the watermark. Deleted users stay deleted, and the fence
+// obligations stand: their entries go only on an operator's release on
+// evidence (ReleaseFence).
 func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
