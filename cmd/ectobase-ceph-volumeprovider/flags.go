@@ -68,6 +68,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs.StringVar(&c.ceph.KeyringPath, "ceph-keyring", "", "Keyring of --ceph-user (required).")
 	fs.StringVar(&c.ceph.User, "ceph-user", "admin", "cephx user the provider acts as, without \"client.\" (caps: see the README).")
 	fs.StringVar(&c.ceph.Pool, "ceph-pool", "", "RADOS pool of the VolumePool's volumes, with the rbd application (required).")
+	fs.StringVar(&c.ceph.FenceRecordPool, "fence-record-pool", "", "RADOS pool of the Ceph cluster's one fence record, shared by every VolumePool's provider of the cluster; the first provider claims it, and one configured with another refuses to start. Empty: --ceph-pool.")
 	fs.StringVar(&c.ceph.StateDir, "state-dir", "/var/lib/ectobase-ceph", "Scratch space for imports: needs room for the largest qcow2 layer.")
 	fs.StringVar(&c.ceph.QemuImg, "qemu-img", "qemu-img", "qemu-img binary with the rbd driver.")
 	fs.DurationVar(&c.ceph.LockTimeout, "lock-timeout", rbdruntime.DefaultLockTimeout, "How long a call waits for a volume's record lock.")
@@ -81,7 +82,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		c.ceph.AllowedRegistries = append(c.ceph.AllowedRegistries, v)
 		return nil
 	})
-	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "The least time a revoked import user's qemu-img (a librbd client) stays on the OSD blocklist; the time is read from the cluster: the OSDs' ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl, plus 30m (logged at startup as \"blocklist expiry\"). Fence, Unpublish and DeleteVolume blocklist an attachment's (krbd) client never to expire, until released (fence release).")
+	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "The least time a revoked import user's qemu-img (a librbd client) stays on the OSD blocklist; the time is read from the cluster: the OSDs' ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl, plus 30m (logged at startup as \"blocklist expiry\"). Fence, Unpublish and DeleteVolume blocklist an attachment's (krbd) client until 2106, the latest expiry Ceph represents, until an operator releases it (fence release).")
 	fs.BoolVar(&c.ceph.FenceBlocklistsHosts, "fence-blocklists-hosts", false, "Fence also blocklists each fenced client's whole IP (ip:0/0), cutting off every client of that host, for every fence reason (a lost host's addresses from core are blocklisted without it).")
 	fs.Func("storage-cidr", "A storage network (CIDR) of the hosts; repeatable. When set, a lost host's Fence blocklists only its addresses inside one; others are logged and skipped. None: any single address.", func(v string) error {
 		p, err := netip.ParsePrefix(v)

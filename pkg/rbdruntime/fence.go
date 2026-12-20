@@ -33,7 +33,7 @@ import (
 // (fenceHosts).
 //
 // Every entry it adds is a fence obligation (obligations.go): recorded
-// durably before it is added, added never to expire, and checked listed
+// durably before it is added, added until 2106, and checked listed
 // so before Fence answers. A krbd client has no blocklist latch, and
 // writes again once its entry is gone; so the entries stay until an
 // operator releases them on evidence (ReleaseFence), whatever Unfence,
@@ -63,7 +63,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if err := t.Fence(id, upTo); err != nil {
 			return err
 		}
-		b := r.newFenceBatch(ctx, id, req.GetReason())
+		b := r.newFenceBatch(ctx, id, req.GetReason(), upTo)
 		// A lost host first: every client at its addresses, whatever it
 		// holds (fenceHosts).
 		if ranges, err = r.fenceHosts(b, req.GetHostAddresses()); err != nil {

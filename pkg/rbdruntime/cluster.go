@@ -283,7 +283,7 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool, keyTyp
 // alone ends no session: a client keeps its connections, and the service
 // tickets it holds, which carry its caps. An attachment's client is krbd,
 // which writes again once its entry is gone: block is a fence batch's,
-// never to expire (fenceBatch.addHolder). It returns the addresses it
+// until 2106 (fenceBatch.addHolder). It returns the addresses it
 // blocklisted. A missing user is fine.
 func (c *cluster) revokeUser(attachmentID, ns string, block func(addr string) error) ([]string, error) {
 	return c.revokeEntity("client."+rbdconn.User(attachmentID), ns, block)

@@ -299,7 +299,8 @@ func blocklistedRanges(t testing.TB) []string {
 }
 
 // removeRangesLater releases, when the test ends, every fence obligation
-// on the blocklist ranges of cidrs, which removes them: they never expire.
+// on the blocklist ranges of cidrs, which removes them: they last until
+// 2106.
 func removeRangesLater(t testing.TB, cidrs ...string) {
 	t.Helper()
 	keys := map[string]bool{}
@@ -313,7 +314,7 @@ func removeRangesLater(t testing.TB, cidrs ...string) {
 	cfg := testConfig(t)
 	t.Cleanup(func() {
 		releaseWhere(t, cfg, func(o FenceObligation) bool {
-			return slices.ContainsFunc(o.Entries, func(e string) bool { return keys[e] })
+			return keys[o.Entry]
 		})
 	})
 }
@@ -336,18 +337,22 @@ func releaseWhere(t testing.TB, cfg Config, match func(FenceObligation) bool) {
 		return
 	}
 	defer a.Close()
-	obs, err := a.FenceObligations(context.Background())
+	obs, seq, err := a.FenceObligations(context.Background())
 	if err != nil {
 		t.Error(err)
 		return
 	}
+	var ids []string
 	for _, o := range obs {
-		if !match(o) {
-			continue
+		if match(o) {
+			ids = append(ids, o.ID)
 		}
-		if _, err := a.ReleaseFence(context.Background(), FenceRelease{Volume: o.Volume, Holders: []string{o.Holder}, Evidence: EvidencePhysicallyFenced, Note: "test cleanup"}); err != nil {
-			t.Errorf("releasing %s: %v", o.ID, err)
-		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if _, err := a.ReleaseFence(context.Background(), FenceRelease{Obligations: ids, AsOf: seq, Evidence: EvidencePhysicallyFenced, Note: "test cleanup"}); err != nil {
+		t.Errorf("releasing %v: %v", ids, err)
 	}
 }
 

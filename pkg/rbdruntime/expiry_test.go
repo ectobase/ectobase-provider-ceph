@@ -104,8 +104,8 @@ func TestReadBlocklistExpiry(t *testing.T) {
 // TestBlocklistExpiryFromTheCluster reads the options from the test
 // cluster: Ceph's defaults, then an OSD's idle timeout raised for one OSD
 // (osd.0) and the monitors' ticket ttl. Only an import's users are
-// blocklisted for it: a Fence's entries never expire
-// (TestFenceEntriesNeverExpire).
+// blocklisted for it: a Fence's entries last until 2106
+// (TestFenceEntriesLastUntil2106).
 func TestBlocklistExpiryFromTheCluster(t *testing.T) {
 	c, _ := testStore(t)
 	e, err := readBlocklistExpiry(c.mon, time.Second)

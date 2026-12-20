@@ -179,25 +179,35 @@ func TestParseFlagsAttachmentKeyType(t *testing.T) {
 
 func TestParseFenceFlags(t *testing.T) {
 	base := []string{"--ceph-keyring=/k", "--ceph-pool=volumes"}
-	c, err := parseFenceFlags(append([]string{"release"}, append(base, "--volume=v1", "--holder=attachment/a1", "--holder=host/192.0.2.1", "--evidence=rebooted", "--note=host A rebooted, checked by ops")...))
+	c, err := parseFenceFlags(append([]string{"release"}, append(base, "--obligation=7-0a1b2c3d", "--obligation=9-0e0f1011", "--as-of=12", "--evidence=rebooted", "--note=host A rebooted, checked by ops", "--fence-record-pool=fences")...))
 	if err != nil {
 		t.Fatal(err)
 	}
 	r := c.release
-	if c.verb != "release" || c.ceph.Pool != "volumes" || c.ceph.KeyringPath != "/k" || c.ceph.User != "admin" ||
-		r.Volume != "v1" || !slices.Equal(r.Holders, []string{"attachment/a1", "host/192.0.2.1"}) || r.Evidence != rbdruntime.EvidenceRebooted || r.Note == "" {
+	if c.verb != "release" || c.ceph.Pool != "volumes" || c.ceph.FenceRecordPool != "fences" || c.ceph.KeyringPath != "/k" || c.ceph.User != "admin" ||
+		!slices.Equal(r.Obligations, []string{"7-0a1b2c3d", "9-0e0f1011"}) || r.AsOf != 12 || r.Evidence != rbdruntime.EvidenceRebooted || r.Note == "" {
 		t.Fatalf("parsed %+v", c)
 	}
-	if c, err := parseFenceFlags(append([]string{"list"}, base...)); err != nil || c.verb != "list" {
-		t.Fatalf("fence list: %+v, %v", c, err)
+	a, err := parseFenceFlags(append([]string{"acknowledge"}, append(base, "--incident=incident-3-aa", "--note=data checked by ops")...))
+	if err != nil || a.verb != "acknowledge" || !slices.Equal(a.incidents, []string{"incident-3-aa"}) || a.note == "" {
+		t.Fatalf("fence acknowledge: %+v, %v", a, err)
+	}
+	for _, verb := range []string{"list", "audit", "incidents"} {
+		if c, err := parseFenceFlags(append([]string{verb}, base...)); err != nil || c.verb != verb {
+			t.Fatalf("fence %s: %+v, %v", verb, c, err)
+		}
 	}
 	for _, args := range [][]string{
 		{"remove"},
 		{"list", "--ceph-pool=volumes"},
-		{"list", "--volume=v1", "--ceph-keyring=/k", "--ceph-pool=volumes"},
-		append([]string{"release", "--volume=v1", "--evidence=rebooted"}, base...),
-		append([]string{"release", "--volume=v1", "--note=n"}, base...),
-		append([]string{"release", "--evidence=rebooted", "--note=n"}, base...),
+		{"list", "--obligation=1-aa", "--ceph-keyring=/k", "--ceph-pool=volumes"},
+		append([]string{"release", "--volume=v1", "--evidence=rebooted", "--note=n", "--as-of=1"}, base...),
+		append([]string{"release", "--obligation=1-aa", "--evidence=rebooted", "--note=n"}, base...),
+		append([]string{"release", "--obligation=1-aa", "--as-of=1", "--note=n"}, base...),
+		append([]string{"release", "--obligation=1-aa", "--as-of=1", "--evidence=rebooted"}, base...),
+		append([]string{"release", "--as-of=1", "--evidence=rebooted", "--note=n"}, base...),
+		append([]string{"acknowledge", "--incident=i"}, base...),
+		append([]string{"acknowledge", "--note=n"}, base...),
 	} {
 		if _, err := parseFenceFlags(args); err == nil {
 			t.Errorf("fence %v parsed", args)

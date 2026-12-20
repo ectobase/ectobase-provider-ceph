@@ -43,6 +43,11 @@ type cluster struct {
 	// the package's fenceExpire, which a test may shorten.
 	fenceExpire time.Duration
 
+	// homeMu guards home, where the cluster's fence record lives
+	// (claimHome).
+	homeMu sync.Mutex
+	home   fenceHome
+
 	// monSessionsHook, a test hook, filters what monitor name answers.
 	monSessionsHook func(name string, ss []monSession) []monSession
 }

@@ -6,6 +6,8 @@ package rbdruntime
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,17 +29,24 @@ import (
 // its OSD blocklist entry expires or is removed, a fenced krbd client
 // writes again, even after its user was deleted and while another client
 // holds the image's exclusive lock. So every entry that cuts off an
-// attachment's client, or a lost host, never expires, and stays until an
+// attachment's client, or a lost host, is added with the latest expiry
+// Ceph represents (2106-02-07T06:28:15Z, cephLatest), and stays until an
 // operator releases it on evidence that the client can no longer write
-// (ReleaseFence). Each entry is a fence obligation, recorded durably
-// before it is added, in one object of the provider's namespace
-// (obligationsOID). An entry may be owed for several reasons (one lost
-// host's range for each of its volumes, one client's address fenced
-// twice): the record keeps each reason as a reference, and only the
-// release of the last one removes the entry. An auditor checks every
-// entry against the OSD map at startup and periodically: one gone, or
-// shortened, while its obligation stands is a data-integrity incident
-// (FenceIncident), and is reinstalled.
+// (ReleaseFence). Each entry is owed by one or more fence obligations,
+// recorded durably before the entry is added, in the cluster's one fence
+// record (home.go): every VolumePool's provider on the cluster shares it,
+// as they share the blocklist. Each obligation has an immutable id; the
+// entry goes only with the release of its last obligation.
+//
+// The provider never removes an entry an obligation still needs: Ceph
+// keeps a listed entry's first expiry on a second add, so a shorter entry
+// cannot be lengthened in place, and removing it to add it again would
+// leave the fenced client unfenced for an OSD map epoch. A shorter entry
+// is left in force, and added again only once it has lapsed. An auditor
+// checks every entry against the OSD map at startup and periodically: one
+// gone, or shorter than cephLatest, while its obligation stands is a
+// data-integrity incident (FenceIncident), recorded until an operator
+// acknowledges it once the entry is listed until 2106 again.
 
 const (
 	// fenceExpire is the duration every obligation's entry is added for.
@@ -46,17 +55,15 @@ const (
 	// OSDMonitor.cc's `osd blocklist add`, utime.h's operator+=), so the
 	// entry is listed until cephLatest whatever the time.
 	fenceExpire = time.Duration(math.MaxUint32) * time.Second
-	// permanentHorizon: an entry listed until at least this far ahead, or
-	// until cephLatest, never expires in any time that matters.
-	permanentHorizon = 50 * 365 * 24 * time.Hour
-	// obligationsOID is the fence obligations' object, in systemNamespace;
-	// its cls_lock serializes every change to them and to their entries.
-	obligationsOID     = "fence-obligations"
-	obligationsVersion = 1
-	// releaseHistory bounds the releases the object keeps; incidentHistory
-	// the incidents per entry.
-	releaseHistory  = 100
-	incidentHistory = 20
+	// obligationsVersion is the record format.
+	obligationsVersion = 2
+	// releaseHistory bounds the releases the record keeps;
+	// closedIncidentHistory the acknowledged incidents.
+	releaseHistory        = 100
+	closedIncidentHistory = 100
+	// minLapseWait is the least time the auditor waits for a shorter
+	// entry to lapse before it looks again.
+	minLapseWait = time.Second
 )
 
 // cephLatest is the latest expiry Ceph represents: 2106-02-07T06:28:15Z.
@@ -65,11 +72,18 @@ var cephLatest = time.Unix(math.MaxUint32, 0)
 // DefaultFenceAuditInterval: see Config.FenceAuditInterval.
 const DefaultFenceAuditInterval = time.Minute
 
-// obligations is the durable record of every fence obligation.
+// obligations is the cluster's durable record of every fence obligation.
 type obligations struct {
 	Version int `json:"version"`
+	// FSID is the cluster's; the record is never another cluster's.
+	FSID string `json:"fsid"`
+	// Seq is the sequence number of the last obligation recorded: a
+	// release names the Seq it saw (FenceRelease.AsOf).
+	Seq uint64 `json:"seq"`
 	// Entries are the blocklist entries owed, by entryKey.
 	Entries map[string]*fenceEntry `json:"entries,omitempty"`
+	// Incidents are the open incidents, and the last acknowledged ones.
+	Incidents []*incidentRecord `json:"incidents,omitempty"`
 	// Released are the last releases, newest last.
 	Released []releaseRecord `json:"released,omitempty"`
 }
@@ -80,45 +94,79 @@ type fenceEntry struct {
 	// address, ip:port/nonce (ip:0/0 is every client of the ip).
 	Range bool   `json:"range,omitempty"`
 	Addr  string `json:"addr"`
-	// Refs are the obligations, by their id (volume/holder). An entry
-	// without one is being released: the auditor finishes that.
+	// Refs are the obligations, by id. An entry without one is being
+	// released: the auditor finishes that.
 	Refs map[string]*fenceRef `json:"refs,omitempty"`
-	// Installed: the entry was seen listed, never to expire, since its
-	// last reference was added to an entry without one. An installed
-	// entry found missing or shortened is an incident; one not yet
-	// installed is a Fence in flight, or one a crash cut short.
-	Installed bool            `json:"installed,omitempty"`
-	Incidents []entryIncident `json:"incidents,omitempty"`
+	// Installed: the entry was seen listed until cephLatest since it was
+	// last found missing or shorter, or since its first obligation was
+	// added to an entry without one. An installed entry found missing or
+	// shorter is an incident; one not yet installed is a Fence in flight,
+	// one a crash cut short, or one an incident left shorter.
+	Installed bool `json:"installed,omitempty"`
 }
 
-// fenceRef is one obligation: what was fenced, of which volume, and why.
+// fenceRef is one obligation: one entry owed for one fence of a volume's
+// holder.
 type fenceRef struct {
+	// ID is immutable and unique: Seq, and random bytes, so that no id
+	// recurs even in a record made anew.
+	ID  string `json:"id"`
+	Seq uint64 `json:"seq"`
+	// Pool is the RADOS pool of the volume (the VolumePool's provider).
+	Pool   string `json:"pool"`
 	Volume string `json:"volume"`
 	// Holder is attachment/<id> (the attachment's client: its sessions
 	// and its watch or lock), client/<gid> (a watcher or lock owner of the
 	// image no session tells: dead, or cut off from the monitors) or
 	// host/<ip> (a lost host's address, or the host of a fenced client).
 	Holder string `json:"holder"`
-	// Reason is the Fence's reason, or the verb (Unpublish, DeleteVolume).
+	// Reason is the Fence's reason, or the verb (Unpublish, DeleteVolume);
+	// UpTo the Fence's up_to_epoch (0 for the verbs).
 	Reason string    `json:"reason,omitempty"`
+	UpTo   int64     `json:"upTo,omitempty"`
 	Since  time.Time `json:"since"`
 }
 
-func (f *fenceRef) id() string { return f.Volume + "/" + f.Holder }
+// same reports whether f and o are the same fence of the same holder: a
+// repeated call records its obligation once.
+func (f *fenceRef) same(o *fenceRef) bool {
+	return f.Pool == o.Pool && f.Volume == o.Volume && f.Holder == o.Holder && f.Reason == o.Reason && f.UpTo == o.UpTo
+}
 
-// entryIncident is an incident the auditor found on an entry.
-type entryIncident struct {
+// incidentRecord is one data-integrity incident, open until acknowledged.
+type incidentRecord struct {
+	ID    string    `json:"id"`
+	Entry string    `json:"entry"`
+	Kind  string    `json:"kind"`
+	At    time.Time `json:"at"`
+	// Until is a shorter entry's expiry, as listed when found.
+	Until *time.Time `json:"until,omitempty"`
+	// Obligations, Pools and Volumes are the entry's when found.
+	Obligations []string `json:"obligations"`
+	Pools       []string `json:"pools"`
+	Volumes     []string `json:"volumes"`
+	// Reinstalled is when the entry was seen listed until cephLatest
+	// again; nil while it is not.
+	Reinstalled *time.Time `json:"reinstalled,omitempty"`
+	// Acknowledged is the operator's acknowledgement: the incident is
+	// closed.
+	Acknowledged *acknowledgement `json:"acknowledged,omitempty"`
+}
+
+// acknowledgement is an operator's acknowledgement of an incident.
+type acknowledgement struct {
 	At   time.Time `json:"at"`
-	Kind string    `json:"kind"`
-	// Until is a shortened entry's expiry.
-	Until       *time.Time `json:"until,omitempty"`
-	Reinstalled bool       `json:"reinstalled"`
+	Note string    `json:"note"`
+	// Verified is the entry's expiry as listed at the acknowledgement:
+	// cephLatest, or nil when no obligation needs the entry any more.
+	Verified *time.Time `json:"verified,omitempty"`
 }
 
 // releaseRecord is one operator release.
 type releaseRecord struct {
 	At          time.Time `json:"at"`
 	Obligations []string  `json:"obligations"`
+	AsOf        uint64    `json:"asOf"`
 	Evidence    Evidence  `json:"evidence"`
 	Note        string    `json:"note"`
 	// Removed are the entries that went with them.
@@ -128,6 +176,13 @@ type releaseRecord struct {
 func attachmentHolder(att string) string { return "attachment/" + att }
 func clientHolder(gid int64) string      { return "client/" + strconv.FormatInt(gid, 10) }
 func hostHolder(ip netip.Addr) string    { return "host/" + ip.String() }
+
+// newRecordID returns an id: seq, then random bytes.
+func newRecordID(prefix string, seq uint64) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("%s%d-%s", prefix, seq, hex.EncodeToString(b))
+}
 
 // entryKey is the key of a blocklist entry, from how the provider adds it
 // or how Ceph lists it: "addr ip:port/nonce" or "range ip/bits".
@@ -185,11 +240,13 @@ func parseRange(s string) (netip.Prefix, error) {
 	return ap.Addr().Unmap().Prefix(n)
 }
 
-// neverExpires reports whether an entry listed until until outlives
-// anything that matters: it is Ceph's latest expiry (cephLatest, which
-// nears with the years), or at least permanentHorizon after now.
-func neverExpires(until, now time.Time) bool {
-	return !until.Before(cephLatest) || until.Sub(now) >= permanentHorizon
+// untilCephLatest reports whether an entry listed until until is listed
+// until cephLatest, the latest expiry Ceph represents: the only expiry the
+// provider adds (fenceExpire saturates there). An entry listed earlier,
+// even decades ahead, was added by someone else or shortened: it lapses,
+// and is not the fence the obligation needs.
+func untilCephLatest(until time.Time) bool {
+	return until.Unix() >= cephLatest.Unix()
 }
 
 // blocklistEntries returns the OSD blocklist, by entryKey, with each
@@ -239,7 +296,8 @@ func parseBlocklist(out []byte) (map[string]time.Time, error) {
 
 // addEntry adds an entry to the OSD blocklist for expire. Ceph keeps an
 // entry that is listed already, with its expiry (OSDMap::apply_incremental
-// inserts, never overwrites): a longer one is set by removing it first.
+// inserts, never overwrites): an add never shortens, nor lengthens, a
+// listed entry.
 func (c *cluster) addEntry(isRange bool, addr string, expire time.Duration) error {
 	if isRange {
 		return c.blocklistRange(addr, expire)
@@ -248,7 +306,7 @@ func (c *cluster) addEntry(isRange bool, addr string, expire time.Duration) erro
 }
 
 // removeEntry removes an entry from the OSD blocklist; a missing one is
-// fine.
+// fine. Only a release calls it, for an entry no obligation needs.
 func (c *cluster) removeEntry(isRange bool, addr string) error {
 	cmd := map[string]any{"prefix": "osd blocklist", "blocklistop": "rm", "addr": addr}
 	if isRange {
@@ -275,10 +333,15 @@ func (tx *obligationTx) save() error {
 	return tx.l.operate("writing the fence obligations", func(op *rados.WriteOp) { op.WriteFull(b) })
 }
 
-// withObligations runs fn with the fence obligations under their lock,
-// renewed while fn runs.
+// withObligations runs fn with the cluster's fence obligations under
+// their lock, renewed while fn runs. It checks, under the lock, that the
+// record's home is still the one claimed (home.go).
 func (s *store) withObligations(ctx context.Context, fn func(*obligationTx) error) error {
-	sys, err := s.c.ioctx(systemNamespace)
+	h, err := s.c.fenceHome()
+	if err != nil {
+		return err
+	}
+	sys, err := s.c.homeIOCtx(h)
 	if err != nil {
 		return err
 	}
@@ -288,16 +351,19 @@ func (s *store) withObligations(ctx context.Context, fn func(*obligationTx) erro
 		duration = lockDuration
 	}
 	cookie := newCookie()
-	if err := s.lock(ctx, sys.IOContext, obligationsOID, cookie, duration); err != nil {
+	if err := s.lock(ctx, sys.IOContext, h.oid, cookie, duration); err != nil {
 		return err
 	}
-	defer func() { _, _ = sys.Unlock(obligationsOID, lockName, cookie) }()
-	o, ver, err := readObligations(sys.IOContext)
+	defer func() { _, _ = sys.Unlock(h.oid, lockName, cookie) }()
+	if err := s.c.ensureClaim(h); err != nil {
+		return err
+	}
+	o, ver, err := readObligations(sys.IOContext, h)
 	if err != nil {
 		return err
 	}
-	l := &locked{sys: sys.IOContext, oid: obligationsOID, ver: ver}
-	stop, err := s.keepRenewing(l, cookie, duration)
+	l := &locked{sys: sys.IOContext, oid: h.oid, ver: ver}
+	stop, err := s.keepRenewing(l, cookie, duration, func() (*ioContext, error) { return s.c.homeIOCtx(h) })
 	if err != nil {
 		return err
 	}
@@ -307,9 +373,9 @@ func (s *store) withObligations(ctx context.Context, fn func(*obligationTx) erro
 
 // readObligations reads the obligations and the object's version; an
 // empty or missing object (the lock creates it) has none.
-func readObligations(ioctx *rados.IOContext) (*obligations, uint64, error) {
-	o := &obligations{Version: obligationsVersion}
-	st, err := ioctx.Stat(obligationsOID)
+func readObligations(ioctx *rados.IOContext, h fenceHome) (*obligations, uint64, error) {
+	o := &obligations{Version: obligationsVersion, FSID: h.fsid}
+	st, err := ioctx.Stat(h.oid)
 	if errors.Is(err, rados.ErrNotFound) {
 		return o, 0, nil
 	}
@@ -317,7 +383,7 @@ func readObligations(ioctx *rados.IOContext) (*obligations, uint64, error) {
 		return nil, 0, fmt.Errorf("reading the fence obligations: %w", err)
 	}
 	buf := make([]byte, max(st.Size, 1))
-	n, err := ioctx.Read(obligationsOID, buf, 0)
+	n, err := ioctx.Read(h.oid, buf, 0)
 	if err != nil {
 		return nil, 0, fmt.Errorf("reading the fence obligations: %w", err)
 	}
@@ -334,6 +400,9 @@ func readObligations(ioctx *rados.IOContext) (*obligations, uint64, error) {
 	if o.Version != obligationsVersion {
 		return nil, 0, fmt.Errorf("fence obligations version %d, want %d", o.Version, obligationsVersion)
 	}
+	if o.FSID != h.fsid {
+		return nil, 0, fmt.Errorf("%w: the record %s is cluster %s's, not %s's", errFenceHome, h.oid, o.FSID, h.fsid)
+	}
 	return o, ver, nil
 }
 
@@ -344,22 +413,25 @@ type fenceBatch struct {
 	ctx    context.Context
 	volume string
 	reason string
+	upTo   int64
 	keys   map[string]bool
 }
 
-func (r *Runtime) newFenceBatch(ctx context.Context, volume, reason string) *fenceBatch {
-	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, keys: map[string]bool{}}
+func (r *Runtime) newFenceBatch(ctx context.Context, volume, reason string, upTo int64) *fenceBatch {
+	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}}
 }
 
 // add records the obligation of holder on the entry, then adds the entry
-// to the OSD blocklist, never to expire: the record comes first, so no
-// entry is ever listed for good without one.
+// to the OSD blocklist until cephLatest: the record comes first, so no
+// entry is ever listed until 2106 without one. A repeated call (the same
+// volume, holder, reason and up_to) records its obligation once; another
+// fence of the same entry records one of its own, with an id of its own.
 func (b *fenceBatch) add(holder string, isRange bool, addr string) error {
 	key, err := entryKey(isRange, addr)
 	if err != nil {
 		return err
 	}
-	ref := &fenceRef{Volume: b.volume, Holder: holder, Reason: b.reason}
+	ref := &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Holder: holder, Reason: b.reason, UpTo: b.upTo}
 	err = b.r.store.withObligations(b.ctx, func(tx *obligationTx) error {
 		if tx.o.Entries == nil {
 			tx.o.Entries = map[string]*fenceEntry{}
@@ -373,21 +445,23 @@ func (b *fenceBatch) add(holder string, isRange bool, addr string) error {
 			// New, or being released: not installed until seen listed.
 			e.Installed = false
 		}
-		if e.Refs[ref.id()] == nil {
+		added := ""
+		if !slices.ContainsFunc(slices.Collect(maps.Values(e.Refs)), ref.same) {
 			if e.Refs == nil {
 				e.Refs = map[string]*fenceRef{}
 			}
-			ref.Since = time.Now().UTC()
-			e.Refs[ref.id()] = ref
+			tx.o.Seq++
+			ref.Seq, ref.ID, ref.Since = tx.o.Seq, newRecordID("", tx.o.Seq), time.Now().UTC()
+			e.Refs[ref.ID], added = ref, ref.ID
 			if err := tx.save(); err != nil {
 				return err
 			}
 		}
 		err := b.r.cluster.addEntry(isRange, addr, b.r.cluster.fenceExpire)
-		if errno(err) == int(syscall.EINVAL) {
+		if errno(err) == int(syscall.EINVAL) && added != "" {
 			// The monitors refuse the entry itself: no retry adds it, so
 			// it is no obligation either.
-			delete(e.Refs, ref.id())
+			delete(e.Refs, added)
 			if len(e.Refs) == 0 {
 				delete(tx.o.Entries, key)
 			}
@@ -409,10 +483,10 @@ func (b *fenceBatch) addHolder(holder string) func(addr string) error {
 	return func(addr string) error { return b.add(holder, false, addr) }
 }
 
-// establish checks that every entry the batch obliged is listed, never to
-// expire, and makes it so where it is not; it fails, with the
-// non-transient UNSUPPORTED reason, when one cannot be: the call must
-// not answer that the clients are cut off for good.
+// establish checks that every entry the batch obliged is listed until
+// cephLatest, and adds those missing; it fails, with the non-transient
+// UNSUPPORTED reason, when one is not: the call must not answer that the
+// clients are cut off while their entry may lapse.
 func (b *fenceBatch) establish() error {
 	if len(b.keys) == 0 {
 		return nil
@@ -421,14 +495,15 @@ func (b *fenceBatch) establish() error {
 }
 
 // errFenceNotKept: a call could not record a fence obligation, add its
-// entry, or see it listed never to expire. The call fails, non-transient
-// (grpcError): it must not answer that a client is cut off for good, and
-// core reports a Fence that fails so as Failed. errNotEstablished is the
-// last case: the entry is not listed never to expire, even after it was
-// added again.
+// entry, or see it listed until cephLatest. The call fails, non-transient
+// (grpcError): it must not answer that a client is cut off while it may
+// not stay so, and core reports a Fence that fails so as Failed.
+// errNotEstablished is the last case: the entry is missing even after it
+// was added, or listed to lapse before 2106 (which the provider does not
+// replace while it is in force: see reconcileEntries).
 var (
 	errFenceNotKept   = errors.New("cannot keep the fence")
-	errNotEstablished = fmt.Errorf("%w: the OSD blocklist does not keep the entry for good", errFenceNotKept)
+	errNotEstablished = fmt.Errorf("%w: the OSD blocklist does not list the entry until 2106", errFenceNotKept)
 )
 
 func (r *Runtime) establish(ctx context.Context, keys []string) error {
@@ -450,25 +525,33 @@ func (r *Runtime) establish(ctx context.Context, keys []string) error {
 
 // reconcileResult is what one reconcileEntries pass found.
 type reconcileResult struct {
+	// incidents are the incidents it opened.
 	incidents []FenceIncident
-	// failed are the entries still not listed never to expire.
+	// failed are the entries still not listed until cephLatest.
 	failed []string
-	// entries and obligations are the entries and references standing.
-	entries, obligations int
+	// lapse is the earliest expiry of an owed entry listed shorter: when
+	// the auditor looks again, to add it once it has lapsed.
+	lapse time.Time
 }
 
 // reconcileEntries brings the entries of keys (every entry, when nil) to
 // what their obligations need, under the obligations' lock:
-//   - an entry without a reference is being released: it is removed from
-//     the blocklist and from the record;
-//   - one listed never to expire is installed;
-//   - one missing, or listed to expire, is added again for good (a
-//     listed one is removed first: Ceph keeps an entry's first expiry).
-//     When it was installed, that is an incident: someone removed or
-//     replaced it out of band, and while it was missing the fenced client
-//     may have written. Reinstalling it cannot undo that.
+//   - an entry without an obligation is being released: it is removed
+//     from the blocklist and from the record;
+//   - one listed until cephLatest is installed;
+//   - one missing is added, and verified listed until cephLatest;
+//   - one listed shorter stays as it is: it is in force until it lapses,
+//     Ceph keeps its expiry on a second add, and removing it to add it
+//     anew would unfence its client meanwhile. It is added once it has
+//     lapsed (reconcileResult.lapse), and fails establish until then.
 //
-// It returns the incidents, and the entries it could not establish.
+// An installed entry found missing or shorter is an incident: someone
+// removed or replaced it out of band, and while it was missing the fenced
+// client may have written; that a reinstall cannot undo. The incident
+// stays open until an operator acknowledges it (AcknowledgeIncident).
+//
+// It returns the incidents it opened, and the entries it could not
+// establish.
 func (r *Runtime) reconcileEntries(tx *obligationTx, keys []string) (reconcileResult, error) {
 	var res reconcileResult
 	if keys == nil {
@@ -478,10 +561,10 @@ func (r *Runtime) reconcileEntries(tx *obligationTx, keys []string) (reconcileRe
 	if err != nil {
 		return res, err
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	changed, waits := false, 0
 	var touched []string
-	incident := map[string]bool{}
+	var addErr error
 	for _, key := range keys {
 		e := tx.o.Entries[key]
 		if e == nil {
@@ -499,34 +582,37 @@ func (r *Runtime) reconcileEntries(tx *obligationTx, keys []string) (reconcileRe
 			changed = true
 			continue
 		}
-		if ok && neverExpires(until, now) {
+		if ok && untilCephLatest(until) {
 			if !e.Installed {
 				e.Installed, changed = true, true
+				tx.o.reinstalled(key, now)
 			}
 			continue
 		}
 		if e.Installed {
-			in := entryIncident{At: now.UTC(), Kind: IncidentMissing}
+			kind, u := IncidentMissing, (*time.Time)(nil)
 			if ok {
-				u := until.UTC()
-				in.Kind, in.Until = IncidentShortened, &u
+				uu := until.UTC()
+				kind, u = IncidentShortened, &uu
 			}
-			e.Incidents = append(e.Incidents, in)
-			if len(e.Incidents) > incidentHistory {
-				e.Incidents = e.Incidents[len(e.Incidents)-incidentHistory:]
-			}
-			incident[key], changed = true, true
-		} else if ok {
-			r.log.Warn("a fenced client's blocklist entry was listed to expire: replacing it with one that never expires; it is not listed for one OSD map epoch",
-				"entry", key, "until", until)
+			res.incidents = append(res.incidents, tx.o.open(key, e, kind, u, now))
+			e.Installed, changed = false, true
 		}
 		if ok {
-			if err := r.cluster.removeEntry(e.Range, e.Addr); err != nil {
-				return res, err
+			// Shorter: left in force until it lapses.
+			r.log.Warn("a fence entry is listed to lapse before 2106; it stays in force, and is added until 2106 once it has lapsed: Ceph keeps a listed entry's expiry, and removing it first would unfence its client",
+				"entry", key, "until", until)
+			res.failed = append(res.failed, key)
+			if res.lapse.IsZero() || until.Before(res.lapse) {
+				res.lapse = until
 			}
+			continue
 		}
 		if err := r.cluster.addEntry(e.Range, e.Addr, r.cluster.fenceExpire); err != nil {
-			return res, err
+			// The others are still reconciled, and what was found saved.
+			addErr = errors.Join(addErr, fmt.Errorf("adding %s: %w", key, err))
+			res.failed = append(res.failed, key)
+			continue
 		}
 		touched = append(touched, key)
 		waits++
@@ -537,19 +623,16 @@ func (r *Runtime) reconcileEntries(tx *obligationTx, keys []string) (reconcileRe
 		}
 		for _, key := range touched {
 			e := tx.o.Entries[key]
-			until, ok := listed[key]
-			fixed := ok && neverExpires(until, now)
-			if fixed {
+			if until, ok := listed[key]; ok && untilCephLatest(until) {
 				e.Installed, changed = true, true
+				tx.o.reinstalled(key, now)
 			} else {
 				res.failed = append(res.failed, key)
 			}
-			if incident[key] {
-				last := &e.Incidents[len(e.Incidents)-1]
-				last.Reinstalled = fixed
-				res.incidents = append(res.incidents, incidentOf(key, e, *last))
-			}
 		}
+	}
+	for i := range res.incidents {
+		res.incidents[i].Reinstalled = tx.o.Entries[res.incidents[i].Entry].Installed
 	}
 	if changed {
 		if err := tx.save(); err != nil {
@@ -559,98 +642,201 @@ func (r *Runtime) reconcileEntries(tx *obligationTx, keys []string) (reconcileRe
 	if err := r.cluster.blocklisted(waits); err != nil {
 		return res, err
 	}
-	for _, e := range tx.o.Entries {
-		res.entries++
-		res.obligations += len(e.Refs)
+	return res, addErr
+}
+
+// open records a new incident on entry key, and returns it.
+func (o *obligations) open(key string, e *fenceEntry, kind string, until *time.Time, now time.Time) FenceIncident {
+	in := &incidentRecord{ID: newRecordID("incident-", o.Seq), Entry: key, Kind: kind, At: now, Until: until}
+	pools, vols := map[string]bool{}, map[string]bool{}
+	for id, ref := range e.Refs {
+		in.Obligations = append(in.Obligations, id)
+		pools[ref.Pool], vols[ref.Volume] = true, true
 	}
-	return res, nil
+	slices.Sort(in.Obligations)
+	in.Pools, in.Volumes = slices.Sorted(maps.Keys(pools)), slices.Sorted(maps.Keys(vols))
+	o.Incidents = append(o.Incidents, in)
+	o.trimIncidents()
+	return in.public()
+}
+
+// reinstalled marks the open incidents of entry key reinstalled.
+func (o *obligations) reinstalled(key string, now time.Time) {
+	for _, in := range o.Incidents {
+		if in.Entry == key && in.Acknowledged == nil && in.Reinstalled == nil {
+			in.Reinstalled = &now
+		}
+	}
+}
+
+// trimIncidents keeps every open incident and the last
+// closedIncidentHistory acknowledged ones.
+func (o *obligations) trimIncidents() {
+	closed := 0
+	for _, in := range o.Incidents {
+		if in.Acknowledged != nil {
+			closed++
+		}
+	}
+	if closed <= closedIncidentHistory {
+		return
+	}
+	drop := closed - closedIncidentHistory
+	o.Incidents = slices.DeleteFunc(o.Incidents, func(in *incidentRecord) bool {
+		if in.Acknowledged != nil && drop > 0 {
+			drop--
+			return true
+		}
+		return false
+	})
 }
 
 // The kinds of FenceIncident.
 const (
 	// IncidentMissing: the entry was not on the OSD blocklist.
 	IncidentMissing = "missing"
-	// IncidentShortened: the entry was listed to expire: someone removed
-	// it and added it again for a while.
+	// IncidentShortened: the entry was listed to lapse before 2106:
+	// someone removed it and added it again for a while.
 	IncidentShortened = "shortened"
 )
 
 // FenceIncident is a data-integrity incident: an OSD blocklist entry
 // whose fence obligation stands was missing or shortened, so the fenced
-// clients it cut off may have written while it was not in force.
+// clients it cut off may have written while it was not in force. It stays
+// open, and FenceIntegrityHealthy False, until an operator acknowledges it
+// (AcknowledgeIncident), which needs the entry listed until 2106 again.
 type FenceIncident struct {
+	// ID is the incident's, to acknowledge it by.
+	ID string
 	// Entry is the entry as the provider keys it: "addr ip:port/nonce" or
 	// "range ip/bits".
 	Entry string
 	Kind  string
+	At    time.Time
 	// Until is a shortened entry's expiry.
 	Until *time.Time
-	// Obligations are the entry's obligations (volume/holder); Volumes
-	// their volumes.
+	// Obligations are the entry's obligations (ids); Pools and Volumes
+	// theirs.
 	Obligations []string
+	Pools       []string
 	Volumes     []string
-	// Reinstalled: the entry is listed again, never to expire.
+	// Reinstalled: the entry is listed until 2106 again.
 	Reinstalled bool
+	// Acknowledged: an operator closed it.
+	Acknowledged bool
+}
+
+func (in *incidentRecord) public() FenceIncident {
+	return FenceIncident{ID: in.ID, Entry: in.Entry, Kind: in.Kind, At: in.At, Until: in.Until,
+		Obligations: in.Obligations, Pools: in.Pools, Volumes: in.Volumes,
+		Reinstalled: in.Reinstalled != nil, Acknowledged: in.Acknowledged != nil}
 }
 
 // Message says what happened and what it does not prove.
 func (i FenceIncident) Message() string {
 	what := "was missing from the OSD blocklist"
 	if i.Kind == IncidentShortened {
-		what = fmt.Sprintf("was listed to expire at %s", i.Until.Format(time.RFC3339))
+		what = fmt.Sprintf("was listed to lapse at %s, before 2106", i.Until.Format(time.RFC3339))
 	}
-	done := "it was reinstalled, never to expire"
-	if !i.Reinstalled {
-		done = "it could NOT be reinstalled"
+	done := "it was reinstalled, listed until 2106 again"
+	switch {
+	case i.Kind == IncidentShortened && !i.Reinstalled:
+		done = "it stays in force until it lapses, and is added until 2106 then (removing it first would unfence its client)"
+	case !i.Reinstalled:
+		done = "it could NOT be reinstalled yet"
 	}
-	return fmt.Sprintf("data-integrity incident: the fence entry %s of %s %s; %s. A fenced client may have written to volume(s) %s while the entry was not in force, and reinstalling it cannot prove that it did not: check their data before trusting it",
-		i.Entry, strings.Join(i.Obligations, ", "), what, done, strings.Join(i.Volumes, ", "))
-}
-
-func incidentOf(key string, e *fenceEntry, in entryIncident) FenceIncident {
-	i := FenceIncident{Entry: key, Kind: in.Kind, Until: in.Until, Reinstalled: in.Reinstalled}
-	vols := map[string]bool{}
-	for id, ref := range e.Refs {
-		i.Obligations = append(i.Obligations, id)
-		vols[ref.Volume] = true
-	}
-	slices.Sort(i.Obligations)
-	i.Volumes = slices.Sorted(maps.Keys(vols))
-	return i
+	return fmt.Sprintf("data-integrity incident %s: the fence entry %s of obligation(s) %s %s; %s. A fenced client may have written to volume(s) %s of pool(s) %s while the entry was not in force, and reinstalling it cannot prove that it did not: check their data, then acknowledge the incident",
+		i.ID, i.Entry, strings.Join(i.Obligations, ", "), what, done, strings.Join(i.Volumes, ", "), strings.Join(i.Pools, ", "))
 }
 
 // report logs each incident as an error, and hands it to
 // Config.FenceIncident.
 func (r *Runtime) report(incidents []FenceIncident) {
 	for _, i := range incidents {
-		r.log.Error(i.Message(), "entry", i.Entry, "kind", i.Kind, "obligations", i.Obligations, "volumes", i.Volumes, "reinstalled", i.Reinstalled)
+		r.log.Error(i.Message(), "incident", i.ID, "entry", i.Entry, "kind", i.Kind, "obligations", i.Obligations, "pools", i.Pools, "volumes", i.Volumes, "reinstalled", i.Reinstalled)
 		if r.cfg.FenceIncident != nil {
 			r.cfg.FenceIncident(i)
 		}
 	}
 }
 
+// FenceIntegrity is the condition FenceIntegrityHealthy of a pool: False,
+// reason FenceIncident, while an incident that touches one of the pool's
+// obligations is open.
+type FenceIntegrity struct {
+	Healthy bool
+	// Reason is FenceIncident when not Healthy, else NoOpenIncident.
+	Reason  string
+	Message string
+	// Open are the open incidents.
+	Open []FenceIncident
+}
+
+// The reasons of FenceIntegrity.
+const (
+	ReasonFenceIncident  = "FenceIncident"
+	ReasonNoOpenIncident = "NoOpenIncident"
+)
+
+// integrityOf is pool's FenceIntegrity in o; every pool's for "".
+func integrityOf(o *obligations, pool string) FenceIntegrity {
+	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident"}
+	var ids []string
+	for _, in := range o.Incidents {
+		if in.Acknowledged == nil && (pool == "" || slices.Contains(in.Pools, pool)) {
+			fi.Open = append(fi.Open, in.public())
+			ids = append(ids, in.ID)
+		}
+	}
+	if len(fi.Open) > 0 {
+		fi.Healthy, fi.Reason = false, ReasonFenceIncident
+		fi.Message = fmt.Sprintf("%d open fence incident(s) (%s): a fenced client may have written while its entry was not in force; check the volumes' data, then acknowledge each once its entry is listed until 2106 again (fence acknowledge)",
+			len(ids), strings.Join(ids, ", "))
+	}
+	return fi
+}
+
 // AuditFences checks every fence obligation's entry against the OSD
-// blocklist, reinstalls each that is missing or would expire, and returns
-// the incidents (also reported: report). It finishes interrupted
-// releases.
+// blocklist, reinstalls each that is missing, and returns the incidents
+// it opened (also reported: report). It finishes interrupted releases.
 func (r *Runtime) AuditFences(ctx context.Context) ([]FenceIncident, error) {
+	res, _, err := r.audit(ctx)
+	return res.incidents, err
+}
+
+// audit is AuditFences, with the pass's result and the pool's integrity.
+func (r *Runtime) audit(ctx context.Context) (reconcileResult, FenceIntegrity, error) {
 	var res reconcileResult
+	var fi FenceIntegrity
 	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
 		var err error
 		res, err = r.reconcileEntries(tx, nil)
+		fi = integrityOf(tx.o, r.cfg.Pool)
 		return err
 	})
 	r.report(res.incidents)
 	if err == nil && len(res.failed) > 0 {
 		err = fmt.Errorf("%w: %s", errNotEstablished, strings.Join(res.failed, ", "))
 	}
-	return res.incidents, err
+	return res, fi, err
+}
+
+// FenceIntegrity returns the pool's FenceIntegrityHealthy condition, from
+// the record.
+func (r *Runtime) FenceIntegrity(ctx context.Context) (FenceIntegrity, error) {
+	var fi FenceIntegrity
+	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
+		fi = integrityOf(tx.o, r.cfg.Pool)
+		return nil
+	})
+	return fi, err
 }
 
 // auditor audits the fences every Config.FenceAuditInterval until
 // stopped, the first time at once: a restarted provider re-establishes
-// its obligations before anything else may have removed them for long.
+// the obligations before anything else may have removed them for long.
+// It looks again sooner when an owed entry listed shorter lapses, to add
+// it at once.
 type auditor struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -663,19 +849,27 @@ func (r *Runtime) startAuditor() *auditor {
 		return a
 	}
 	a.wg.Go(func() {
-		t := time.NewTicker(r.cfg.FenceAuditInterval)
-		defer t.Stop()
 		for first := true; ; first = false {
-			if _, err := r.AuditFences(ctx); err != nil {
+			wait := r.cfg.FenceAuditInterval
+			res, fi, err := r.audit(ctx)
+			if err != nil && !errors.Is(err, errNotEstablished) {
 				r.recoverFrom(err)
 				r.log.Error("auditing the fence obligations", "error", err)
-			} else if first {
-				r.logObligations(ctx)
+			} else {
+				if first {
+					r.logObligations(ctx)
+				}
+				if r.cfg.FenceIntegrity != nil {
+					r.cfg.FenceIntegrity(fi)
+				}
+			}
+			if !res.lapse.IsZero() {
+				wait = min(wait, max(time.Until(res.lapse)+minLapseWait, minLapseWait))
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-t.C:
+			case <-time.After(wait):
 			}
 		}
 	})
@@ -689,15 +883,13 @@ func (a *auditor) stop() {
 
 // logObligations logs how many fence obligations stand, at startup.
 func (r *Runtime) logObligations(ctx context.Context) {
-	obs, err := r.FenceObligations(ctx)
+	obs, _, err := r.FenceObligations(ctx)
 	if err != nil {
 		return
 	}
 	entries := map[string]bool{}
 	for _, o := range obs {
-		for _, e := range o.Entries {
-			entries[e] = true
-		}
+		entries[o.Entry] = true
 	}
 	r.log.Info("fence obligations re-established", "obligations", len(obs), "entries", len(entries))
 }

@@ -63,7 +63,7 @@ func start(ctx context.Context, c *config) int {
 		return 1
 	}
 	c.ceph.Log = slog.New(logr.ToSlogHandler(ctrl.Log.WithName("rbdruntime")))
-	if c.ceph.FenceIncident, err = incidentReporter(ctx, opts.Config, c.options.Pool); err != nil {
+	if c.ceph.FenceIncident, c.ceph.FenceIntegrity, err = incidentReporter(ctx, opts.Config, c.options.Pool); err != nil {
 		log.Error(err, "recording events in central")
 		return 1
 	}

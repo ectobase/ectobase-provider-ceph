@@ -459,7 +459,8 @@ const fencedClientWait = 45 * time.Second
 // expired, after a reconnection (its OSD marked down and back up), nor
 // after the provider was stopped for that time and restarted. An entry
 // removed out of band is a data-integrity incident, reported and
-// reinstalled. The release on evidence (the device unmapped) removes it.
+// reinstalled, and open until acknowledged. The release on evidence (the
+// device unmapped) removes it.
 func TestKrbdFencedClientStaysCutOff(t *testing.T) {
 	requireKrbd(t)
 	// Each run marks osd.0 down twice (reconnect); past
@@ -588,6 +589,25 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	}
 	reconnect(t)
 	noWrite("after the incident's reinstall", 5<<20)
+	// The incident stays open, FenceIntegrityHealthy False, after the
+	// reinstall, until an operator acknowledges it.
+	fi, err := rt2.FenceIntegrity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Healthy || len(fi.Open) == 0 {
+		t.Fatalf("FenceIntegrity after the reinstall %+v, want False", fi)
+	}
+	var open []string
+	for _, i := range fi.Open {
+		open = append(open, i.ID)
+	}
+	if _, err := rt2.AcknowledgeIncident(ctx, open, "data checked by the test"); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err = rt2.FenceIntegrity(ctx); err != nil || !fi.Healthy {
+		t.Fatalf("FenceIntegrity after the acknowledgement %+v, %v; want True", fi, err)
+	}
 
 	// The release on evidence: the device unmapped, the user gone. A
 	// write still waiting holds the device: the unmap is forced, which
@@ -610,7 +630,17 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	if _, err := n.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt2.ReleaseFence(ctx, rbdruntime.FenceRelease{Volume: vol, Evidence: rbdruntime.EvidenceUnmapped, Note: "unmapped by the test"}); err != nil {
+	obs, seq, err := rt2.FenceObligations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, o := range obs {
+		if o.Volume == vol {
+			ids = append(ids, o.ID)
+		}
+	}
+	if _, err := rt2.ReleaseFence(ctx, rbdruntime.FenceRelease{Obligations: ids, AsOf: seq, Evidence: rbdruntime.EvidenceUnmapped, Note: "unmapped by the test"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := listed(t)[addr]; ok {

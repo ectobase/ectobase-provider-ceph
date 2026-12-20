@@ -232,9 +232,9 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// Users that outlived their Unpublish (spec §3: "deletes leftover
 		// per-attachment users"), before the purge: no key then reaches
 		// the namespace. A session one of them still has is a client
-		// that may write: it is fenced for good (a fence obligation).
+		// that may write: it is fenced until 2106 (a fence obligation).
 		if rec != nil {
-			b := r.newFenceBatch(ctx, id, "DeleteVolume")
+			b := r.newFenceBatch(ctx, id, "DeleteVolume", 0)
 			for att := range rec.Attachments {
 				if _, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att))); err != nil {
 					return err

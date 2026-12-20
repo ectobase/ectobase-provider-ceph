@@ -20,16 +20,16 @@ import (
 // fenceHosts cuts off every Ceph client at a lost host's addresses (the
 // FenceRequest's host_addresses: core sets them only for the reasons
 // HostLost and PoolLost): each address becomes an OSD blocklist range of
-// that one IP (a /32 or /128), a fence obligation of batch b, never to
-// expire. That catches a client Fence cannot see by its entity: one of the
+// that one IP (a /32 or /128), a fence obligation of batch b, until 2106.
+// That catches a client Fence cannot see by its entity: one of the
 // host that had no monitor session, watch or lock at the Fence, but whose
 // tickets still work once it is back (spec §10).
 //
 // An address hostRanges refuses (a range wider than one address, the
 // provider host's or a Ceph daemon's, one outside Config.StorageCIDRs) is
 // logged as an error, and the others are still blocklisted. A repeated
-// Fence records the obligation again (once per volume and address) and
-// adds the range again. Unfence removes none: the host is lost, and only
+// Fence records its obligation once (per volume, reason, up_to and
+// address) and adds the range again, which leaves a listed one as it is. Unfence removes none: the host is lost, and only
 // an operator's release on evidence (ReleaseFence) removes them. Several
 // volumes' Fences share one range: each is an obligation of its own, and
 // the range goes with the last. It returns the ranges it blocklisted.

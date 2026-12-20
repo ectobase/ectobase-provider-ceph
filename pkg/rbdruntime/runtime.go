@@ -61,6 +61,12 @@ func New(cfg Config) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The cluster's fence record: a provider configured with another
+	// home than the one claimed refuses to start (home.go).
+	if err := c.claimHome(cfg.FenceRecordPool); err != nil {
+		c.close()
+		return nil, err
+	}
 	r := &Runtime{
 		cfg:     cfg,
 		cluster: c,

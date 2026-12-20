@@ -127,23 +127,29 @@ watches nor locks the image) is invisible to them, and keeps its open OSD
 connections and its tickets; `--fence-blocklists-hosts` blocklists the
 whole IP of every fenced client (never the provider host's or a Ceph
 daemon's) for every reason, or fence at the network.
-**Fence entries never expire.** A krbd client has no blocklist latch: once
-its entry expires or is removed, a fenced krbd client writes again, even
-after its user was deleted and while another client holds the image's
+**Fence entries last until 2106.** A krbd client has no blocklist latch:
+once its entry expires or is removed, a fenced krbd client writes again,
+even after its user was deleted and while another client holds the image's
 lock. So every entry Fence adds (and Unpublish or DeleteVolume, for a
-client still connected) is a fence obligation, recorded in the pool before
-it is added, added until 2106 (the latest time Ceph represents) and
-checked listed so before Fence answers; a Fence that cannot do so fails.
-Only an operator removes one, by releasing its obligation on evidence that
+client still connected) is a fence obligation with an immutable id,
+recorded before it is added in the Ceph cluster's one fence record (shared
+by every VolumePool's provider on the cluster, as the blocklist is), added
+until 2106-02-07T06:28:15Z (the latest expiry Ceph represents) and checked
+listed so before Fence answers; a Fence that cannot do so fails. The
+provider never removes an entry an obligation needs, not even to lengthen
+a shorter one (that would unfence its client for an OSD map epoch). Only an
+operator removes one, by releasing its obligations by id on evidence that
 the client can no longer write (the device unmapped, the host rebooted or
-fenced physically): `ectobase-ceph-volumeprovider fence release`. Unfence,
-Unpublish, DeleteVolume, a restart, a deleted user or Host and time release
-nothing. The provider checks every obligation's entry at startup and every
-minute: one removed out of band (which nothing can prevent, only
-detect) is a data-integrity incident (logged, a
-`FenceEntryLost` event, a metric), reinstalled, and the volumes it names
-must be checked, as a fenced client may have written meanwhile. A returned
-lost host stays blocklisted until released
+fenced physically): `ectobase-ceph-volumeprovider fence release`, refused
+when the entry gained a newer obligation since the operator listed it.
+Unfence, Unpublish, DeleteVolume, a restart, a deleted user or Host and
+time release nothing. The provider checks every obligation's entry at
+startup and every minute: one removed or shortened out of band (which
+nothing can prevent, only detect) is a data-integrity incident (logged, a
+`FenceEntryLost` event, a metric), reinstalled, and open, with the pool's
+`FenceIntegrityHealthy` False, until an operator acknowledges it after
+checking the volumes it names, as a fenced client may have written
+meanwhile. A returned lost host stays blocklisted until released
 ([docs/operations.md](docs/operations.md), *Fence obligations*,
 *Releasing a fence*). An import's `qemu-img` (librbd, which latches) is
 blocklisted for the OSDs' `ms_connection_idle_timeout` plus twice the

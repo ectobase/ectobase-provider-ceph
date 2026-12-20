@@ -50,6 +50,7 @@ volumeprovider:
     ceph-pool: ""
     ceph-user: admin
     fence-blocklists-hosts: false
+    fence-record-pool: ""
     fence-session-grace: 10s
     import-min-throughput: 1048576
     import-retry-backoff: 30s

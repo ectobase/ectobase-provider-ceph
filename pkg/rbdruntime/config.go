@@ -91,7 +91,7 @@ type Config struct {
 	// auth_service_ticket_ttl, plus 30 min. That bound serves qemu-img
 	// only: the provider kills it when the import ends, and it is a librbd
 	// client, which stays cut off once it learned it is blocklisted. An attachment's client is krbd, which does
-	// not: Fence, Unpublish and DeleteVolume blocklist it for good (fence
+	// not: Fence, Unpublish and DeleteVolume blocklist it until 2106 (fence
 	// obligations, obligations.go). Raise it for options set outside the
 	// configuration database (a daemon's ceph.conf). Default
 	// DefaultBlocklistDuration.
@@ -161,14 +161,24 @@ type Config struct {
 	// the monitors' type.
 	AttachmentKeyType string
 	// FenceAuditInterval is how often every fence obligation's blocklist
-	// entry is checked, and reinstalled if it is missing or would expire
-	// (a data-integrity incident: FenceIncident); the first check runs at
-	// startup. Negative: none, not even at startup (tests only). Default
+	// entry is checked, and added again if it is missing (a data-integrity
+	// incident when it was installed: FenceIncident); the first check runs
+	// at startup, and an owed entry listed to lapse is looked at again as
+	// it lapses. Negative: none, not even at startup (tests only). Default
 	// DefaultFenceAuditInterval.
 	FenceAuditInterval time.Duration
-	// FenceIncident, when set, receives every incident the checks find,
+	// FenceIncident, when set, receives every incident the checks open,
 	// besides the log (an error).
 	FenceIncident func(FenceIncident)
+	// FenceIntegrity, when set, receives the pool's FenceIntegrityHealthy
+	// condition after every audit: False while an incident that touches
+	// one of the pool's obligations is open (not acknowledged).
+	FenceIntegrity func(FenceIntegrity)
+	// FenceRecordPool is the RADOS pool of the cluster's one fence record,
+	// shared by every VolumePool's provider of the cluster (home.go): the
+	// first provider claims it, and a provider configured with another
+	// refuses to start. Default Pool.
+	FenceRecordPool string
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration
 	// Log receives import and fence events. Default slog.Default().
@@ -237,6 +247,9 @@ func (c *Config) complete() error {
 	}
 	if c.FenceAuditInterval == 0 {
 		c.FenceAuditInterval = DefaultFenceAuditInterval
+	}
+	if c.FenceRecordPool == "" {
+		c.FenceRecordPool = c.Pool
 	}
 	if c.MaxConcurrentImports <= 0 {
 		c.MaxConcurrentImports = DefaultMaxConcurrentImports

@@ -25,33 +25,72 @@ import (
 // (--metrics-bind-address).
 var fenceIncidents = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "ectobase_ceph_fence_incidents_total",
-	Help: "Data-integrity incidents: an OSD blocklist entry of a standing fence obligation was found missing or shortened, so a fenced client may have written. By kind (missing, shortened) and whether it was reinstalled.",
+	Help: "Data-integrity incidents opened: an OSD blocklist entry of a standing fence obligation was found missing or shortened, so a fenced client may have written. By kind (missing, shortened) and whether it was listed until 2106 again when found.",
 }, []string{"kind", "reinstalled"})
 
-func init() { ctrlmetrics.Registry.MustRegister(fenceIncidents) }
+// fenceIntegrityHealthy is the pool's FenceIntegrityHealthy condition, 1
+// or 0, after every audit; fenceOpenIncidents the open incidents behind
+// it.
+var (
+	fenceIntegrityHealthy = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "ectobase_ceph_fence_integrity_healthy",
+		Help: "1 while no fence incident touching the pool's obligations is open; 0 until an operator acknowledges every one (fence acknowledge), which needs its entry listed until 2106 again.",
+	})
+	fenceOpenIncidents = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "ectobase_ceph_fence_open_incidents",
+		Help: "Open fence incidents touching the pool's obligations.",
+	})
+)
 
-// incidentEventReason is the reason of an incident's event.
-const incidentEventReason = "FenceEntryLost"
+func init() {
+	ctrlmetrics.Registry.MustRegister(fenceIncidents, fenceIntegrityHealthy, fenceOpenIncidents)
+	fenceIntegrityHealthy.Set(1)
+}
 
-// incidentReporter returns what reports a fence incident: the metric, and
-// a Warning event in central about the pool's VolumePool (in the default
-// namespace, as the VolumePool is cluster-scoped). The events stop with
-// ctx.
-func incidentReporter(ctx context.Context, cfg *rest.Config, pool string) (func(rbdruntime.FenceIncident), error) {
+// The reasons of the events.
+const (
+	// incidentEventReason: an audit opened an incident.
+	incidentEventReason = "FenceEntryLost"
+	// integrityEventReason: FenceIntegrityHealthy is False, after an
+	// audit; repeated while it stays so.
+	integrityEventReason = "FenceIntegrityUnhealthy"
+)
+
+// incidentReporter returns what reports fence incidents and the pool's
+// FenceIntegrityHealthy condition: the metrics, and Warning events in
+// central about the pool's VolumePool (in the default namespace, as the
+// VolumePool is cluster-scoped). The condition is the record's (in Ceph),
+// durable and shared by the cluster's providers: an event repeats it
+// after each audit while it is False. The events stop with ctx.
+func incidentReporter(ctx context.Context, cfg *rest.Config, pool string) (func(rbdruntime.FenceIncident), func(rbdruntime.FenceIntegrity), error) {
 	cs, err := kubernetes.NewForConfig(cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	b := events.NewBroadcaster(&events.EventSinkImpl{Interface: cs.EventsV1()})
 	if err := b.StartRecordingToSinkWithContext(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rec := b.NewRecorder(scheme.Scheme, "ectobase-ceph-volumeprovider")
 	ref := &corev1.ObjectReference{APIVersion: storagev1alpha1.SchemeGroupVersion.String(), Kind: "VolumePool", Name: pool}
 	return func(i rbdruntime.FenceIncident) {
-		countIncident(i)
-		rec.Eventf(ref, nil, corev1.EventTypeWarning, incidentEventReason, "AuditFence", "%s", eventNote(i.Message()))
-	}, nil
+			countIncident(i)
+			rec.Eventf(ref, nil, corev1.EventTypeWarning, incidentEventReason, "AuditFence", "%s", eventNote(i.Message()))
+		}, func(fi rbdruntime.FenceIntegrity) {
+			setIntegrity(fi)
+			if !fi.Healthy {
+				rec.Eventf(ref, nil, corev1.EventTypeWarning, integrityEventReason, "AuditFence", "%s", eventNote("FenceIntegrityHealthy=False ("+fi.Reason+"): "+fi.Message))
+			}
+		}, nil
+}
+
+func setIntegrity(fi rbdruntime.FenceIntegrity) {
+	if fi.Healthy {
+		fenceIntegrityHealthy.Set(1)
+	} else {
+		fenceIntegrityHealthy.Set(0)
+	}
+	fenceOpenIncidents.Set(float64(len(fi.Open)))
 }
 
 func countIncident(i rbdruntime.FenceIncident) {

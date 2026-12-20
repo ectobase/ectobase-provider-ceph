@@ -286,7 +286,7 @@ func (s *store) withRecordLock(ctx context.Context, id string, fn func(*locked) 
 	if l.rec, l.ver, err = readRecord(sys.IOContext, oid); err != nil {
 		return err
 	}
-	stop, err := s.keepRenewing(l, cookie, duration)
+	stop, err := s.keepRenewing(l, cookie, duration, func() (*ioContext, error) { return s.c.ioctx(systemNamespace) })
 	if err != nil {
 		return err
 	}
@@ -294,10 +294,10 @@ func (s *store) withRecordLock(ctx context.Context, id string, fn func(*locked) 
 	return fn(l)
 }
 
-// keepRenewing renews l's lock every third of its duration, on its own I/O
-// context, until stop.
-func (s *store) keepRenewing(l *locked, cookie string, duration time.Duration) (stop func(), err error) {
-	ioctx, err := s.c.ioctx(systemNamespace)
+// keepRenewing renews l's lock every third of its duration, on an I/O
+// context of its own (open), until stop.
+func (s *store) keepRenewing(l *locked, cookie string, duration time.Duration, open func() (*ioContext, error)) (stop func(), err error) {
+	ioctx, err := open()
 	if err != nil {
 		return nil, err
 	}
