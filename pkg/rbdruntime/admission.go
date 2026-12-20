@@ -23,7 +23,10 @@ import (
 //   - every entry an obligation of the pool (or of any pool) owes is
 //     listed until 2106 (reconcileEntries, which adds a missing one and
 //     opens its incident);
-//   - no incident that touches the pool is open.
+//   - no incident that touches the pool is open;
+//   - no incident restricts the volume: one that implicates it and that
+//     no operator resolved for it (volumeintegrity.go), even once its
+//     fence part was acknowledged.
 //
 // The auditor, every Fence and every operator verb record incidents only
 // under that lock. Holding it from the check to the end of the grant
@@ -52,8 +55,17 @@ func (r *Runtime) grantUnderFenceIntegrity(ctx context.Context, verb, volume str
 		if res, err = r.reconcileEntries(tx, nil); err != nil {
 			return fmt.Errorf("%w: %s of volume %s: verifying the pool's fence obligations: %w", errAccessRefused, verb, volume, err)
 		}
+		if err := r.enumerate(tx); err != nil {
+			return fmt.Errorf("%w: %s of volume %s: %w", errAccessRefused, verb, volume, err)
+		}
 		if err := admissible(tx.o, res, r.cfg.Pool); err != nil {
 			return fmt.Errorf("%w: %s of volume %s: %w", errAccessRefused, verb, volume, err)
+		}
+		// The volume's own restriction, independent of the pool's
+		// integrity: a fence acknowledgement restores the pool's, never
+		// the volume's (volumeintegrity.go).
+		if err := volumeAdmissible(tx.o, r.cfg.Pool, volume); err != nil {
+			return fmt.Errorf("%s of volume %s: %w", verb, volume, err)
 		}
 		if r.granting != nil {
 			r.granting()

@@ -460,7 +460,8 @@ const fencedClientWait = 45 * time.Second
 // expired, after a reconnection (its OSD marked down and back up), nor
 // after the provider was stopped for that time and restarted. An entry
 // removed out of band is a data-integrity incident, reported and
-// reinstalled, and open until acknowledged. The release on evidence (the
+// reinstalled, and open until acknowledged; its volume refused new access
+// until resolved, after that. The release on evidence (the
 // device unmapped) removes it.
 func TestKrbdFencedClientStaysCutOff(t *testing.T) {
 	requireKrbd(t)
@@ -617,8 +618,22 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	if fi, err = rt2.FenceIntegrity(ctx); err != nil || !fi.Healthy {
 		t.Fatalf("FenceIntegrity after the acknowledgement %+v, %v; want True", fi, err)
 	}
+	// The fence acknowledgement restores the exclusion, not the volume's
+	// data: the volume stays refused new access until it is resolved.
+	if _, err := rt2.Publish(ctx, nextReq); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), rbdruntime.ReasonVolumeIntegrityUnresolved) {
+		t.Fatalf("a new writer's Publish after the fence acknowledgement: %v, want it refused (%s)", err, rbdruntime.ReasonVolumeIntegrityUnresolved)
+	}
+	vi, err := rt2.VolumeIntegrity(ctx, vol)
+	if err != nil || vi.Healthy || len(vi.Incidents) == 0 {
+		t.Fatalf("VolumeIntegrity after the fence acknowledgement %+v, %v; want False", vi, err)
+	}
+	for _, id := range vi.Incidents {
+		if _, err := rt2.ResolveVolumeIntegrity(ctx, rbdruntime.VolumeResolve{Incident: id, Volumes: []string{vol}, By: "the test", Note: "data checked by the test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if _, err := rt2.Publish(ctx, nextReq); err != nil {
-		t.Fatalf("the new writer's Publish after the acknowledgement: %v", err)
+		t.Fatalf("the new writer's Publish after the acknowledgement and the volume's resolution: %v", err)
 	}
 	if _, err := rt2.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: next, VolumeId: vol}); err != nil {
 		t.Fatal(err)

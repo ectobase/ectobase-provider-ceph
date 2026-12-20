@@ -37,11 +37,17 @@ func run(args []string) int {
 	if len(args) > 0 && args[0] == "fence" {
 		return runFence(args[1:], os.Stdout, os.Stderr)
 	}
+	// volume integrity|resolve-integrity: an operator's volume integrity
+	// resolutions of fence incidents.
+	if len(args) > 0 && args[0] == "volume" {
+		return runVolume(args[1:], os.Stdout, os.Stderr)
+	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider volume integrity|resolve-integrity ... (volume --help)")
 		return 0
 	}
 	if err != nil {

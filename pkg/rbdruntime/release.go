@@ -287,13 +287,15 @@ func (r *Runtime) FenceIncidents(ctx context.Context) ([]FenceIncident, error) {
 // errAcknowledge: an acknowledgement that the record does not support.
 var errAcknowledge = errors.New("refusing the acknowledgement")
 
-// AcknowledgeIncident closes open incidents, by id, with the operator's
-// note (what was checked about the volumes' data, and by whom). The
-// fence must be whole again first: it reconciles each incident's entry,
-// and refuses (errAcknowledge) while one that an obligation still needs
-// is not listed until 2106, so FenceIntegrityHealthy turns True only on
-// an acknowledgement and a verified reinstall together. It returns the
-// incidents closed.
+// AcknowledgeIncident acknowledges the fence part of open incidents, by
+// id, with the operator's note (how the exclusion was verified restored,
+// and by whom). The fence must be whole again first: it reconciles each
+// incident's entry, and refuses (errAcknowledge) while one that an
+// obligation still needs is not listed until 2106, so
+// FenceIntegrityHealthy turns True only on an acknowledgement and a
+// verified reinstall together. It resolves no volume: each volume an
+// incident implicates stays restricted until an operator resolves it
+// (ResolveVolumeIntegrity). It returns the incidents acknowledged.
 func (r *Runtime) AcknowledgeIncident(ctx context.Context, ids []string, note string) ([]FenceIncident, error) {
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("%w: name the incidents, by id", errAcknowledge)
@@ -417,4 +419,16 @@ func (a *Admin) FenceIntegrity(ctx context.Context) (FenceIntegrity, error) {
 // ReestablishRecord: see Runtime.ReestablishRecord.
 func (a *Admin) ReestablishRecord(ctx context.Context, note string) (Reestablished, error) {
 	return a.r.ReestablishRecord(ctx, note)
+}
+
+// ResolveVolumeIntegrity: see Runtime.ResolveVolumeIntegrity. The volumes
+// of an incident on every volume are those of a's pool's enumeration, and
+// of the other pools' providers' once they looked.
+func (a *Admin) ResolveVolumeIntegrity(ctx context.Context, res VolumeResolve) ([]VolumeResolution, error) {
+	return a.r.ResolveVolumeIntegrity(ctx, res)
+}
+
+// VolumeRestrictions: see Runtime.VolumeRestrictions.
+func (a *Admin) VolumeRestrictions(ctx context.Context) ([]VolumeRestriction, error) {
+	return a.r.VolumeRestrictions(ctx)
 }

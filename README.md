@@ -147,8 +147,11 @@ time release nothing. The provider checks every obligation's entry at
 startup and every minute: one removed or shortened out of band (which
 nothing can prevent, only detect) is a data-integrity incident (logged, a
 `FenceEntryLost` event, a metric), reinstalled, and open, with the pool's
-`FenceIntegrityHealthy` False, until an operator acknowledges it after
-checking the volumes it names, as a fenced client may have written
+`FenceIntegrityHealthy` False, until an operator acknowledges its fence
+once the exclusion is restored. That acknowledgement resolves no volume:
+each volume the incident implicates stays refused new access until an
+operator has checked its data and resolved it for that incident
+(`volume resolve-integrity`), as a fenced client may have written
 meanwhile. A returned lost host stays blocklisted until released
 ([docs/operations.md](docs/operations.md), *Fence obligations*,
 *Releasing a fence*). An import's `qemu-img` (librbd, which latches) is

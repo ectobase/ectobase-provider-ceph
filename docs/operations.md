@@ -585,19 +585,61 @@ pool's **`FenceIntegrityHealthy` condition is `False`, reason
 (`ectobase_ceph_fence_open_incidents` counts them), a `Warning` event with
 reason `FenceIntegrityUnhealthy` repeats after every audit, and `fence
 incidents` shows it (exit status 3). It does not change the pool's
-`Ready`: the reinstalled fence holds again. It clears only when an operator
-acknowledges every open incident, by id, and an acknowledgement is refused
-until the incident's entry is verified listed until 2106 again (unless no
-obligation needs it any more):
+`Ready`: the reinstalled fence holds again.
 
-1. stop the workloads of the volumes the incident names (`fence
-   incidents`), find out who removed the entry and when;
-2. check their data (file system check, application checks, or restore)
-   before trusting it;
-3. `fence acknowledge --incident=<id> --note='<what was checked, by
-   whom>'`.
+**An incident has two parts, closed by two separate acts**, both naming
+its id:
+- the **fence acknowledgement** (`fence acknowledge`) confirms the
+  exclusion is restored. It is refused until the incident's entry is
+  verified listed until 2106 again (unless no obligation needs it any
+  more). It closes the incident's fence part: the pool's
+  `FenceIntegrityHealthy` turns `True` once every incident touching the
+  pool is acknowledged;
+- the **volume integrity resolution** (`volume resolve-integrity`), per
+  volume, confirms that the volume's data was investigated and accepted.
+  It is refused until the incident's fence is acknowledged (exclusion
+  first, then the data), and for a volume the incident does not
+  implicate.
 
-Alert on the gauge. An entry found not yet listed until 2106 since its
+**A fence acknowledgement never resolves a volume.** Every volume an
+incident implicates stays **restricted** until it is resolved for that
+incident: a `Publish` that would make a new attachment's user, and a
+`Promote`, of the volume are refused with the non-transient
+`UNSUPPORTED` and the reason `VolumeIntegrityUnresolved` in the message, on
+every host, whatever the pool's `FenceIntegrityHealthy` says. The pool's
+other volumes stay usable once the fence part is acknowledged; the
+volume's running workload, `Unpublish`, `DeleteVolume`, `Fence` and the
+operator's verbs stay available. The restriction is in the record (shared
+by the cluster's providers, it survives restarts), and the gauge
+`ectobase_ceph_volume_integrity_unresolved` counts the restricted volumes;
+it is not lowered by an acknowledgement.
+
+Which volumes an incident implicates:
+
+| Incident | Implicates |
+|---|---|
+| `missing`, `shortened` | the volumes of the entry's obligations when it was found (`fence incidents`, column `VOLUMES`): a client fenced for one of them may have written to it. A lost host's range shared by several volumes' obligations implicates each |
+| `record-lost`, and a `missing` or `shortened` entry of an adopted obligation (holder `recovered`, no volume) | every volume of every pool of the cluster: the record that said which had a fenced client is gone. Each pool's provider lists its pool's volumes (their records) the first time it looks after the incident opened (`fence reestablish-record` lists its own pool at once; another pool's provider at its next audit, a minute at most, or its next `Publish` or `Promote`, always before it grants anything). Until then every volume of that pool is restricted. A volume created after the record was lost was never published while it was lost, and is restricted only if it exists at that listing |
+
+The procedure:
+
+1. stop the workloads of the volumes the incident implicates (`fence
+   incidents`, `volume integrity`), find out who removed the entry and
+   when;
+2. once the entry is listed until 2106 again (the audit reinstalls a
+   missing one at once; a shorter one once it lapses), `fence acknowledge
+   --incident=<id> --note='<how the exclusion was verified, by whom>'`.
+   The pool's other volumes are usable again;
+3. investigate each implicated volume's data (file system check,
+   application checks, or restore) before trusting it;
+4. `volume resolve-integrity --incident=<id> --volume=<volume>...
+   --by='<who>' --note='<what was checked, the outcome>'`. The resolution
+   is recorded with who, when and the note (`volume integrity` lists it),
+   and new access to the volume is granted again (unless another incident
+   still restricts it). A deleted volume stays listed until resolved:
+   resolve it with a note saying so.
+
+Alert on both gauges. An entry found not yet listed until 2106 since its
 first obligation (a Fence a crash cut short) is added without an incident.
 
 **New access is refused while integrity does not hold.** A `Publish` that
@@ -611,8 +653,13 @@ lock, against `osd blocklist ls` (it reinstalls a missing entry and opens
 its incident, like the audit), and holds the lock until the grant is
 made: an incident is recorded either before the check, and the call is
 refused, or after the access was given. The scope is the pool: every
-volume of the pool is refused, not only those the incident names.
-Running workloads are left alone: a `Publish` again of an attachment
+volume of the pool is refused, not only those the incident names. The
+same check, under the same lock, refuses new access to a volume an
+incident restricts (`VolumeIntegrityUnresolved`, above), independently:
+after the fence acknowledgement the pool's scope is lifted, the volume's
+is not. The two compose as an AND: new access needs the pool's
+`FenceIntegrityHealthy` True and the volume unrestricted. Running
+workloads are left alone: a `Publish` again of an attachment
 published already (core does so on every resync) is answered, since it
 gives nothing new. `Unpublish`, `DeleteVolume`, `Fence` and the `fence`
 verbs stay available.
@@ -672,11 +719,16 @@ record by hand:
    `recovered` (no volume, any pool), and opens a `record-lost` incident
    that touches every pool. `FenceIntegrityHealthy` is then `False`,
    reason `FenceIncident`, and new access stays refused.
-5. Check the data of the volumes whose fenced clients may have written
-   (every volume of the cluster's pools that was recovered or migrated
-   while a fence may have lapsed), then `fence acknowledge
-   --incident=<the record-lost incident> --note='...'`.
-6. Release the adopted obligations only on evidence, like any other
+5. Once every fenced client is verified cut off (step 3), `fence
+   acknowledge --incident=<the record-lost incident> --note='...'`. The
+   pools' new access resumes, except for the volumes the incident
+   implicates: every volume of the cluster's pools (*Incidents*, above).
+6. Check the data of each volume (those recovered or migrated while a
+   fence may have lapsed first), and resolve each, with the provider
+   flags of its own pool: `volume resolve-integrity --incident=<the
+   record-lost incident> --volume=<volume>... --by=... --note=...`.
+   `volume integrity` lists the volumes left.
+7. Release the adopted obligations only on evidence, like any other
    (`rebooted` or `physically-fenced`: they name no attachment).
 
 Never delete or rewrite the record object, nor `client.ectobase-fence-record`
@@ -707,7 +759,10 @@ ectobase-ceph-volumeprovider fence release --ceph-keyring=... --ceph-pool=... \
 ectobase-ceph-volumeprovider fence audit --ceph-keyring=... --ceph-pool=...
 ectobase-ceph-volumeprovider fence incidents --ceph-keyring=... --ceph-pool=...
 ectobase-ceph-volumeprovider fence acknowledge --ceph-keyring=... --ceph-pool=... \
-  --incident=<id>... --note='<what was checked, by whom>'
+  --incident=<id>... --note='<how the exclusion was verified, by whom>'
+ectobase-ceph-volumeprovider volume integrity --ceph-keyring=... --ceph-pool=...
+ectobase-ceph-volumeprovider volume resolve-integrity --ceph-keyring=... --ceph-pool=... \
+  --incident=<id> --volume=<volume>... --by='<who>' --note='<what was checked>'
 ectobase-ceph-volumeprovider fence reestablish-record --ceph-keyring=... --ceph-pool=... \
   --note='<what was lost, what was verified, by whom>'
 ```

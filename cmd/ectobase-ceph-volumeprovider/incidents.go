@@ -36,6 +36,13 @@ var (
 		Name: "ectobase_ceph_fence_integrity_healthy",
 		Help: "1 while no fence incident touching the pool's obligations is open and the cluster's fence record is readable; 0 until an operator acknowledges every one (fence acknowledge), which needs its entry listed until 2106 again, or re-establishes a lost record (fence reestablish-record). New access to the pool is refused while 0.",
 	})
+	// volumeIntegrityUnresolved counts the volumes an incident restricts:
+	// it stays above 0 after the fence acknowledgement, until each volume
+	// is resolved.
+	volumeIntegrityUnresolved = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "ectobase_ceph_volume_integrity_unresolved",
+		Help: "Volumes of the cluster a fence incident implicates that no operator resolved (volume resolve-integrity): new access to each is refused on every host, whatever ectobase_ceph_fence_integrity_healthy says. A fence acknowledgement does not lower it.",
+	})
 	fenceOpenIncidents = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ectobase_ceph_fence_open_incidents",
 		Help: "Open fence incidents touching the pool's obligations.",
@@ -43,7 +50,7 @@ var (
 )
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(fenceIncidents, fenceIntegrityHealthy, fenceOpenIncidents)
+	ctrlmetrics.Registry.MustRegister(fenceIncidents, fenceIntegrityHealthy, fenceOpenIncidents, volumeIntegrityUnresolved)
 	fenceIntegrityHealthy.Set(1)
 }
 
@@ -91,6 +98,7 @@ func setIntegrity(fi rbdruntime.FenceIntegrity) {
 		fenceIntegrityHealthy.Set(0)
 	}
 	fenceOpenIncidents.Set(float64(len(fi.Open)))
+	volumeIntegrityUnresolved.Set(float64(len(fi.Unresolved)))
 }
 
 func countIncident(i rbdruntime.FenceIncident) {

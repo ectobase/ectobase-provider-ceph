@@ -151,9 +151,17 @@ type incidentRecord struct {
 	// Note is the operator's, for an incident an operator opened
 	// (IncidentRecordLost).
 	Note string `json:"note,omitempty"`
-	// Acknowledged is the operator's acknowledgement: the incident is
-	// closed.
+	// Acknowledged is the operator's fence acknowledgement: the exclusion
+	// is restored, and the incident no longer makes a pool's
+	// FenceIntegrityHealthy False. It resolves no volume.
 	Acknowledged *acknowledgement `json:"acknowledged,omitempty"`
+	// Enumerated are, for an incident on every volume (allVolumes), the
+	// volumes each pool's provider found in its pool the first time it
+	// looked after the incident opened, by pool (volumeintegrity.go).
+	Enumerated map[string][]string `json:"enumerated,omitempty"`
+	// Resolutions are the operators' volume integrity resolutions, by
+	// volume: each lifts the incident's restriction of that volume.
+	Resolutions map[string]*resolution `json:"resolutions,omitempty"`
 }
 
 // acknowledgement is an operator's acknowledgement of an incident.
@@ -722,12 +730,13 @@ func (o *obligations) reinstalled(key string, now time.Time) {
 	}
 }
 
-// trimIncidents keeps every open incident and the last
-// closedIncidentHistory acknowledged ones.
+// trimIncidents keeps every incident with a part open (its fence not
+// acknowledged, or a volume it implicates not resolved: closed) and the
+// last closedIncidentHistory closed ones.
 func (o *obligations) trimIncidents() {
 	closed := 0
 	for _, in := range o.Incidents {
-		if in.Acknowledged != nil {
+		if in.closed() {
 			closed++
 		}
 	}
@@ -736,7 +745,7 @@ func (o *obligations) trimIncidents() {
 	}
 	drop := closed - closedIncidentHistory
 	o.Incidents = slices.DeleteFunc(o.Incidents, func(in *incidentRecord) bool {
-		if in.Acknowledged != nil && drop > 0 {
+		if in.closed() && drop > 0 {
 			drop--
 			return true
 		}
@@ -759,9 +768,11 @@ const (
 
 // FenceIncident is a data-integrity incident: an OSD blocklist entry
 // whose fence obligation stands was missing or shortened, so the fenced
-// clients it cut off may have written while it was not in force. It stays
-// open, and FenceIntegrityHealthy False, until an operator acknowledges it
-// (AcknowledgeIncident), which needs the entry listed until 2106 again.
+// clients it cut off may have written while it was not in force. Its fence
+// part stays open, and FenceIntegrityHealthy False, until an operator
+// acknowledges it (AcknowledgeIncident), which needs the entry listed until
+// 2106 again. Each volume it implicates stays restricted until an operator
+// resolves it (ResolveVolumeIntegrity, volumeintegrity.go).
 type FenceIncident struct {
 	// ID is the incident's, to acknowledge it by.
 	ID string
@@ -779,22 +790,40 @@ type FenceIncident struct {
 	Volumes     []string
 	// Reinstalled: the entry is listed until 2106 again.
 	Reinstalled bool
-	// Acknowledged: an operator closed it.
+	// Acknowledged: an operator acknowledged its fence part.
 	Acknowledged bool
 	// Note is the operator's, for IncidentRecordLost.
 	Note string
+	// AllVolumes: it implicates every volume of every pool (record-lost,
+	// or an obligation of no known volume), not only Volumes.
+	AllVolumes bool
+	// Unresolved are the volumes it implicates, known by name, that no
+	// operator resolved; Resolved the resolutions.
+	Unresolved []string
+	Resolved   []VolumeResolution
 }
 
 func (in *incidentRecord) public() FenceIncident {
 	return FenceIncident{ID: in.ID, Entry: in.Entry, Kind: in.Kind, At: in.At, Until: in.Until,
 		Obligations: in.Obligations, Pools: in.Pools, Volumes: in.Volumes,
-		Reinstalled: in.Reinstalled != nil, Acknowledged: in.Acknowledged != nil, Note: in.Note}
+		Reinstalled: in.Reinstalled != nil, Acknowledged: in.Acknowledged != nil, Note: in.Note,
+		AllVolumes: in.allVolumes(), Unresolved: in.unresolved(), Resolved: in.resolved()}
+}
+
+// resolved returns the incident's volume resolutions, by volume.
+func (in *incidentRecord) resolved() []VolumeResolution {
+	var out []VolumeResolution
+	for _, v := range slices.Sorted(maps.Keys(in.Resolutions)) {
+		res := in.Resolutions[v]
+		out = append(out, VolumeResolution{Volume: v, Incident: in.ID, At: res.At, By: res.By, Note: res.Note})
+	}
+	return out
 }
 
 // Message says what happened and what it does not prove.
 func (i FenceIncident) Message() string {
 	if i.Kind == IncidentRecordLost {
-		return fmt.Sprintf("data-integrity incident %s: the cluster's fence record was lost, and an operator re-established it (%s). Every obligation it held was lost with it: the %d entries listed until 2106 then were adopted as obligations of no known volume (%s), and a fence whose entry was missing or listed shorter is not enforced. A fenced client of any volume of any pool of the cluster may have written: check, then acknowledge the incident",
+		return fmt.Sprintf("data-integrity incident %s: the cluster's fence record was lost, and an operator re-established it (%s). Every obligation it held was lost with it: the %d entries listed until 2106 then were adopted as obligations of no known volume (%s), and a fence whose entry was missing or listed shorter is not enforced. A fenced client of any volume of any pool of the cluster may have written: verify every fenced client is cut off and acknowledge the incident's fence, then investigate each volume's data and resolve it (volume resolve-integrity)",
 			i.ID, i.Note, len(i.Obligations), orNoObligation(i.Obligations))
 	}
 	what := "was missing from the OSD blocklist"
@@ -808,7 +837,7 @@ func (i FenceIncident) Message() string {
 	case !i.Reinstalled:
 		done = "it could NOT be reinstalled yet"
 	}
-	return fmt.Sprintf("data-integrity incident %s: the fence entry %s of obligation(s) %s %s; %s. A fenced client may have written to volume(s) %s of pool(s) %s while the entry was not in force, and reinstalling it cannot prove that it did not: check their data, then acknowledge the incident",
+	return fmt.Sprintf("data-integrity incident %s: the fence entry %s of obligation(s) %s %s; %s. A fenced client may have written to volume(s) %s of pool(s) %s while the entry was not in force, and reinstalling it cannot prove that it did not: acknowledge the incident's fence once the entry is listed until 2106 again, then investigate each volume's data and resolve it (volume resolve-integrity); new access to those volumes is refused until then",
 		i.ID, i.Entry, strings.Join(i.Obligations, ", "), what, done, strings.Join(i.Volumes, ", "), strings.Join(i.Pools, ", "))
 }
 
@@ -835,6 +864,11 @@ type FenceIntegrity struct {
 	Message string
 	// Open are the open incidents.
 	Open []FenceIncident
+	// Unresolved are the volumes of the cluster, known by name, that an
+	// incident restricts (volumeintegrity.go), after an audit: it does not
+	// change Healthy, which a fence acknowledgement restores while the
+	// volumes stay restricted.
+	Unresolved []string
 }
 
 // The reasons of FenceIntegrity.
@@ -863,7 +897,7 @@ func (in *incidentRecord) touches(pool string) bool {
 
 // integrityOf is pool's FenceIntegrity in o; every pool's for "".
 func integrityOf(o *obligations, pool string) FenceIntegrity {
-	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident"}
+	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident", Unresolved: unresolvedVolumes(o)}
 	var ids []string
 	for _, in := range o.Incidents {
 		if in.Acknowledged == nil && in.touches(pool) {
@@ -873,7 +907,7 @@ func integrityOf(o *obligations, pool string) FenceIntegrity {
 	}
 	if len(fi.Open) > 0 {
 		fi.Healthy, fi.Reason = false, ReasonFenceIncident
-		fi.Message = fmt.Sprintf("%d open fence incident(s) (%s): a fenced client may have written while its entry was not in force; check the volumes' data, then acknowledge each once its entry is listed until 2106 again (fence acknowledge)",
+		fi.Message = fmt.Sprintf("%d open fence incident(s) (%s): a fenced client may have written while its entry was not in force; acknowledge each once its entry is listed until 2106 again (fence acknowledge), then resolve each volume it implicates (volume resolve-integrity)",
 			len(ids), strings.Join(ids, ", "))
 	}
 	return fi
@@ -895,6 +929,9 @@ func (r *Runtime) audit(ctx context.Context) (reconcileResult, FenceIntegrity, e
 	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
 		var err error
 		res, err = r.reconcileEntries(tx, nil)
+		if eerr := r.enumerate(tx); err == nil {
+			err = eerr
+		}
 		fi = integrityOf(tx.o, r.cfg.Pool)
 		return err
 	})

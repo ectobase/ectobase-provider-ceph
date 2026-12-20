@@ -220,6 +220,37 @@ func TestParseFenceFlags(t *testing.T) {
 	}
 }
 
+func TestParseVolumeFlags(t *testing.T) {
+	base := []string{"--ceph-keyring=/k", "--ceph-pool=volumes"}
+	c, err := parseVolumeFlags(append([]string{"resolve-integrity"}, append(base, "--incident=incident-3-aa", "--volume=v1", "--volume=v2", "--by=alice", "--note=fsck clean")...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.resolve
+	if c.cmd != "volume" || c.verb != "resolve-integrity" || r.Incident != "incident-3-aa" || !slices.Equal(r.Volumes, []string{"v1", "v2"}) || r.By != "alice" || r.Note != "fsck clean" {
+		t.Fatalf("parsed %+v", c)
+	}
+	if c, err := parseVolumeFlags(append([]string{"integrity"}, base...)); err != nil || c.verb != "integrity" {
+		t.Fatalf("volume integrity: %+v, %v", c, err)
+	}
+	for _, args := range [][]string{
+		{"resolve"},
+		append([]string{"acknowledge", "--incident=i", "--note=n"}, base...),
+		append([]string{"resolve-integrity", "--volume=v1", "--by=a", "--note=n"}, base...),
+		append([]string{"resolve-integrity", "--incident=i", "--by=a", "--note=n"}, base...),
+		append([]string{"resolve-integrity", "--incident=i", "--volume=v1", "--note=n"}, base...),
+		append([]string{"resolve-integrity", "--incident=i", "--volume=v1", "--by=a"}, base...),
+	} {
+		if _, err := parseVolumeFlags(args); err == nil {
+			t.Errorf("volume %v parsed", args)
+		}
+	}
+	// The fence acknowledgement takes no volume: it resolves none.
+	if _, err := parseFenceFlags(append([]string{"acknowledge", "--incident=i", "--note=n", "--volume=v1"}, base...)); err == nil {
+		t.Error("fence acknowledge --volume parsed")
+	}
+}
+
 func TestEventNote(t *testing.T) {
 	long := strings.Repeat("x", 2000)
 	if n := eventNote(long); len(n) != 1024 || !strings.HasSuffix(n, "...") {

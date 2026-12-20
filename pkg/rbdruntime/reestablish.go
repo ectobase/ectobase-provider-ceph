@@ -103,6 +103,11 @@ func (r *Runtime) ReestablishRecord(ctx context.Context, note string) (Reestabli
 		in := &incidentRecord{ID: newRecordID("incident-", o.Seq), Kind: IncidentRecordLost, At: now,
 			Obligations: slices.Clone(out.Adopted), Note: note}
 		o.Incidents = []*incidentRecord{in}
+		// The incident implicates every volume: this pool's are listed at
+		// once, the others' by their providers (volumeintegrity.go).
+		if _, err := o.enumerateVolumes(r.cfg.Pool, r.volumeIDs); err != nil {
+			return err
+		}
 		if err := (&obligationTx{l: l, o: o}).save(); err != nil {
 			return err
 		}
