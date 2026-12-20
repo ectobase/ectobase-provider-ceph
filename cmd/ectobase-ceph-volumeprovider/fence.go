@@ -22,6 +22,7 @@ const fenceUsage = `usage: ectobase-ceph-volumeprovider fence list        --ceph
        ectobase-ceph-volumeprovider fence incidents   (the same flags)
        ectobase-ceph-volumeprovider fence release     (the same flags) --obligation=ID... --as-of=SEQ --evidence=EVIDENCE --note=TEXT
        ectobase-ceph-volumeprovider fence acknowledge (the same flags) --incident=ID... --note=TEXT
+       ectobase-ceph-volumeprovider fence reestablish-record (the same flags) --note=TEXT
 
 A fence obligation keeps a fenced client's OSD blocklist entry until 2106
 (2106-02-07T06:28:15Z, the latest expiry Ceph represents): a krbd client
@@ -43,7 +44,16 @@ An entry of a standing obligation found missing or shortened is a
 data-integrity incident: FenceIntegrityHealthy is False until you
 acknowledge it, which is refused until the entry is listed until 2106 again.
 incidents shows them; acknowledge closes them after you checked the
-volumes' data.`
+volumes' data.
+
+The record lost (deleted, emptied or unreadable while
+client.ectobase-fence-record claims its pool) is never written anew by a
+provider: FenceIntegrityHealthy is False (FenceRecordLost), every Fence
+fails and every new access is refused. reestablish-record writes it anew
+once you followed the procedure in docs/operations.md: it adopts every
+entry listed until 2106 as an obligation (holder "recovered") and opens a
+record-lost incident, which you acknowledge once every fenced client is
+verified cut off.`
 
 // fenceCommand is a parsed fence subcommand.
 type fenceCommand struct {
@@ -55,7 +65,7 @@ type fenceCommand struct {
 	timeout   time.Duration
 }
 
-var fenceVerbs = []string{"list", "audit", "incidents", "release", "acknowledge"}
+var fenceVerbs = []string{"list", "audit", "incidents", "release", "acknowledge", "reestablish-record"}
 
 func parseFenceFlags(args []string) (*fenceCommand, error) {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
@@ -93,6 +103,8 @@ func parseFenceFlags(args []string) (*fenceCommand, error) {
 			return nil
 		})
 		fs.StringVar(&c.note, "note", "", "What was checked of the volumes' data, and by whom (required; recorded).")
+	case "reestablish-record":
+		fs.StringVar(&c.note, "note", "", "Why the record was lost, what was verified, and by whom (required; recorded).")
 	}
 	if err := fs.Parse(args[1:]); err != nil {
 		return nil, err
@@ -112,6 +124,10 @@ func parseFenceFlags(args []string) (*fenceCommand, error) {
 	case "acknowledge":
 		if len(c.incidents) == 0 || strings.TrimSpace(c.note) == "" {
 			return nil, errors.New("fence acknowledge: --incident and --note are required")
+		}
+	case "reestablish-record":
+		if strings.TrimSpace(c.note) == "" {
+			return nil, errors.New("fence reestablish-record: --note is required")
 		}
 	}
 	return c, nil
@@ -142,6 +158,14 @@ func runFence(args []string, out, errOut io.Writer) int {
 	fail := func(err error) int {
 		_, _ = fmt.Fprintln(errOut, err)
 		return 1
+	}
+	if c.verb == "audit" || c.verb == "incidents" {
+		// A lost record holds no incidents to show: its loss is the
+		// condition.
+		if fi, err := a.FenceIntegrity(ctx); err == nil && fi.Reason == rbdruntime.ReasonFenceRecordLost {
+			_, _ = fmt.Fprintf(out, "FenceIntegrityHealthy=False (%s): %s\n", fi.Reason, fi.Message)
+			return 3
+		}
 	}
 	switch c.verb {
 	case "list":
@@ -196,6 +220,13 @@ func runFence(args []string, out, errOut io.Writer) int {
 		for _, i := range got {
 			_, _ = fmt.Fprintf(out, "acknowledged %s (%s %s)\n", i.ID, i.Kind, i.Entry)
 		}
+	case "reestablish-record":
+		got, err := a.ReestablishRecord(ctx, c.note)
+		if err != nil {
+			return fail(err)
+		}
+		_, _ = fmt.Fprintf(out, "re-established the fence record\nadopted %d entries listed until 2106: %s\npreserved the lost record as %s\n%s\n",
+			len(got.Entries), orNone(got.Entries), orNone(strings.Fields(got.Preserved)), got.Incident.Message())
 	}
 	return 0
 }

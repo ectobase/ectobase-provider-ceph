@@ -34,7 +34,7 @@ var fenceIncidents = prometheus.NewCounterVec(prometheus.CounterOpts{
 var (
 	fenceIntegrityHealthy = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ectobase_ceph_fence_integrity_healthy",
-		Help: "1 while no fence incident touching the pool's obligations is open; 0 until an operator acknowledges every one (fence acknowledge), which needs its entry listed until 2106 again.",
+		Help: "1 while no fence incident touching the pool's obligations is open and the cluster's fence record is readable; 0 until an operator acknowledges every one (fence acknowledge), which needs its entry listed until 2106 again, or re-establishes a lost record (fence reestablish-record). New access to the pool is refused while 0.",
 	})
 	fenceOpenIncidents = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ectobase_ceph_fence_open_incidents",

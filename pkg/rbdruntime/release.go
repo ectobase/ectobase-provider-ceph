@@ -411,10 +411,10 @@ func (a *Admin) AcknowledgeIncident(ctx context.Context, ids []string, note stri
 
 // FenceIntegrity is the condition of every pool of the cluster together.
 func (a *Admin) FenceIntegrity(ctx context.Context) (FenceIntegrity, error) {
-	var fi FenceIntegrity
-	err := a.r.store.withObligations(ctx, func(tx *obligationTx) error {
-		fi = integrityOf(tx.o, "")
-		return nil
-	})
-	return fi, err
+	return a.r.integrity(ctx, "")
+}
+
+// ReestablishRecord: see Runtime.ReestablishRecord.
+func (a *Admin) ReestablishRecord(ctx context.Context, note string) (Reestablished, error) {
+	return a.r.ReestablishRecord(ctx, note)
 }

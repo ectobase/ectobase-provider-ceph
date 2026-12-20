@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"context"
 	"errors"
+	"reflect"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -76,7 +77,34 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if err != nil {
 			return err
 		}
-		key, err := r.cluster.ensureUser(att, id, imageID, req.GetReadOnly())
+		// New access is granted only while the pool's fence integrity
+		// holds (admission.go). A Publish again of an attachment published
+		// already, whose user exists, gives nothing new: core publishes
+		// every grant again on each resync, and a running workload is left
+		// undisturbed. Under the volume's lock nothing of this provider
+		// deletes the user meanwhile.
+		var key string
+		makeUser := func() error {
+			var err error
+			key, err = r.cluster.ensureUser(att, id, imageID, req.GetReadOnly())
+			return err
+		}
+		granted := !stored.Pending && !stored.Released && stored.Epoch == req.GetEpoch()
+		if granted {
+			if granted, err = r.cluster.entityExists("client." + rbdconn.User(att)); err != nil {
+				return err
+			}
+		}
+		if granted {
+			err = makeUser()
+		} else {
+			if r.beforeGrant != nil {
+				if err := r.beforeGrant(); err != nil {
+					return err
+				}
+			}
+			err = r.grantUnderFenceIntegrity(ctx, "Publish", id, makeUser)
+		}
 		if errors.Is(err, errCapsConflict) {
 			return eristatus.Conflict("attachment %s is already published elsewhere: %v", att, err)
 		}
@@ -199,11 +227,23 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		if err != nil {
 			return err
 		}
+		before := rec.Tracker
 		if err := t.Promote(id, req.GetEpoch()); err != nil {
 			return err
 		}
 		rec.setTracker(t, id)
-		return l.save(rec)
+		if reflect.DeepEqual(before, rec.Tracker) {
+			// Promoted already: nothing new is granted.
+			return nil
+		}
+		// The promotion makes a new writer active: granted only while the
+		// pool's fence integrity holds (admission.go).
+		if r.beforeGrant != nil {
+			if err := r.beforeGrant(); err != nil {
+				return err
+			}
+		}
+		return r.grantUnderFenceIntegrity(ctx, "Promote", id, func() error { return l.save(rec) })
 	})
 	if errors.Is(err, errNoVolume) {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)

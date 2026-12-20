@@ -599,6 +599,23 @@ obligation needs it any more):
 
 Alert on the gauge. An entry found not yet listed until 2106 since its
 first obligation (a Fence a crash cut short) is added without an incident.
+
+**New access is refused while integrity does not hold.** A `Publish` that
+would make an attachment's user, and a `Promote`, are refused with the
+non-transient `UNSUPPORTED` ("new access refused") while an incident
+touching the pool is open, while an entry an obligation of the pool owes
+is not listed until 2106 (missing and not reinstallable, or listed
+shorter), and while the record is lost (below), whatever central decided.
+Each such call checks this at the moment it grants, under the record's
+lock, against `osd blocklist ls` (it reinstalls a missing entry and opens
+its incident, like the audit), and holds the lock until the grant is
+made: an incident is recorded either before the check, and the call is
+refused, or after the access was given. The scope is the pool: every
+volume of the pool is refused, not only those the incident names.
+Running workloads are left alone: a `Publish` again of an attachment
+published already (core does so on every resync) is answered, since it
+gives nothing new. `Unpublish`, `DeleteVolume`, `Fence` and the `fence`
+verbs stay available.
 (Central's VolumePool status carries no `FenceIntegrityHealthy` condition
 yet: core's pool reporter owns its conditions. The record, the gauge and
 the events are the condition until core's provider status reports it.)
@@ -609,6 +626,62 @@ for the derived expiry above, at least `--blocklist-duration`, read from
 the configuration database at most once a minute and logged at startup
 and when it changes (`blocklist expiry`, with `expire`,
 `ms_connection_idle_timeout`, `auth_service_ticket_ttl` and `floor`).
+
+### A lost fence record
+
+The provider writes the record before it claims its pool
+(`client.ectobase-fence-record`), and only while no claim exists. So a
+claimed cluster whose record object is missing, empty or unreadable (not
+JSON, another format version, another cluster's FSID) **lost** it:
+someone deleted or overwrote it, or its objects were lost. Every
+obligation it held is unknown, and no entry it owed is audited or
+reinstalled any more. The provider never reads it as an empty record and
+never writes it anew, not even on a restart:
+- `FenceIntegrityHealthy` is `False`, reason **`FenceRecordLost`**, for
+  every pool of the cluster (the gauge is 0, a `FenceIntegrityUnhealthy`
+  event and an error in the log follow every audit; `fence audit` and
+  `fence incidents` print it and exit 3);
+- every `Fence` fails (`UNSUPPORTED`), and so does an `Unpublish` or
+  `DeleteVolume` that must fence a client still connected: no obligation
+  can be recorded;
+- every new access (`Publish`, `Promote`) is refused.
+
+The condition lasts as long as the claim and the broken object do: it is
+derived from them at every read, so it survives restarts. Re-establish the
+record by hand:
+
+1. Stop scheduling onto the cluster's pools (central already refuses
+   placements needing a pool whose integrity is not True). Leave running
+   workloads alone.
+2. Find out what happened to the object (`rados -p <record pool> -N
+   _ectobase-system stat fence-obligations.<fsid>`; the monitors' and
+   OSDs' logs). If a copy of it from before the loss exists, compare it
+   with the blocklist afterwards: entries it names that the blocklist no
+   longer lists were not enforced.
+3. Check the fences central still needs: for every Host that is `Lost`
+   and every recovery or migration in progress (fenced, not yet released),
+   verify that its clients cannot write (the host is off or fenced at the
+   power or network, or its devices unmapped). Fence a host physically
+   when in doubt: a fence whose entry is not listed is not enforced, and
+   the lost record cannot tell which they were.
+4. `fence reestablish-record --note='<what was lost, what was verified, by
+   whom>'`. It is refused while the record is valid. It copies the lost
+   object's bytes, if any, to `fence-obligations.<fsid>.lost-<time>`,
+   writes a new record that adopts every OSD blocklist entry listed until
+   2106 (only the provider adds those) as an obligation of holder
+   `recovered` (no volume, any pool), and opens a `record-lost` incident
+   that touches every pool. `FenceIntegrityHealthy` is then `False`,
+   reason `FenceIncident`, and new access stays refused.
+5. Check the data of the volumes whose fenced clients may have written
+   (every volume of the cluster's pools that was recovered or migrated
+   while a fence may have lapsed), then `fence acknowledge
+   --incident=<the record-lost incident> --note='...'`.
+6. Release the adopted obligations only on evidence, like any other
+   (`rebooted` or `physically-fenced`: they name no attachment).
+
+Never delete or rewrite the record object, nor `client.ectobase-fence-record`
+(a provider that starts without the claim writes a record anew: deleting
+both the claim and the record hides the loss).
 
 ### Releasing a fence
 
@@ -635,6 +708,8 @@ ectobase-ceph-volumeprovider fence audit --ceph-keyring=... --ceph-pool=...
 ectobase-ceph-volumeprovider fence incidents --ceph-keyring=... --ceph-pool=...
 ectobase-ceph-volumeprovider fence acknowledge --ceph-keyring=... --ceph-pool=... \
   --incident=<id>... --note='<what was checked, by whom>'
+ectobase-ceph-volumeprovider fence reestablish-record --ceph-keyring=... --ceph-pool=... \
+  --note='<what was lost, what was verified, by whom>'
 ```
 
 `fence list` prints the record's seq (`as of N`), then every obligation of

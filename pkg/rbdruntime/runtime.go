@@ -36,6 +36,12 @@ type Runtime struct {
 	// afterUser, a test hook, runs in Publish once the attachment's user
 	// exists; its error fails the Publish.
 	afterUser func() error
+	// beforeGrant, a test hook, runs in Publish and Promote once the call
+	// has decided to grant, before it checks the fence integrity; its
+	// error fails the call. granting, another, runs under the fence
+	// record's lock once the integrity is verified, before the grant.
+	beforeGrant func() error
+	granting    func()
 }
 
 // New connects to Ceph and returns a Runtime. Close it.

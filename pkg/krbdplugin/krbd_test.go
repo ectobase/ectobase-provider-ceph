@@ -27,6 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase/eri/conformance"
+	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -576,8 +577,16 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	reconnect(t)
 	werr, returned := tryWrite(pattern(5), 4<<20)
 	t.Logf("the kernel client's write while its entry was removed: returned %v, %v (landed: %v)", returned, werr, bytes.Equal(readImage(t, vol, 4<<20), pattern(5)))
-	if _, err := rt2.AuditFences(ctx); err != nil {
-		t.Fatal(err)
+	// A new writer is refused (non-transient) while the fenced client's
+	// entry is not listed until 2106: the Publish checks the blocklist
+	// itself, and finds the incident before the audit does. It stays
+	// refused while the incident is open.
+	next := newID("att")
+	nextReq := &volumeruntimev1alpha1.PublishRequest{AttachmentId: next, VolumeId: vol, Epoch: 2, Mode: active}
+	for _, when := range []string{"while the entry is removed", "while the incident is open"} {
+		if _, err := rt2.Publish(ctx, nextReq); eristatus.Reason(err) != eristatus.ReasonUnsupported {
+			t.Fatalf("a new writer's Publish %s: %v, want it refused (UNSUPPORTED)", when, err)
+		}
 	}
 	select {
 	case i := <-incidents:
@@ -607,6 +616,12 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	}
 	if fi, err = rt2.FenceIntegrity(ctx); err != nil || !fi.Healthy {
 		t.Fatalf("FenceIntegrity after the acknowledgement %+v, %v; want True", fi, err)
+	}
+	if _, err := rt2.Publish(ctx, nextReq); err != nil {
+		t.Fatalf("the new writer's Publish after the acknowledgement: %v", err)
+	}
+	if _, err := rt2.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: next, VolumeId: vol}); err != nil {
+		t.Fatal(err)
 	}
 
 	// The release on evidence: the device unmapped, the user gone. A

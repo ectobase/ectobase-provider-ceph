@@ -22,7 +22,7 @@ func (r *Runtime) grpcError(err error) error {
 		return nil
 	}
 	r.recoverFrom(err)
-	if errors.Is(err, errFenceNotKept) {
+	if errors.Is(err, errFenceNotKept) || errors.Is(err, errAccessRefused) {
 		// Not transient: core reports the Fence Failed, and recovery
 		// waits, rather than retry it unseen.
 		return eristatus.Unsupported("%v", err)

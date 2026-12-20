@@ -148,6 +148,9 @@ type incidentRecord struct {
 	// Reinstalled is when the entry was seen listed until cephLatest
 	// again; nil while it is not.
 	Reinstalled *time.Time `json:"reinstalled,omitempty"`
+	// Note is the operator's, for an incident an operator opened
+	// (IncidentRecordLost).
+	Note string `json:"note,omitempty"`
 	// Acknowledged is the operator's acknowledgement: the incident is
 	// closed.
 	Acknowledged *acknowledgement `json:"acknowledged,omitempty"`
@@ -337,6 +340,25 @@ func (tx *obligationTx) save() error {
 // their lock, renewed while fn runs. It checks, under the lock, that the
 // record's home is still the one claimed (home.go).
 func (s *store) withObligations(ctx context.Context, fn func(*obligationTx) error) error {
+	return s.withFenceRecord(ctx, func(l *locked, h fenceHome) error {
+		l.mu.Lock()
+		o, ver, err := readObligations(l.sys, h)
+		if err == nil {
+			l.ver = ver
+		}
+		l.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		return fn(&obligationTx{l: l, o: o})
+	})
+}
+
+// withFenceRecord runs fn with the cluster's fence record object under its
+// lock, renewed while fn runs, once it has checked that the record's home
+// is still the one claimed (home.go). fn reads the object and sets l.ver,
+// under l.mu.
+func (s *store) withFenceRecord(ctx context.Context, fn func(*locked, fenceHome) error) error {
 	h, err := s.c.fenceHome()
 	if err != nil {
 		return err
@@ -358,26 +380,33 @@ func (s *store) withObligations(ctx context.Context, fn func(*obligationTx) erro
 	if err := s.c.ensureClaim(h); err != nil {
 		return err
 	}
-	o, ver, err := readObligations(sys.IOContext, h)
-	if err != nil {
-		return err
-	}
-	l := &locked{sys: sys.IOContext, oid: h.oid, ver: ver}
+	l := &locked{sys: sys.IOContext, oid: h.oid}
 	stop, err := s.keepRenewing(l, cookie, duration, func() (*ioContext, error) { return s.c.homeIOCtx(h) })
 	if err != nil {
 		return err
 	}
 	defer stop()
-	return fn(&obligationTx{l: l, o: o})
+	return fn(l, h)
 }
 
-// readObligations reads the obligations and the object's version; an
-// empty or missing object (the lock creates it) has none.
+// errRecordLost: the cluster's fence record is missing, empty or
+// unreadable while its home is claimed. The claim is made only once the
+// record is written (claimHome), so a claimed home without a valid record
+// lost it: every obligation it held is unknown, and no entry it owed is
+// audited or reinstalled any more. It is never read as an empty record,
+// nor written anew by the provider: FenceIntegrityHealthy is False (reason
+// FenceRecordLost), every call that needs the record fails, and new access
+// is refused, until an operator re-establishes it (ReestablishRecord).
+var errRecordLost = fmt.Errorf("%w: the cluster's fence record is lost", errFenceNotKept)
+
+// readObligations reads the obligations and the object's version. A
+// missing or empty object (the lock creates one), or one that does not
+// decode as this cluster's record, is errRecordLost.
 func readObligations(ioctx *rados.IOContext, h fenceHome) (*obligations, uint64, error) {
-	o := &obligations{Version: obligationsVersion, FSID: h.fsid}
+	o := &obligations{}
 	st, err := ioctx.Stat(h.oid)
 	if errors.Is(err, rados.ErrNotFound) {
-		return o, 0, nil
+		return nil, 0, fmt.Errorf("%w: %s does not exist, though %s claims its home", errRecordLost, h.oid, fenceRecordEntity)
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("reading the fence obligations: %w", err)
@@ -392,19 +421,43 @@ func readObligations(ioctx *rados.IOContext, h fenceHome) (*obligations, uint64,
 		return nil, 0, err
 	}
 	if n == 0 {
-		return o, ver, nil
+		return nil, 0, fmt.Errorf("%w: %s is empty, though %s claims its home", errRecordLost, h.oid, fenceRecordEntity)
 	}
 	if err := json.Unmarshal(buf[:n], o); err != nil {
-		return nil, 0, fmt.Errorf("decoding the fence obligations: %w", err)
+		return nil, 0, fmt.Errorf("%w: decoding %s: %w", errRecordLost, h.oid, err)
 	}
 	if o.Version != obligationsVersion {
-		return nil, 0, fmt.Errorf("fence obligations version %d, want %d", o.Version, obligationsVersion)
+		return nil, 0, fmt.Errorf("%w: %s is format version %d, want %d", errRecordLost, h.oid, o.Version, obligationsVersion)
 	}
 	if o.FSID != h.fsid {
-		return nil, 0, fmt.Errorf("%w: the record %s is cluster %s's, not %s's", errFenceHome, h.oid, o.FSID, h.fsid)
+		return nil, 0, fmt.Errorf("%w: %s is cluster %s's, not %s's", errRecordLost, h.oid, o.FSID, h.fsid)
 	}
 	return o, ver, nil
 }
+
+// unchanged checks that the record object is still the version this
+// transaction read or last wrote: nobody wrote it since, even had the
+// lock been lost (a renewal that failed, a broken lock). An incident is
+// recorded only by a write of the record.
+func (tx *obligationTx) unchanged() error {
+	l := tx.l
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	op := rados.CreateReadOp()
+	defer op.Release()
+	op.AssertVersion(l.ver)
+	if err := op.Operate(l.sys, l.oid, rados.OperationNoFlag); err != nil {
+		if e := errno(err); e == int(syscall.ERANGE) || e == int(syscall.EOVERFLOW) {
+			return errFenceRecordChanged
+		}
+		return fmt.Errorf("checking the fence record's version: %w", err)
+	}
+	return nil
+}
+
+// errFenceRecordChanged: the fence record changed while a call held its
+// lock (the lock was lost). The caller retries.
+var errFenceRecordChanged = errors.New("the fence record changed while this call held its lock (the lock was lost); retry")
 
 // fenceBatch collects the entries one call obliged, to establish them
 // (establish) before the call answers.
@@ -698,6 +751,10 @@ const (
 	// IncidentShortened: the entry was listed to lapse before 2106:
 	// someone removed it and added it again for a while.
 	IncidentShortened = "shortened"
+	// IncidentRecordLost: the cluster's fence record was lost, and an
+	// operator re-established it (ReestablishRecord). It names no entry and
+	// no pool: it touches every pool.
+	IncidentRecordLost = "record-lost"
 )
 
 // FenceIncident is a data-integrity incident: an OSD blocklist entry
@@ -724,16 +781,22 @@ type FenceIncident struct {
 	Reinstalled bool
 	// Acknowledged: an operator closed it.
 	Acknowledged bool
+	// Note is the operator's, for IncidentRecordLost.
+	Note string
 }
 
 func (in *incidentRecord) public() FenceIncident {
 	return FenceIncident{ID: in.ID, Entry: in.Entry, Kind: in.Kind, At: in.At, Until: in.Until,
 		Obligations: in.Obligations, Pools: in.Pools, Volumes: in.Volumes,
-		Reinstalled: in.Reinstalled != nil, Acknowledged: in.Acknowledged != nil}
+		Reinstalled: in.Reinstalled != nil, Acknowledged: in.Acknowledged != nil, Note: in.Note}
 }
 
 // Message says what happened and what it does not prove.
 func (i FenceIncident) Message() string {
+	if i.Kind == IncidentRecordLost {
+		return fmt.Sprintf("data-integrity incident %s: the cluster's fence record was lost, and an operator re-established it (%s). Every obligation it held was lost with it: the %d entries listed until 2106 then were adopted as obligations of no known volume (%s), and a fence whose entry was missing or listed shorter is not enforced. A fenced client of any volume of any pool of the cluster may have written: check, then acknowledge the incident",
+			i.ID, i.Note, len(i.Obligations), orNoObligation(i.Obligations))
+	}
 	what := "was missing from the OSD blocklist"
 	if i.Kind == IncidentShortened {
 		what = fmt.Sprintf("was listed to lapse at %s, before 2106", i.Until.Format(time.RFC3339))
@@ -762,10 +825,12 @@ func (r *Runtime) report(incidents []FenceIncident) {
 
 // FenceIntegrity is the condition FenceIntegrityHealthy of a pool: False,
 // reason FenceIncident, while an incident that touches one of the pool's
-// obligations is open.
+// obligations is open; False, reason FenceRecordLost, while the cluster's
+// fence record is lost (errRecordLost).
 type FenceIntegrity struct {
 	Healthy bool
-	// Reason is FenceIncident when not Healthy, else NoOpenIncident.
+	// Reason is FenceIncident or FenceRecordLost when not Healthy, else
+	// NoOpenIncident.
 	Reason  string
 	Message string
 	// Open are the open incidents.
@@ -774,16 +839,34 @@ type FenceIntegrity struct {
 
 // The reasons of FenceIntegrity.
 const (
-	ReasonFenceIncident  = "FenceIncident"
-	ReasonNoOpenIncident = "NoOpenIncident"
+	ReasonFenceIncident   = "FenceIncident"
+	ReasonFenceRecordLost = "FenceRecordLost"
+	ReasonNoOpenIncident  = "NoOpenIncident"
 )
+
+// lostIntegrity is every pool's FenceIntegrity while the record is lost.
+func lostIntegrity(err error) FenceIntegrity {
+	return FenceIntegrity{Reason: ReasonFenceRecordLost, Message: err.Error() +
+		": every fence obligation of the cluster is unknown, and none is audited; new access is refused until an operator re-establishes the record (fence reestablish-record)"}
+}
+
+// anyPool is the Pool of an obligation (and an incident's Pools entry)
+// that may be any pool's: one adopted when the record was re-established
+// (ReestablishRecord), or the record's loss itself.
+const anyPool = ""
+
+// touches reports whether an incident concerns pool: it names it, or any
+// pool.
+func (in *incidentRecord) touches(pool string) bool {
+	return pool == "" || len(in.Pools) == 0 || slices.Contains(in.Pools, pool) || slices.Contains(in.Pools, anyPool)
+}
 
 // integrityOf is pool's FenceIntegrity in o; every pool's for "".
 func integrityOf(o *obligations, pool string) FenceIntegrity {
 	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident"}
 	var ids []string
 	for _, in := range o.Incidents {
-		if in.Acknowledged == nil && (pool == "" || slices.Contains(in.Pools, pool)) {
+		if in.Acknowledged == nil && in.touches(pool) {
 			fi.Open = append(fi.Open, in.public())
 			ids = append(ids, in.ID)
 		}
@@ -804,7 +887,8 @@ func (r *Runtime) AuditFences(ctx context.Context) ([]FenceIncident, error) {
 	return res.incidents, err
 }
 
-// audit is AuditFences, with the pass's result and the pool's integrity.
+// audit is AuditFences, with the pass's result and the pool's integrity:
+// lostIntegrity, with errRecordLost, when the record is lost.
 func (r *Runtime) audit(ctx context.Context) (reconcileResult, FenceIntegrity, error) {
 	var res reconcileResult
 	var fi FenceIntegrity
@@ -815,6 +899,9 @@ func (r *Runtime) audit(ctx context.Context) (reconcileResult, FenceIntegrity, e
 		return err
 	})
 	r.report(res.incidents)
+	if errors.Is(err, errRecordLost) {
+		fi = lostIntegrity(err)
+	}
 	if err == nil && len(res.failed) > 0 {
 		err = fmt.Errorf("%w: %s", errNotEstablished, strings.Join(res.failed, ", "))
 	}
@@ -822,13 +909,21 @@ func (r *Runtime) audit(ctx context.Context) (reconcileResult, FenceIntegrity, e
 }
 
 // FenceIntegrity returns the pool's FenceIntegrityHealthy condition, from
-// the record.
+// the record: False, reason FenceRecordLost, when the record is lost.
 func (r *Runtime) FenceIntegrity(ctx context.Context) (FenceIntegrity, error) {
+	return r.integrity(ctx, r.cfg.Pool)
+}
+
+// integrity is pool's FenceIntegrity; every pool's for "".
+func (r *Runtime) integrity(ctx context.Context, pool string) (FenceIntegrity, error) {
 	var fi FenceIntegrity
 	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
-		fi = integrityOf(tx.o, r.cfg.Pool)
+		fi = integrityOf(tx.o, pool)
 		return nil
 	})
+	if errors.Is(err, errRecordLost) {
+		return lostIntegrity(err), nil
+	}
 	return fi, err
 }
 
@@ -852,7 +947,12 @@ func (r *Runtime) startAuditor() *auditor {
 		for first := true; ; first = false {
 			wait := r.cfg.FenceAuditInterval
 			res, fi, err := r.audit(ctx)
-			if err != nil && !errors.Is(err, errNotEstablished) {
+			if errors.Is(err, errRecordLost) {
+				r.log.Error("FenceIntegrityHealthy=False ("+fi.Reason+"): "+fi.Message, "error", err)
+				if r.cfg.FenceIntegrity != nil {
+					r.cfg.FenceIntegrity(fi)
+				}
+			} else if err != nil && !errors.Is(err, errNotEstablished) {
 				r.recoverFrom(err)
 				r.log.Error("auditing the fence obligations", "error", err)
 			} else {
@@ -892,4 +992,11 @@ func (r *Runtime) logObligations(ctx context.Context) {
 		entries[o.Entry] = true
 	}
 	r.log.Info("fence obligations re-established", "obligations", len(obs), "entries", len(entries))
+}
+
+func orNoObligation(ids []string) string {
+	if len(ids) == 0 {
+		return "none"
+	}
+	return strings.Join(ids, ", ")
 }

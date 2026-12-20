@@ -71,6 +71,17 @@ func (c *cluster) claimHome(pool string) error {
 		return fmt.Errorf("the fence record's pool %s: %w", pool, err)
 	}
 	h := fenceHome{fsid: c.fsid, poolID: id, oid: "fence-obligations." + c.fsid}
+	// The record is written before the claim, and only while no claim
+	// exists: a claim proves a record was established, so a claimed home
+	// without a valid record lost it (errRecordLost), and is never written
+	// anew here.
+	if _, err := c.claimed(); errno(err) == int(syscall.ENOENT) {
+		if err := c.createRecord(h); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return fmt.Errorf("%w: reading its claim (%s): %w", errFenceHome, fenceRecordEntity, err)
+	}
 	if err := c.ensureClaim(h); err != nil {
 		return err
 	}
@@ -156,4 +167,35 @@ func (c *cluster) homeIOCtx(h fenceHome) (*ioContext, error) {
 	}
 	io.SetNamespace(systemNamespace)
 	return &ioContext{IOContext: io, release: func() { c.release(s) }}, nil
+}
+
+// createRecord writes an empty fence record at h, unless an object is
+// there already: a record another provider wrote first, or one written
+// before a crash kept it from claiming its home. An object there that is
+// not a valid record is errRecordLost: with no claim, only an operator
+// can have deleted it, after a record was established (the lock creates
+// the object only once the home is claimed).
+func (c *cluster) createRecord(h fenceHome) error {
+	sys, err := c.homeIOCtx(h)
+	if err != nil {
+		return err
+	}
+	defer sys.Destroy()
+	b, err := json.Marshal(&obligations{Version: obligationsVersion, FSID: h.fsid})
+	if err != nil {
+		return err
+	}
+	op := rados.CreateWriteOp()
+	defer op.Release()
+	op.Create(rados.CreateExclusive)
+	op.WriteFull(b)
+	err = op.Operate(sys.IOContext, h.oid, rados.OperationNoFlag)
+	if errno(err) == int(syscall.EEXIST) {
+		_, _, err = readObligations(sys.IOContext, h)
+		return err
+	}
+	if err != nil {
+		return fmt.Errorf("%w: writing it: %w", errFenceHome, err)
+	}
+	return nil
 }
