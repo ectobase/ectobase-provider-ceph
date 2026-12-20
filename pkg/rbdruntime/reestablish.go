@@ -100,7 +100,8 @@ func (r *Runtime) ReestablishRecord(ctx context.Context, note string) (Reestabli
 			o.Entries[key] = &fenceEntry{Range: kind == "range", Addr: addr, Refs: map[string]*fenceRef{ref.ID: ref}, Installed: true}
 			out.Adopted, out.Entries = append(out.Adopted, ref.ID), append(out.Entries, key)
 		}
-		in := &incidentRecord{ID: newRecordID("incident-", o.Seq), Kind: IncidentRecordLost, At: now,
+		o.IncidentSeq = 1
+		in := &incidentRecord{ID: newRecordID("incident-", o.Seq), N: 1, Kind: IncidentRecordLost, At: now,
 			Obligations: slices.Clone(out.Adopted), Note: note}
 		o.Incidents = []*incidentRecord{in}
 		// The incident implicates every volume: this pool's are listed at

@@ -636,8 +636,36 @@ The procedure:
    --by='<who>' --note='<what was checked, the outcome>'`. The resolution
    is recorded with who, when and the note (`volume integrity` lists it),
    and new access to the volume is granted again (unless another incident
-   still restricts it). A deleted volume stays listed until resolved:
-   resolve it with a note saying so.
+   still restricts it).
+
+**A deleted volume's restriction is retired by the provider**, with the
+disposition `Deleted` (not `Resolved`), once its RBD image is verified
+permanently gone: it holds no data a fenced client could have written.
+Only the restriction is retired: the incident, its fence acknowledgement
+and every fence obligation of the volume stay as they are (an obligation
+goes only with a release on evidence).
+- **Permanent** means, in the volume's RADOS namespace of the pool: no
+  object of the image is listed (`rbd_header.<id>`,
+  `rbd_object_map.<id>*`, `rbd_data.<id>.*`; a snapshot's clone the OSDs
+  have not trimmed yet keeps its data object listed), and the
+  namespace's RBD trash holds no entry of it. While no volume of that id
+  exists, no image at all may be left (no `rbd_header.`, `rbd_id.`,
+  `rbd_object_map.` or `rbd_data.` object, an empty trash). The provider
+  never moves an image to the trash; one found there is not gone. A
+  delete cut short, a listing that fails or anything left: not retired.
+- **When:** `DeleteVolume` records the deletion (pool, volume, image id)
+  in the fence record before it purges, whenever an incident restricts
+  the volume. The retirement is tried when the delete finishes, by every
+  repeated `DeleteVolume` of the volume, and by every audit (a minute at
+  most after a crash, or once the OSDs trimmed the clones), each under the
+  volume's record lock, then the fence record's lock.
+- **A volume made again with the same id** does not inherit a retired
+  restriction. If the retirement was still pending when the volume was
+  made again, the deleted image is verified gone by its recorded id, and
+  only the incidents opened before the deletion are retired: one opened
+  later may concern the new image, and stays until resolved.
+- `volume integrity` shows the disposition `Deleted`, with the image ids,
+  the recorded deletion's id and the check made.
 
 Alert on both gauges. An entry found not yet listed until 2106 since its
 first obligation (a Fence a crash cut short) is added without an incident.

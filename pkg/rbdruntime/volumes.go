@@ -205,6 +205,9 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 	err := r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec != nil && rec.Phase == phaseDeleting {
+			// A retry: the deletion is recorded again (idempotent), had
+			// the first call failed to.
+			r.noteDeletion(ctx, l, id)
 			return nil
 		}
 		if rec != nil && rec.Tracker != nil && len(rec.Tracker.Holders) > 0 {
@@ -250,9 +253,20 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 			rec = &record{}
 		}
 		rec.Phase, rec.Message, rec.Reason = phaseDeleting, "deleting", ""
-		return l.save(rec)
+		if err := l.save(rec); err != nil {
+			return err
+		}
+		// Before the purge: a restriction of the volume can be retired
+		// once its image is verified gone, even after a crash.
+		r.noteDeletion(ctx, l, id)
+		return nil
 	})
 	if errors.Is(err, errNoVolume) {
+		// Deleted already (a repeat): a recorded deletion's restriction is
+		// retired if verified now.
+		if _, rerr := r.retireDeleted(ctx, id); rerr != nil {
+			r.log.Warn("retiring a deleted volume's integrity restriction", "volume", id, "error", rerr)
+		}
 		return &volumeruntimev1alpha1.DeleteVolumeResponse{}, nil
 	}
 	if err != nil {
@@ -276,6 +290,12 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 	}
 	if err := r.cluster.removeNamespace(id); err != nil {
 		return nil, r.grpcError(err)
+	}
+	// The volume is gone: a restriction its deletion recorded is retired
+	// once verified (volumedeletion.go). Not verified yet (clones the OSDs
+	// still trim), or failed: the audits try again; the delete stands.
+	if _, err := r.retireDeleted(ctx, id); err != nil {
+		r.log.Warn("retiring a deleted volume's integrity restriction", "volume", id, "error", err)
 	}
 	r.log.Info("deleted", "volume", id)
 	return &volumeruntimev1alpha1.DeleteVolumeResponse{}, nil

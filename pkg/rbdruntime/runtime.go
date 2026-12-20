@@ -42,6 +42,10 @@ type Runtime struct {
 	// record's lock once the integrity is verified, before the grant.
 	beforeGrant func() error
 	granting    func()
+	// beforeRetire, a test hook, runs when a deleted volume's restriction
+	// is about to be retired, with the verification's outcome, which it may
+	// replace; an error fails the retirement (a crash before it).
+	beforeRetire func(ok bool, check string) (bool, string, error)
 }
 
 // New connects to Ceph and returns a Runtime. Close it.

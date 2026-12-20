@@ -68,7 +68,9 @@ every host, until you resolve it for that incident: a fence
 acknowledgement restores the exclusion, never a volume's data.
 
 integrity lists every volume an incident implicates, resolved or not
-(exit status 3 while one is not). resolve-integrity records that you
+(exit status 3 while one is not). A deleted volume's restriction is
+retired by the provider (disposition Deleted) once its RBD image is
+verified permanently gone. resolve-integrity records that you
 investigated the volumes' data and accept it, for the incident: who
 (--by), what was checked (--note), and when. It is refused until the
 incident's fence is acknowledged (fence acknowledge), and for a volume the
@@ -294,7 +296,7 @@ func runAdmin(c *fenceCommand, err error, usage string, out, errOut io.Writer) i
 		}
 		printRestrictions(out, rs)
 		for _, r := range rs {
-			if r.Resolved == nil {
+			if r.Resolved == nil && r.Deleted == nil {
 				return 3
 			}
 		}
@@ -348,13 +350,16 @@ func orNone(s []string) string {
 
 func printRestrictions(out io.Writer, rs []rbdruntime.VolumeRestriction) {
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "VOLUME\tINCIDENT\tKIND\tAT\tFENCE ACKNOWLEDGED\tRESOLVED\tBY\tNOTE")
+	_, _ = fmt.Fprintln(w, "VOLUME\tINCIDENT\tKIND\tAT\tFENCE ACKNOWLEDGED\tDISPOSITION\tSINCE\tBY / EVIDENCE\tNOTE")
 	for _, r := range rs {
-		resolved, by, note := "no", "", ""
-		if r.Resolved != nil {
-			resolved, by, note = r.Resolved.At.Format(time.RFC3339), r.Resolved.By, r.Resolved.Note
+		disposition, since, by, note := "restricted", "", "", ""
+		switch {
+		case r.Resolved != nil:
+			disposition, since, by, note = "Resolved", r.Resolved.At.Format(time.RFC3339), r.Resolved.By, r.Resolved.Note
+		case r.Deleted != nil:
+			disposition, since, by, note = "Deleted", r.Deleted.At.Format(time.RFC3339), "images "+orNone(r.Deleted.ImageIDs)+" ("+r.Deleted.Deletion+")", r.Deleted.Check
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%v\t%s\t%s\t%s\n", r.Volume, r.Incident, r.Kind, r.At.Format(time.RFC3339), r.FenceAcknowledged, resolved, by, note)
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%v\t%s\t%s\t%s\t%s\n", r.Volume, r.Incident, r.Kind, r.At.Format(time.RFC3339), r.FenceAcknowledged, disposition, since, by, note)
 	}
 	_ = w.Flush()
 }

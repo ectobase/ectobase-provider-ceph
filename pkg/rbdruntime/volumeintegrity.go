@@ -102,7 +102,7 @@ func (in *incidentRecord) implicates(pool, volume string) bool {
 // restricts reports whether the incident restricts volume of pool: it
 // implicates it, and no operator resolved it.
 func (in *incidentRecord) restricts(pool, volume string) bool {
-	return in.Resolutions[volume] == nil && in.implicates(pool, volume)
+	return in.Resolutions[volume] == nil && in.Retired[volume] == nil && in.implicates(pool, volume)
 }
 
 // unresolved returns the volumes the incident implicates, known by name,
@@ -121,6 +121,9 @@ func (in *incidentRecord) unresolved() []string {
 				vols[v] = true
 			}
 		}
+	}
+	for v := range in.Retired {
+		delete(vols, v)
 	}
 	for v := range in.Resolutions {
 		delete(vols, v)
@@ -261,8 +264,10 @@ type VolumeRestriction struct {
 	// FenceAcknowledged: the incident's fence part is acknowledged, so the
 	// volume may be resolved.
 	FenceAcknowledged bool
-	// Resolved is the resolution; nil while the volume is restricted.
+	// Resolved is the resolution, Deleted the retirement on a verified
+	// permanent deletion; both nil while the volume is restricted.
 	Resolved *VolumeResolution
+	Deleted  *VolumeDeletion
 }
 
 // VolumeResolution is an operator's volume integrity resolution.
@@ -288,11 +293,15 @@ func (r *Runtime) VolumeRestrictions(ctx context.Context) ([]VolumeRestriction, 
 		for _, in := range tx.o.Incidents {
 			vols := in.unresolved()
 			vols = append(vols, slices.Collect(maps.Keys(in.Resolutions))...)
+			vols = append(vols, slices.Collect(maps.Keys(in.Retired))...)
 			slices.Sort(vols)
 			for _, v := range vols {
 				vr := VolumeRestriction{Volume: v, Incident: in.ID, Kind: in.Kind, At: in.At, FenceAcknowledged: in.Acknowledged != nil}
 				if res := in.Resolutions[v]; res != nil {
 					vr.Resolved = &VolumeResolution{Volume: v, Incident: in.ID, At: res.At, By: res.By, Note: res.Note}
+				}
+				if del := in.Retired[v]; del != nil {
+					vr.Deleted = &VolumeDeletion{Volume: v, Incident: in.ID, At: del.At, Deletion: del.Deletion, ImageIDs: del.ImageIDs, Check: del.Check}
 				}
 				out = append(out, vr)
 			}
@@ -373,6 +382,9 @@ func (o *obligations) resolve(pool string, res VolumeResolve, now time.Time) ([]
 				hint = fmt.Sprintf(" (it implicates every volume each pool's provider found once it opened; run this with the volume's --ceph-pool if pool %s is not the volume's)", pool)
 			}
 			return nil, fmt.Errorf("%w: incident %s does not implicate volume %s%s", errResolve, in.ID, v, hint)
+		}
+		if del := in.Retired[v]; del != nil {
+			return nil, fmt.Errorf("%w: volume %s's restriction by incident %s is retired already: its image was verified permanently deleted (%s)", errResolve, v, in.ID, del.At.Format(time.RFC3339))
 		}
 		if prev := in.Resolutions[v]; prev != nil {
 			return nil, fmt.Errorf("%w: volume %s is resolved for incident %s already (%s, by %s)", errResolve, v, in.ID, prev.At.Format(time.RFC3339), prev.By)

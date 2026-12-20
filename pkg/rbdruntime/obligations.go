@@ -86,6 +86,11 @@ type obligations struct {
 	Incidents []*incidentRecord `json:"incidents,omitempty"`
 	// Released are the last releases, newest last.
 	Released []releaseRecord `json:"released,omitempty"`
+	// IncidentSeq counts the incidents opened (incidentRecord.N).
+	IncidentSeq uint64 `json:"incidentSeq,omitempty"`
+	// Deletions are the recorded deletions of restricted volumes
+	// (volumedeletion.go).
+	Deletions []*volumeDeletion `json:"deletions,omitempty"`
 }
 
 // fenceEntry is one OSD blocklist entry and the obligations that need it.
@@ -135,7 +140,9 @@ func (f *fenceRef) same(o *fenceRef) bool {
 
 // incidentRecord is one data-integrity incident, open until acknowledged.
 type incidentRecord struct {
-	ID    string    `json:"id"`
+	ID string `json:"id"`
+	// N orders the incidents: the record's IncidentSeq when it opened.
+	N     uint64    `json:"n,omitempty"`
 	Entry string    `json:"entry"`
 	Kind  string    `json:"kind"`
 	At    time.Time `json:"at"`
@@ -162,6 +169,10 @@ type incidentRecord struct {
 	// Resolutions are the operators' volume integrity resolutions, by
 	// volume: each lifts the incident's restriction of that volume.
 	Resolutions map[string]*resolution `json:"resolutions,omitempty"`
+	// Retired are the volumes whose restriction was retired because their
+	// image is verified permanently deleted (disposition Deleted,
+	// volumedeletion.go), by volume.
+	Retired map[string]*retirement `json:"retired,omitempty"`
 }
 
 // acknowledgement is an operator's acknowledgement of an incident.
@@ -708,7 +719,8 @@ func (r *Runtime) reconcileEntries(tx *obligationTx, keys []string) (reconcileRe
 
 // open records a new incident on entry key, and returns it.
 func (o *obligations) open(key string, e *fenceEntry, kind string, until *time.Time, now time.Time) FenceIncident {
-	in := &incidentRecord{ID: newRecordID("incident-", o.Seq), Entry: key, Kind: kind, At: now, Until: until}
+	o.IncidentSeq++
+	in := &incidentRecord{ID: newRecordID("incident-", o.Seq), N: o.IncidentSeq, Entry: key, Kind: kind, At: now, Until: until}
 	pools, vols := map[string]bool{}, map[string]bool{}
 	for id, ref := range e.Refs {
 		in.Obligations = append(in.Obligations, id)
@@ -801,13 +813,16 @@ type FenceIncident struct {
 	// operator resolved; Resolved the resolutions.
 	Unresolved []string
 	Resolved   []VolumeResolution
+	// Deleted are the volumes whose restriction was retired because their
+	// image is verified permanently deleted.
+	Deleted []VolumeDeletion
 }
 
 func (in *incidentRecord) public() FenceIncident {
 	return FenceIncident{ID: in.ID, Entry: in.Entry, Kind: in.Kind, At: in.At, Until: in.Until,
 		Obligations: in.Obligations, Pools: in.Pools, Volumes: in.Volumes,
 		Reinstalled: in.Reinstalled != nil, Acknowledged: in.Acknowledged != nil, Note: in.Note,
-		AllVolumes: in.allVolumes(), Unresolved: in.unresolved(), Resolved: in.resolved()}
+		AllVolumes: in.allVolumes(), Unresolved: in.unresolved(), Resolved: in.resolved(), Deleted: in.deleted()}
 }
 
 // resolved returns the incident's volume resolutions, by volume.
@@ -915,9 +930,14 @@ func integrityOf(o *obligations, pool string) FenceIntegrity {
 
 // AuditFences checks every fence obligation's entry against the OSD
 // blocklist, reinstalls each that is missing, and returns the incidents
-// it opened (also reported: report). It finishes interrupted releases.
+// it opened (also reported: report). It finishes interrupted releases,
+// and retires the restrictions of deleted volumes verified gone.
 func (r *Runtime) AuditFences(ctx context.Context) ([]FenceIncident, error) {
 	res, _, err := r.audit(ctx)
+	if !errors.Is(err, errRecordLost) {
+		// Retire the restrictions of deleted volumes verified gone now.
+		r.retireDeletions(ctx)
+	}
 	return res.incidents, err
 }
 
@@ -984,6 +1004,9 @@ func (r *Runtime) startAuditor() *auditor {
 		for first := true; ; first = false {
 			wait := r.cfg.FenceAuditInterval
 			res, fi, err := r.audit(ctx)
+			if !errors.Is(err, errRecordLost) {
+				r.retireDeletions(ctx)
+			}
 			if errors.Is(err, errRecordLost) {
 				r.log.Error("FenceIntegrityHealthy=False ("+fi.Reason+"): "+fi.Message, "error", err)
 				if r.cfg.FenceIntegrity != nil {
