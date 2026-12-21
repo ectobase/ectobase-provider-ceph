@@ -57,7 +57,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs.StringVar(&c.options.Provisioner, "provisioner", "", "Provisioner of the VolumeClasses the pool serves (required).")
 	fs.StringVar(&capacity, "capacity", "", "Total size the pool offers, e.g. 10Ti (required).")
 	fs.StringVar(&poolLabels, "pool-labels", "", "Topology labels of the VolumePool, as k=v,k2=v2.")
-	fs.StringVar(&reachableFrom, "reachable-from", "", "Label selector over MachinePool labels from which the pool's volumes can be attached; empty means every pool.")
+	fs.StringVar(&reachableFrom, "reachable-from", "", "Label selector over ComputeCell labels from which the pool's volumes can be attached; empty means every cell.")
 	fs.DurationVar(&c.options.ResyncInterval, "resync-interval", volumeprovider.DefaultResyncInterval, "How often the endpoint is checked and the pool reported.")
 	fs.DurationVar(&c.options.CallTimeout, "call-timeout", volumeprovider.DefaultCallTimeout, "How long one ERI call may take.")
 	fs.BoolVar(&leaderElect, "leader-elect", true, "Enable leader election in central, so one volumeprovider per pool is active.")

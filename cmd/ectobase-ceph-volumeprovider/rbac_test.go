@@ -284,9 +284,11 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		}
 		return vol
 	}
+	// cellA is the ComputeCell the instance and its grants are committed to.
+	cellA := &runtimev1alpha1.CellObjectReference{Name: "cell-a", UID: "cell-a-uid"}
 	newGrant := func(vol *storagev1alpha1.Volume, name string) *runtimev1alpha1.VolumeAttachment {
 		t.Helper()
-		instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", "pool-a")
+		instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", cellA)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -297,7 +299,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 			}},
 			Spec: runtimev1alpha1.VolumeAttachmentSpec{
 				VolumeRef: runtimev1alpha1.LocalObjectReference{Name: vol.Name}, InstanceName: "web.e1", InstanceUID: instance, Volume: "root",
-				Epoch: 1, Mode: runtimev1alpha1.GrantModeActive, PoolRef: &runtimev1alpha1.LocalObjectReference{Name: "pool-a"},
+				Epoch: 1, Mode: runtimev1alpha1.GrantModeActive, CellRef: cellA,
 			},
 		}
 		if err := c.Create(ctx, va); err != nil {

@@ -108,7 +108,7 @@ monitors (a failover) has one again by then, and is spared unless fenced. What t
 fenced user that has a monitor session, watches the image or owns its
 lock is cut off when Fence returns (each OSD applies the blocklist with the
 OSD map the next holder's operations carry). **A lost host** (core's
-reasons `HostLost` and `PoolLost`, which carry the host's storage addresses
+reasons `HostLost` and `CellLost`, which carry the host's storage addresses
 in `host_addresses`): Fence also blocklists each address (`ceph osd
 blocklist range add`, as a `/32` or `/128`), so every Ceph client at the
 host's storage addresses is cut off, also one with no monitor session,

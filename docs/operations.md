@@ -453,7 +453,7 @@ DeleteVolume. Unpublish revokes the same way, so a released key's open
 sessions end too; a session it still finds (a client not unmapped) is
 fenced until 2106 like a Fence's, and so is one DeleteVolume finds.
 
-**A lost host** (reasons `HostLost` and `PoolLost`): core sends the host's
+**A lost host** (reasons `HostLost` and `CellLost`): core sends the host's
 storage-network addresses in `host_addresses`, and Fence first blocklists
 each (`ceph osd blocklist range add <ip>/32`, or `/128`), until 2106,
 then waits for the OSD map.

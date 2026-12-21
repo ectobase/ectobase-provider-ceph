@@ -19,7 +19,7 @@ import (
 
 // fenceHosts cuts off every Ceph client at a lost host's addresses (the
 // FenceRequest's host_addresses: core sets them only for the reasons
-// HostLost and PoolLost): each address becomes an OSD blocklist range of
+// HostLost and CellLost): each address becomes an OSD blocklist range of
 // that one IP (a /32 or /128), a fence obligation of batch b, until 2106.
 // That catches a client Fence cannot see by its entity: one of the
 // host that had no monitor session, watch or lock at the Fence, but whose
