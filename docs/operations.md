@@ -12,22 +12,26 @@ Both are supported, for each part.
   images `ghcr.io/ectobase/ectobase-ceph-volumeprovider` and
   `…-volumeplugin` (`make images`; set `image.tag` to the revision it prints).
   - `volumePools[]`: one volumeprovider Deployment per VolumePool, in
-    central, with the Secrets of its `ceph.conf` (key `ceph.conf`) and the
-    provider user's keyring (key `keyring`). It runs as uid 65532 with a
+    central, in the namespace `ectobase-providers` whatever the release's
+    (see *Provider identity*), with the Secrets of its `ceph.conf` (key
+    `ceph.conf`) and the provider user's keyring (key `keyring`), both in
+    `ectobase-providers`. It runs as uid 65532 with a
     read-only root; `--state-dir` (the imports' scratch space) is an
     emptyDir unless `volumeprovider.stateVolume` names a larger volume.
   - The volumeprovider's RBAC in central is what core's volumeprovider
-    does: it watches the pool's Volumes and VolumeAttachments, the
-    VolumeClasses, VolumePools and Fences; patches its finalizers and the
-    status of Volumes, VolumeAttachments and Fences; creates (applies) its
-    VolumePool and updates its status; holds its leader-election Lease
+    does: it watches the pool's Volumes, VolumeAttachments and
+    HostProviderStatus reports, the VolumeClasses, VolumePools and Fences;
+    patches its finalizers and the status of Volumes, VolumeAttachments
+    and Fences; applies its VolumePool's labels (`patch`; it never creates
+    the pool) and updates its status; holds its leader-election Lease
     (`get`, `create`, `update`); and records events. It deletes nothing
     and has no access to the compute group. Volumes and VolumeAttachments
     need no `create`: a finalizer apply to one deleted since the cache
     read it is guarded by its UID, and the apiserver answers it with a
     "uid mismatch" conflict, not a create. `TestRunWithTheChartsRBAC`
     shows the rules suffice: it runs the volumeprovider as the chart's
-    ServiceAccount (impersonated) against envtest and core's apiserver.
+    ServiceAccount (impersonated, with its UID) against envtest and core's
+    apiserver.
   - Secrets: the volumeprovider reads one kind, the pull Secret a sourced
     Volume names (`spec.source.image.pullSecretRef`), in the Volume's
     namespace when its import starts. `volumeprovider.secretAccess` says
@@ -70,6 +74,44 @@ Both are supported, for each part.
     volumeplugin's says `Unconfined`, which privileged containers are anyway
     (and RuntimeDefault refuses the keyring calls a mapping makes).
   - Every flag is a `flags` value, at the binary's default.
+
+## Provider identity
+
+Central admits a VolumePool's facts (its status, its entries of each
+Fence, its HostProviderStatus reports, its Volumes' `FenceIntegrity`
+condition) only from the identity the pool registers: a ServiceAccount of
+the namespace `ectobase-providers`, by name and UID, in the pool's
+`spec.identityRef` (core's `docs/deployment.md`, *Provider identities*).
+The provider never creates its VolumePool. An operator, in this order:
+
+1. creates the namespace `ectobase-providers`, and in it the Secrets of
+   the pool's `ceph.conf` and keyring;
+2. creates the ServiceAccount (the chart's
+   `<release>-volumeprovider-<volumePools[].name>`, one per pool; with
+   systemd, any ServiceAccount of `ectobase-providers` whose token the
+   provider's `--kubeconfig` holds) and binds it the volumeprovider's
+   roles (the chart's ClusterRole `<release>-volumeprovider`);
+3. creates the VolumePool, named the provider's `--pool`, registering the
+   ServiceAccount as it creates it:
+   `spec: {identityRef: {name: <ServiceAccount>, uid: <its UID>}}`;
+4. starts the provider.
+
+With the chart, step 2 is the install, and the Deployment's pods exit
+until step 3 is done: at startup the provider reads its VolumePool and
+asks central who it is (a SelfSubjectReview), and exits with an error
+naming the cause while the pool is missing, registers no identity, or
+registers another than the one it runs as. Register the identity in the
+VolumePool's create, not in a later update of a pool created without it:
+central tracks no field owner of a pool created with no fields until its
+first server-side apply, so the provider's first apply of its labels
+would take over `spec.identityRef`, which central refuses (the pool's
+status then stays unreported). A recreated ServiceAccount is another
+identity: register its new UID. Leave `spec.hostReadiness` unset: the
+provider does not assess hosts (ERI `AssessHosts`), so with `Required`
+no placement needing the pool succeeds (it logs an error at startup).
+
+kube-apiserver must forward the user's UID to central
+(`--requestheader-uid-headers=X-Remote-Uid`), as core requires.
 
 ## The pool
 
@@ -237,7 +279,10 @@ instance).
 The other core flags (`--kubeconfig`, `--pool-labels`, `--reachable-from`,
 `--resync-interval`, `--call-timeout`, `--leader-elect`,
 `--leader-election-namespace`, `--metrics-bind-address`) keep core's
-meaning. Every VolumeClass whose provisioner equals `--provisioner` is
+meaning; `--leader-election-namespace` defaults to `ectobase-providers`,
+the namespace the provider runs in. `--kubeconfig` (or the in-cluster
+config) must authenticate as the identity the VolumePool registers
+(*Provider identity*). Every VolumeClass whose provisioner equals `--provisioner` is
 served; class parameters are ignored.
 
 Requirements:

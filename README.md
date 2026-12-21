@@ -287,8 +287,9 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   central (envtest's kube-apiserver and etcd, downloaded into `bin/k8s` by
   `make envtest-assets`, and core's `ectobase-apiserver`, a Go tool of
   `go.mod`) and the volumeprovider as the chart's ServiceAccount, with
-  only the chart's roles: a Volume and a grant are made and removed, and
-  no request is refused.
+  only the chart's roles: it refuses to start until its VolumePool exists
+  and registers that identity, then a Volume and a grant are made and
+  removed, and no request is refused.
 - A whole `make test` takes a few minutes.
 - A Ceph version bump in nixpkgs changes the image tag: update
   `CEPH_TEST_IMAGE` in the Makefile and `cephtest.DefaultImage`, and the
