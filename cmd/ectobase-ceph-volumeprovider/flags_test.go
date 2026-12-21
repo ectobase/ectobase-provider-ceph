@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
@@ -76,14 +77,16 @@ func TestParseFlagsRejects(t *testing.T) {
 	}
 }
 
-// TestParseFlagsCoreDefaults: the core flags keep core's defaults.
+// TestParseFlagsCoreDefaults: the core flags keep core's defaults, except
+// the leader-election Lease, which is in the providers' namespace the
+// provider runs in.
 func TestParseFlagsCoreDefaults(t *testing.T) {
 	c, err := parseFlags(slices.Clone(required))
 	if err != nil {
 		t.Fatal(err)
 	}
 	o := c.options
-	if o.DisableLeaderElection || o.LeaderElectionNamespace != volumeprovider.DefaultLeaderElectionNamespace ||
+	if o.DisableLeaderElection || o.LeaderElectionNamespace != runtimev1alpha1.ProviderNamespace ||
 		o.ResyncInterval != volumeprovider.DefaultResyncInterval || o.CallTimeout != volumeprovider.DefaultCallTimeout ||
 		o.MetricsBindAddress != "0" || o.ReachableFrom != nil || o.Labels != nil {
 		t.Fatalf("defaults %+v", o)

@@ -20,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/probe"
@@ -67,6 +68,16 @@ func start(ctx context.Context, c *config) int {
 	if opts.Config, err = restConfig(c.kubeconfig); err != nil {
 		log.Error(err, "loading central's kubeconfig")
 		return 1
+	}
+	pool, err := registeredPool(ctx, opts.Config, opts.Pool)
+	if err != nil {
+		log.Error(err, "checking the pool's registration")
+		return 1
+	}
+	if pool.Spec.HostReadiness == storagev1alpha1.HostReadinessRequired {
+		// It does not implement AssessHosts: its hosts' reports stay
+		// unassessed, and every placement needing the pool is blocked.
+		log.Error(nil, "the VolumePool requires per-host readiness (spec.hostReadiness: Required), which this provider does not report: no placement needing the pool succeeds", "pool", opts.Pool)
 	}
 	c.ceph.Log = slog.New(logr.ToSlogHandler(ctrl.Log.WithName("rbdruntime")))
 	if c.ceph.FenceIncident, c.ceph.FenceIntegrity, err = incidentReporter(ctx, opts.Config, c.options.Pool); err != nil {

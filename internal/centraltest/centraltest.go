@@ -87,6 +87,12 @@ func Start(out io.Writer) (*Central, error) {
 		}
 	}
 	env := &envtest.Environment{}
+	// kube-apiserver forwards the user's UID to central (1.33's
+	// RemoteRequestHeaderUID), which reads it only when the
+	// extension-apiserver-authentication ConfigMap names the header that
+	// this flag publishes: central admits a provider's facts only from its
+	// registered identity, by name and UID.
+	env.ControlPlane.GetAPIServer().Configure().Set("requestheader-uid-headers", "X-Remote-Uid")
 	ext := &utilsenvtest.EnvironmentExtensions{APIServiceDirectoryPaths: []string{dir}, ErrorIfAPIServicePathIsMissing: true}
 	cfg, err := utilsenvtest.StartWithExtensions(env, ext)
 	if err != nil {

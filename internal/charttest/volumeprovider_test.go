@@ -20,7 +20,9 @@ func pool(t *testing.T, args ...string) []*unstructured.Unstructured {
 		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p","provisioner":"x","capacity":"1Gi","ceph-pool":"rbd"}}]`}, args...)...)
 }
 
-const serviceAccount = charttest.Release + "-volumeprovider"
+// serviceAccount is the identity of pool "a"'s volumeprovider, in the
+// providers' namespace whatever the release's.
+const serviceAccount, providerNamespace = charttest.Release + "-volumeprovider-a", "ectobase-providers"
 
 func rules(t *testing.T, role *unstructured.Unstructured) []map[string]any {
 	t.Helper()
@@ -60,7 +62,7 @@ func bound(t *testing.T, objs []*unstructured.Unstructured) (cluster []string, n
 		subjects, _, _ := unstructured.NestedSlice(o.Object, "subjects")
 		if !slices.ContainsFunc(subjects, func(s any) bool {
 			m := s.(map[string]any)
-			return m["kind"] == "ServiceAccount" && m["name"] == serviceAccount && m["namespace"] == charttest.Namespace
+			return m["kind"] == "ServiceAccount" && m["name"] == serviceAccount && m["namespace"] == providerNamespace
 		}) {
 			continue
 		}
@@ -166,13 +168,14 @@ func TestVolumeproviderRole(t *testing.T) {
 		{storage, "volumes", "get list watch patch"},
 		{storage, "volumes/status", "patch"},
 		{storage, "volumeclasses", "get list watch"},
-		// The pool's apply (creates it) and its status update.
-		{storage, "volumepools", "get list watch create patch"},
+		// The pool's labels' apply (it never creates the pool) and its status update.
+		{storage, "volumepools", "get list watch patch"},
 		{storage, "volumepools/status", "update"},
 		{runtime, "volumeattachments", "get list watch patch"},
 		{runtime, "volumeattachments/status", "patch"},
 		{runtime, "fences", "get list watch"},
 		{runtime, "fences/status", "patch"},
+		{runtime, "hostproviderstatuses", "get list watch"},
 		{"coordination.k8s.io", "leases", "get create update"},
 		{"", "events", "create patch"},
 	} {
@@ -182,7 +185,8 @@ func TestVolumeproviderRole(t *testing.T) {
 			}
 		}
 	}
-	if grants(all, storage, "volumes", "update") || grants(all, storage, "volumeclasses", "patch") || grants(all, runtime, "fences", "patch") {
+	if grants(all, storage, "volumes", "update") || grants(all, storage, "volumeclasses", "patch") || grants(all, runtime, "fences", "patch") ||
+		grants(all, storage, "volumepools", "create") || grants(all, runtime, "hostproviderstatuses", "create") {
 		t.Errorf("the role grants more than core's volumeprovider uses: %v", all)
 	}
 }

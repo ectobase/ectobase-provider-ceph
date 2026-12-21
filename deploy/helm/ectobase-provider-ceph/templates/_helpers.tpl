@@ -49,3 +49,28 @@ app.kubernetes.io/managed-by: {{ $root.Release.Service }}
 app.kubernetes.io/instance: {{ $root.Release.Name }}
 app.kubernetes.io/component: {{ index . 1 }}
 {{- end -}}
+
+{{- /*
+The Ceph chart's own helpers.
+*/ -}}
+
+{{/* The namespace of the volumeproviders and their ServiceAccounts: central
+admits a provider's facts only from a ServiceAccount of ectobase-providers
+(core's runtimev1alpha1.ProviderNamespace). */}}
+{{- define "ectobase-ceph.providerNamespace" -}}
+ectobase-providers
+{{- end -}}
+
+{{/* The ServiceAccount of a VolumePool's volumeprovider: (list $ "<pool entry name>"). */}}
+{{- define "ectobase-ceph.serviceAccount" -}}
+{{ (index . 0).Release.Name }}-volumeprovider-{{ index . 1 }}
+{{- end -}}
+
+{{/* Every volumeprovider ServiceAccount, as RBAC subjects: $. */}}
+{{- define "ectobase-ceph.serviceAccountSubjects" -}}
+{{- range .Values.volumePools }}
+- kind: ServiceAccount
+  name: {{ include "ectobase-ceph.serviceAccount" (list $ .name) }}
+  namespace: {{ include "ectobase-ceph.providerNamespace" $ }}
+{{- end }}
+{{- end -}}

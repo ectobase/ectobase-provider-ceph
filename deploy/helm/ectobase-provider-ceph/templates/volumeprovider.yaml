@@ -3,19 +3,28 @@
 {{- if not (has $access (list "cluster" "namespaces" "none")) }}
 {{- fail (printf "volumeprovider.secretAccess must be cluster, namespaces or none, not %q" (toString $access)) }}
 {{- end }}
+{{- range .Values.volumePools }}
+---
+# The pool's provider identity: central admits the pool's facts only from
+# the ServiceAccount its VolumePool registers (spec.identityRef, by name and
+# UID), one of the namespace ectobase-providers. An operator creates the
+# VolumePool with it before the volumeprovider starts.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ .Release.Name }}-volumeprovider
-  namespace: {{ .Release.Namespace }}
+  name: {{ include "ectobase-ceph.serviceAccount" (list $ .name) }}
+  namespace: {{ include "ectobase-ceph.providerNamespace" $ }}
   labels:
-    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
+    {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
+    ectobase.dev/volume-pool: {{ .name }}
+{{- end }}
 ---
 # What core's volumeprovider (pkg/volumeprovider) does in central: it caches
-# the pool's Volumes and VolumeAttachments, the VolumeClasses, VolumePools
-# and Fences; adds and drops its finalizers (patch) and applies their
-# status; applies its VolumePool (create on the first apply) and updates
-# its status; holds the leader-election Lease; and records events.
+# the pool's Volumes, VolumeAttachments and HostProviderStatus reports, the
+# VolumeClasses, VolumePools and Fences; adds and drops its finalizers
+# (patch) and applies their status; applies its VolumePool's labels (it
+# never creates the pool) and updates its status; holds the leader-election
+# Lease; and records events.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -34,7 +43,7 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.ectobase.dev"]
     resources: ["volumepools"]
-    verbs: ["get", "list", "watch", "create", "patch"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["storage.ectobase.dev"]
     resources: ["volumepools/status"]
     verbs: ["update"]
@@ -45,7 +54,7 @@ rules:
     resources: ["volumeattachments/status", "fences/status"]
     verbs: ["patch"]
   - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["fences"]
+    resources: ["fences", "hostproviderstatuses"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
@@ -65,9 +74,7 @@ roleRef:
   kind: ClusterRole
   name: {{ .Release.Name }}-volumeprovider
 subjects:
-  - kind: ServiceAccount
-    name: {{ .Release.Name }}-volumeprovider
-    namespace: {{ .Release.Namespace }}
+  {{- include "ectobase-ceph.serviceAccountSubjects" . | trim | nindent 2 }}
 {{- if or (eq $access "cluster") (and (eq $access "namespaces") .Values.volumeprovider.secretNamespaces) }}
 ---
 # The pull Secrets of sourced Volumes (spec.source.image.pullSecretRef),
@@ -96,9 +103,7 @@ roleRef:
   kind: ClusterRole
   name: {{ .Release.Name }}-volumeprovider-secrets
 subjects:
-  - kind: ServiceAccount
-    name: {{ .Release.Name }}-volumeprovider
-    namespace: {{ .Release.Namespace }}
+  {{- include "ectobase-ceph.serviceAccountSubjects" . | trim | nindent 2 }}
 {{- else }}
 {{- range .Values.volumeprovider.secretNamespaces }}
 ---
@@ -114,9 +119,7 @@ roleRef:
   kind: ClusterRole
   name: {{ $.Release.Name }}-volumeprovider-secrets
 subjects:
-  - kind: ServiceAccount
-    name: {{ $.Release.Name }}-volumeprovider
-    namespace: {{ $.Release.Namespace }}
+  {{- include "ectobase-ceph.serviceAccountSubjects" $ | trim | nindent 2 }}
 {{- end }}
 {{- end }}
 {{- end }}
@@ -131,7 +134,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $name }}
-  namespace: {{ $.Release.Namespace }}
+  namespace: {{ include "ectobase-ceph.providerNamespace" $ }}
   labels:
     {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
     ectobase.dev/volume-pool: {{ .name }}
@@ -147,7 +150,7 @@ spec:
         {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 8 }}
         ectobase.dev/volume-pool: {{ .name }}
     spec:
-      serviceAccountName: {{ $.Release.Name }}-volumeprovider
+      serviceAccountName: {{ include "ectobase-ceph.serviceAccount" (list $ .name) }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532

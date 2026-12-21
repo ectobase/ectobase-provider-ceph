@@ -4,9 +4,16 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# One volumeprovider Deployment per VolumePool, in central. Each entry's
-# flags are merged over volumeprovider.flags; its ceph.conf and keyring come
-# from Secrets (keys "ceph.conf" and "keyring").
+# One volumeprovider Deployment per VolumePool, in central, in the namespace
+# ectobase-providers (which must exist), whatever the release's namespace:
+# each runs as its own ServiceAccount <release>-volumeprovider-<name> there,
+# the provider identity its VolumePool registers. Before the provider
+# starts, an operator creates the VolumePool (named flags.pool) with
+# spec.identityRef: {name: <release>-volumeprovider-<name>, uid: <its
+# UID>}; the provider never creates it, and exits while it is missing or
+# names another identity. Each entry's flags are merged over
+# volumeprovider.flags; its ceph.conf and keyring come from Secrets of
+# ectobase-providers (keys "ceph.conf" and "keyring").
 #   - name: ceph-a
 #     cephConfSecret: ceph-conf
 #     keyringSecret: ceph-keyring
@@ -59,7 +66,7 @@ volumeprovider:
     import-timeout: 6h
     kubeconfig: ""
     leader-elect: true
-    leader-election-namespace: ectobase-system
+    leader-election-namespace: ectobase-providers
     lock-timeout: 30s
     max-concurrent-imports: 4
     max-import-attempts: 5

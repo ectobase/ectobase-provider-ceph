@@ -1,24 +1,30 @@
 ---
 # Source: ectobase-provider-ceph/templates/volumeprovider.yaml
+# The pool's provider identity: central admits the pool's facts only from
+# the ServiceAccount its VolumePool registers (spec.identityRef, by name and
+# UID), one of the namespace ectobase-providers. An operator creates the
+# VolumePool with it before the volumeprovider starts.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: ectobase-provider-ceph-volumeprovider
-  namespace: ectobase-system
+  name: ectobase-provider-ceph-volumeprovider-ceph-a
+  namespace: ectobase-providers
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
     app.kubernetes.io/component: volumeprovider
     app.kubernetes.io/name: ectobase-provider-ceph
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
+    ectobase.dev/volume-pool: ceph-a
 
 ---
 # Source: ectobase-provider-ceph/templates/volumeprovider.yaml
 # What core's volumeprovider (pkg/volumeprovider) does in central: it caches
-# the pool's Volumes and VolumeAttachments, the VolumeClasses, VolumePools
-# and Fences; adds and drops its finalizers (patch) and applies their
-# status; applies its VolumePool (create on the first apply) and updates
-# its status; holds the leader-election Lease; and records events.
+# the pool's Volumes, VolumeAttachments and HostProviderStatus reports, the
+# VolumeClasses, VolumePools and Fences; adds and drops its finalizers
+# (patch) and applies their status; applies its VolumePool's labels (it
+# never creates the pool) and updates its status; holds the leader-election
+# Lease; and records events.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -41,7 +47,7 @@ rules:
     verbs: ["get", "list", "watch"]
   - apiGroups: ["storage.ectobase.dev"]
     resources: ["volumepools"]
-    verbs: ["get", "list", "watch", "create", "patch"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["storage.ectobase.dev"]
     resources: ["volumepools/status"]
     verbs: ["update"]
@@ -52,7 +58,7 @@ rules:
     resources: ["volumeattachments/status", "fences/status"]
     verbs: ["patch"]
   - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["fences"]
+    resources: ["fences", "hostproviderstatuses"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
@@ -79,8 +85,8 @@ roleRef:
   name: ectobase-provider-ceph-volumeprovider
 subjects:
   - kind: ServiceAccount
-    name: ectobase-provider-ceph-volumeprovider
-    namespace: ectobase-system
+    name: ectobase-provider-ceph-volumeprovider-ceph-a
+    namespace: ectobase-providers
 
 ---
 # Source: ectobase-provider-ceph/templates/volumeplugin.yaml
@@ -211,7 +217,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: ectobase-provider-ceph-volumeprovider-ceph-a
-  namespace: ectobase-system
+  namespace: ectobase-providers
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
     app.kubernetes.io/component: volumeprovider
@@ -236,7 +242,7 @@ spec:
         app.kubernetes.io/managed-by: Helm
         ectobase.dev/volume-pool: ceph-a
     spec:
-      serviceAccountName: ectobase-provider-ceph-volumeprovider
+      serviceAccountName: ectobase-provider-ceph-volumeprovider-ceph-a
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -264,7 +270,7 @@ spec:
             - "--import-throughput-window=1m"
             - "--import-timeout=6h"
             - "--leader-elect=true"
-            - "--leader-election-namespace=ectobase-system"
+            - "--leader-election-namespace=ectobase-providers"
             - "--lock-timeout=30s"
             - "--max-concurrent-imports=4"
             - "--max-import-attempts=5"
