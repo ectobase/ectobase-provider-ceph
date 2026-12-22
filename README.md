@@ -53,10 +53,12 @@ osd 'allow pool=<pool> namespace="" object_prefix rbd_info class rbd metadata_li
 watches its image; it cannot create images, raw objects of other names,
 reach the record, another volume, or any monitor command that changes the
 cluster (no `osd blocklist`: `profile rbd` would let it blocklist any
-address, `IP:0/0` too). Two kernel clients of a migration hand the image's
-exclusive lock over on request; a client that finds a dead owner's lock
-cannot blocklist it (`EACCES`: its I/O fails until the provider's Fence
-blocklists the owner and breaks the lock).
+address, `IP:0/0` too). Every read-write mapping is exclusive: a second
+one fails until the first is unmapped or fenced, and a live migration
+moves the writer authority at its Promote (the writer handoff; see
+docs/operations.md); a client that finds a dead owner's lock cannot
+blocklist it (its map fails until the provider's Fence blocklists the
+owner and breaks the lock).
 
 What the caps cannot refuse, and what bounds it:
 - **Snapshots.** The monitors allow unmanaged-snap operations to any client
@@ -280,9 +282,10 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
 - `pkg/rbdruntime` and `pkg/krbdplugin` run core's conformance suites
   (`TestConformance`; krbdplugin's also on a fake kernel,
   `TestConformanceFake`, in `make test`); `test/endtoend` imports a
-  qcow2+zstd disk, publishes, stages and reads it through krbd, and runs a
-  volume across two nodes (migration, the lock handover, Promote, Fence,
-  a re-stage).
+  qcow2+zstd disk, publishes, stages and reads it through krbd, and runs the
+  writer handoff of a live migration across simulated hosts (A→B→C→A with
+  a writing guest, crashes of the provider and of the agent mid-handoff,
+  an abort, the target dying after it), under `make test-vm`.
 - `cmd/ectobase-ceph-volumeprovider`'s `TestRunWithTheChartsRBAC` runs
   central (envtest's kube-apiserver and etcd, downloaded into `bin/k8s` by
   `make envtest-assets`, and core's `ectobase-apiserver`, a Go tool of
@@ -307,9 +310,14 @@ provider's cephx caps, host requirements, Fencing and egress.
   `rbd_qos_*` settings), no snapshots or clones, no image cache across volumes.
 - The VolumePlugin needs root and the `rbd` module: krbd, unlike the earlier
   qemu-storage-daemon node, cannot run unprivileged.
-- A client that meets a dead owner's lock fails its I/O (`EACCES`) until
-  the provider's Fence breaks the lock; core fences before the next epoch
-  runs.
+- A mapping that meets a dead owner's lock fails until the provider's
+  Fence breaks the lock; core fences before the next epoch runs.
+- A volume mapped read-write does not grow: ExpandVolume is `CONFLICT`
+  until it is unstaged (its exclusive owner keeps the lock, and Ceph grows
+  an image only under it).
+- The writer handoff of a live migration is experimental
+  (`--experimental-volume-writer-handoff`): qualified by a reduced run
+  only (docs/operations.md, *Live migration: the writer handoff*).
 - Live migration of a staged volume needs a hypervisor that drains
   in-flight requests before the switchover (cloud-hypervisor's virtio-blk
   does); the earlier qemu-storage-daemon vhost-user-blk node lost them.

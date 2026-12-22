@@ -107,6 +107,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		return nil
 	})
 	fs.StringVar(&c.ceph.AttachmentKeyType, "attachment-key-type", "", "cephx key type of the attachments' users (client.ecto-*): aes or aes256k; empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must allow it (auth_allowed_ciphers).")
+	fs.BoolVar(&c.ceph.ExperimentalWriterHandoff, "experimental-volume-writer-handoff", false, "Advertise the writer handoff of a live migration (eri.ectobase.dev/volume-writer-handoff), experimental: only on a Ceph release it was qualified on (20.2), with the hosts' kernels docs/operations.md lists. Off: core migrates no volume of the pool live.")
 	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumeprovider dials it.")
 	c.zap.BindFlags(fs)
 	return fs, func() (*config, error) {

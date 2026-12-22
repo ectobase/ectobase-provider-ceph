@@ -27,6 +27,7 @@ Wants=network-online.target
 
 [Service]
 ExecStartPre=-/sbin/modprobe rbd
+ExecStartPre=-/sbin/modprobe dm_mod
 ExecStart=/usr/bin/ectobase-ceph-volumeplugin
 KillMode=process
 Restart=always

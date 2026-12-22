@@ -38,7 +38,8 @@ spec:
       {{- end }}
       {{- if .Values.volumeplugin.loadModules }}
       initContainers:
-        # Loads rbd unless /sys/module has it (files/load-modules.sh), with
+        # Loads rbd and dm_mod (a migration target's device-mapper staging)
+        # unless /sys/module has them (files/load-modules.sh), with
         # the image's static sh and modprobe (/opt/ectobase/bin), which the
         # host's /nix/store does not hide.
         - name: modules
@@ -50,6 +51,7 @@ spec:
             - {{ .Files.Get "files/load-modules.sh" | quote }}
             - load-modules.sh
             - rbd
+            - dm_mod
           resources:
             {{- toYaml .Values.volumeplugin.resources | nindent 12 }}
           securityContext:

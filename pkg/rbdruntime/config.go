@@ -160,6 +160,16 @@ type Config struct {
 	// that exists keeps its key. The imports' users (qemu-img, librbd) keep
 	// the monitors' type.
 	AttachmentKeyType string
+	// ExperimentalWriterHandoff advertises the writer handoff
+	// (eri.ectobase.dev/volume-writer-handoff, design §4.24) when every
+	// daemon of the cluster runs a Ceph release the handoff was qualified
+	// on (QualifiedCephReleases), so central lets its volumes migrate
+	// live. Experimental: qualified by the reduced run only (plan B CW.4,
+	// reduced; docs/operations.md), with the krbd kernels documented
+	// there. Off: the handoff still runs for a target's Promote; the
+	// capability is not advertised, and core migrates no volume of the
+	// pool live.
+	ExperimentalWriterHandoff bool
 	// FenceAuditInterval is how often every fence obligation's blocklist
 	// entry is checked, and added again if it is missing (a data-integrity
 	// incident when it was installed: FenceIncident); the first check runs

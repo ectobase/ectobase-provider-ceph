@@ -46,6 +46,10 @@ type Runtime struct {
 	// is about to be retired, with the verification's outcome, which it may
 	// replace; an error fails the retirement (a crash before it).
 	beforeRetire func(ok bool, check string) (bool, string, error)
+
+	// writerHandoff: the capability is advertised
+	// (Config.ExperimentalWriterHandoff, on a qualified cluster).
+	writerHandoff bool
 }
 
 // New connects to Ceph and returns a Runtime. Close it.
@@ -89,6 +93,19 @@ func New(cfg Config) (*Runtime, error) {
 	// failure is retried at the first revocation.
 	if _, err := c.blocklistExpiry(); err != nil {
 		r.log.Warn("reading the blocklist expiry", "error", err)
+	}
+	if cfg.ExperimentalWriterHandoff {
+		ok, versions, err := c.writerHandoffQualified()
+		switch {
+		case err != nil:
+			c.close()
+			return nil, fmt.Errorf("reading the cluster's versions for the writer handoff: %w", err)
+		case !ok:
+			r.log.Warn("not advertising the writer handoff: the cluster runs a Ceph release it was not qualified on", "versions", versions, "qualified", QualifiedCephReleases)
+		default:
+			r.writerHandoff = true
+			r.log.Warn("advertising the writer handoff (experimental): volumes of the pool may migrate live", "versions", versions)
+		}
 	}
 	r.reaper = r.startReaper()
 	r.auditor = r.startAuditor()

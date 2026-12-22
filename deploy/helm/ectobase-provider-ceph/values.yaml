@@ -56,6 +56,7 @@ volumeprovider:
     capacity: ""
     ceph-pool: ""
     ceph-user: admin
+    experimental-volume-writer-handoff: false
     fence-blocklists-hosts: false
     fence-record-pool: ""
     fence-session-grace: 10s
