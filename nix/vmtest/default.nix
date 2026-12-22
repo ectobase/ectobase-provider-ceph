@@ -52,8 +52,9 @@ let
     boot.kernelPackages = lib.mkIf (kernelPackages != null) kernelPackages;
     virtualisation.memorySize = 2048;
     virtualisation.diskSize = 2048;
-    boot.kernelModules = [ "rbd" ];
-    environment.systemPackages = with pkgs; [ ceph keyutils util-linux jq strace ];
+    # rbd, and device-mapper for a migration target's staging.
+    boot.kernelModules = [ "rbd" "dm_mod" ];
+    environment.systemPackages = with pkgs; [ ceph keyutils util-linux jq strace lvm2 ];
   };
 in
 {

@@ -66,6 +66,13 @@ test: image ## Run every test (needs Docker; the Ceph tests start the test image
 VMTEST_BIN ?= $(CURDIR)/bin/vmtest
 VMTEST_RUN ?=
 
+# The rows of core's VolumePlugin suite that hold two read-write holders
+# of one volume staged on one host at once (a supersession, or a dual
+# hold promoted there): on krbd every read-write mapping is exclusive, so
+# the second is refused, by design (§4.24). TestConformanceFake runs them;
+# the writer handoff's own specs run the dual hold across hosts.
+KRBD_CONFORMANCE_SKIP := TestConformance/(a_superseded_holder|dual-hold|Promote_is_a_no-op|Promote_below_the_active_epoch|a_promoted_holder_is_re-acquired|Unstage_always_succeeds)
+
 # vmtest-driver runs flake check $(1)'s test driver, with the binaries of
 # $(VMTEST_BIN).
 define vmtest-driver
@@ -80,6 +87,7 @@ test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, 
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/cephtest.test ./internal/cephtest
 	echo 'TestCreateAndRemoveImage|TestVolumesAndUsers|TestReadOnlyUser' > $(VMTEST_BIN)/cephtest.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdplugin.test ./pkg/krbdplugin
+	echo '$(KRBD_CONFORMANCE_SKIP)' > $(VMTEST_BIN)/krbdplugin.test.skip
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	$(call vmtest-driver,vm-krbd)
 

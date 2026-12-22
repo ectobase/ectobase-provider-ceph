@@ -20,7 +20,9 @@ for test in sorted(os.listdir(bindir)):
     hostA.copy_from_host(f"{bindir}/{test}", f"/root/{test}")
     # <test>.run, next to a binary, limits it to the tests it names.
     only = open(f"{bindir}/{test}.run").read().strip() if os.path.exists(f"{bindir}/{test}.run") else run
-    args = "-test.v -test.count=1 -test.timeout=20m" + (f" -test.run '{only}'" if only else "")
+    # <test>.skip, next to a binary, skips the tests it names.
+    skip = open(f"{bindir}/{test}.skip").read().strip() if os.path.exists(f"{bindir}/{test}.skip") else ""
+    args = "-test.v -test.count=1 -test.timeout=20m" + (f" -test.run '{only}'" if only else "") + (f" -test.skip '{skip}'" if skip else "")
     status, out = hostA.execute(f"cd /tmp && {env} /root/{test} {args} 2>&1", timeout=1500)
     hostA.log(f"=== {test} (exit {status}) ===\n{out}")
     if status != 0:
