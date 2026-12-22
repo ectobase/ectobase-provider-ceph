@@ -38,6 +38,8 @@ type Options struct {
 
 	// kernel maps and unmaps; tests replace it. Default: sysfs.
 	kernel kernel
+	// dm is device-mapper; tests replace it. Default: its ioctls.
+	dm devMapper
 	// deviceGID is DeviceGroup's id, or -1.
 	deviceGID int
 }
@@ -59,6 +61,9 @@ func (o *Options) complete() error {
 	}
 	if o.kernel == nil {
 		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev", mapTimeout: o.MapTimeout, nodeGrace: nodeGrace, mknod: mknod, log: o.Log}
+	}
+	if o.dm == nil {
+		o.dm = &ioctlMapper{dev: "/dev", mknod: mknod}
 	}
 	o.deviceGID = -1
 	if o.DeviceGroup != "" {

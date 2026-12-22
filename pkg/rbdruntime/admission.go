@@ -48,6 +48,7 @@ var errAccessRefused = errors.New("new access refused")
 // volume (verb names it), under the fence record's lock, once the pool's
 // fence integrity is verified there; it refuses (errAccessRefused)
 // otherwise, and while the record is lost (errRecordLost).
+// A nil grant checks only.
 func (r *Runtime) grantUnderFenceIntegrity(ctx context.Context, verb, volume string, grant func() error) error {
 	var res reconcileResult
 	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
@@ -66,6 +67,10 @@ func (r *Runtime) grantUnderFenceIntegrity(ctx context.Context, verb, volume str
 		// the volume's (volumeintegrity.go).
 		if err := volumeAdmissible(tx.o, r.cfg.Pool, volume); err != nil {
 			return fmt.Errorf("%s of volume %s: %w", verb, volume, err)
+		}
+		if grant == nil {
+			// A check only (checkFenceIntegrity).
+			return nil
 		}
 		if r.granting != nil {
 			r.granting()
@@ -105,4 +110,12 @@ func admissible(o *obligations, res reconcileResult, pool string) error {
 		return fmt.Errorf("the fence entries %s of standing obligations are not listed until 2106: a fenced client may write again", strings.Join(owed, ", "))
 	}
 	return nil
+}
+
+// checkFenceIntegrity checks, as grantUnderFenceIntegrity does, that new
+// access to volume could be granted now: before a verb that takes
+// irreversible steps first (a Promote's writer handoff cuts the source
+// off), so that one refused for fence integrity cuts nothing off.
+func (r *Runtime) checkFenceIntegrity(ctx context.Context, verb, volume string) error {
+	return r.grantUnderFenceIntegrity(ctx, verb, volume, nil)
 }

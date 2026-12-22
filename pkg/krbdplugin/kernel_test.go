@@ -41,7 +41,7 @@ func TestMonAddrs(t *testing.T) {
 func TestAddString(t *testing.T) {
 	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "vol1", Image: "disk", MonHost: "[v2:192.168.1.1:3300]", FSID: "f00", Key: "SECRET"}, User: "ecto-a"}
 	got, err := addString(s, "ectobase:ecto-a:1", 30*time.Second)
-	if want := "192.168.1.1:3300 name=ecto-a,key=ectobase:ecto-a:1,noshare,ms_mode=prefer-crc,mount_timeout=30,fsid=f00,_pool_ns=vol1 rbd disk -"; err != nil || got != want {
+	if want := "192.168.1.1:3300 name=ecto-a,key=ectobase:ecto-a:1,noshare,ms_mode=prefer-crc,mount_timeout=30,fsid=f00,_pool_ns=vol1,exclusive rbd disk -"; err != nil || got != want {
 		t.Fatalf("addString = %q, %v; want %q", got, err, want)
 	}
 	s.ReadOnly = true
@@ -73,19 +73,20 @@ func TestMapTimeout(t *testing.T) {
 
 func TestConfigInfo(t *testing.T) {
 	for _, tt := range []struct {
-		config, user string
-		readOnly     bool
+		config, user        string
+		readOnly, exclusive bool
 	}{
 		// As the kernel shows it (verified on Linux 6.18): the add string.
-		{"192.168.1.1:3300 name=ecto-a,key=client.ecto-a,ms_mode=crc,noshare,_pool_ns=vol1 rbd disk -", "ecto-a", false},
-		{"192.168.1.1:3300 name=ecto-a,key=k,noshare,ms_mode=prefer-crc,mount_timeout=30,_pool_ns=vol1,ro rbd disk -", "ecto-a", true},
-		{"192.168.1.1:3300 name=ecto-a,read_only rbd disk -", "ecto-a", true},
-		{"192.168.1.1:3300 name=ecto-a,rw rbd disk -", "ecto-a", false},
-		{"", "", false},
+		{"192.168.1.1:3300 name=ecto-a,key=client.ecto-a,ms_mode=crc,noshare,_pool_ns=vol1 rbd disk -", "ecto-a", false, false},
+		{"192.168.1.1:3300 name=ecto-a,key=k,noshare,ms_mode=prefer-crc,mount_timeout=30,_pool_ns=vol1,exclusive rbd disk -", "ecto-a", false, true},
+		{"192.168.1.1:3300 name=ecto-a,key=k,noshare,ms_mode=prefer-crc,mount_timeout=30,_pool_ns=vol1,ro rbd disk -", "ecto-a", true, false},
+		{"192.168.1.1:3300 name=ecto-a,read_only rbd disk -", "ecto-a", true, false},
+		{"192.168.1.1:3300 name=ecto-a,rw rbd disk -", "ecto-a", false, false},
+		{"", "", false, false},
 	} {
-		user, ro := configInfo(tt.config)
-		if user != tt.user || ro != tt.readOnly {
-			t.Errorf("configInfo(%q) = %q, %v; want %q, %v", tt.config, user, ro, tt.user, tt.readOnly)
+		user, ro, excl := configInfo(tt.config)
+		if user != tt.user || ro != tt.readOnly || excl != tt.exclusive {
+			t.Errorf("configInfo(%q) = %q, %v, %v; want %q, %v, %v", tt.config, user, ro, excl, tt.user, tt.readOnly, tt.exclusive)
 		}
 	}
 }

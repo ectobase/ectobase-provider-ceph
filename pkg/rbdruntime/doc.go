@@ -10,8 +10,10 @@
 // namespace "_ectobase-system", as JSON: no attachment's key reaches it.
 // Every call that reads or changes a record holds the record's advisory
 // exclusive cls_lock, so updates are serialized per volume and survive
-// restarts. The RBD image's own exclusive lock is never touched:
-// the staging's kernel client (krbd) holds it while the volume is in use.
+// restarts. The RBD image's own exclusive lock is the staging's kernel
+// client's (krbd, mapped exclusive) while the volume is in use: the
+// provider breaks it only for a holder it cut off (Fence, and a live
+// migration's writer handoff, handoff.go).
 //
 // A sourced volume is imported asynchronously from an OCI disk artifact
 // (package ocidisk). Each attachment gets its own cephx user

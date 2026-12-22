@@ -11,9 +11,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -38,6 +40,7 @@ type Plugin struct {
 	opts Options
 	log  *slog.Logger
 	k    kernel
+	dm   devMapper
 
 	// locks are the attachments' and the volumes' locks (lockAttachment).
 	locks keyedMutex
@@ -55,6 +58,10 @@ type staging struct {
 	keySHA256 string
 	pending   bool
 	device    int
+	// target is a read-write migration target's dm staging (target.go);
+	// device is then its read-only mapping's id until it is promoted,
+	// its read-write one's after.
+	target *targetState
 }
 
 // New returns the Plugin of opts.StateDir, restoring its state and checking
@@ -77,6 +84,7 @@ func New(opts Options) (*Plugin, error) {
 		opts:     opts,
 		log:      opts.Log,
 		k:        opts.kernel,
+		dm:       opts.dm,
 		tracker:  subject.NewTracker(subject.NodeTier),
 		stagings: map[string]*staging{},
 		released: map[string]released{},
@@ -94,7 +102,7 @@ func New(opts Options) (*Plugin, error) {
 		if err := proto.Unmarshal(s.Request, req); err != nil {
 			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
 		}
-		n.stagings[att] = &staging{req: req, keySHA256: s.KeySHA256, pending: s.Pending, device: s.Device}
+		n.stagings[att] = &staging{req: req, keySHA256: s.KeySHA256, pending: s.Pending, device: s.Device, target: s.Target}
 	}
 	ms, err := n.k.Mappings()
 	if err != nil {
@@ -104,6 +112,17 @@ func New(opts Options) (*Plugin, error) {
 		spec, err := specOf(s.req, att)
 		if err != nil {
 			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
+		}
+		if s.target != nil {
+			// A Promote again finishes a handoff a crash interrupted; an
+			// Unstage retires the staging (target.go).
+			info, err := n.verifyDM(s.target)
+			if err != nil {
+				return nil, fmt.Errorf("restoring staging %s: %w", att, err)
+			}
+			n.log.Info("re-adopted a migration target's staging", "attachment", att, "device", n.dm.Path(s.target.Name),
+				"exists", info.Exists, "suspended", info.Suspended, "promoted", s.target.Promoted, "pending", s.pending)
+			continue
 		}
 		switch m, ok := find(ms, spec); {
 		case s.pending:
@@ -120,6 +139,26 @@ func New(opts Options) (*Plugin, error) {
 		if att, ok := strings.CutPrefix(m.User, "ecto-"); ok && n.stagings[att] == nil {
 			n.log.Warn("a mapping without a staging is left alone until its Unstage", "device", n.k.Device(m.ID), "user", m.User)
 		}
+	}
+	// Held keys are a migration target's until its Promote: any other is
+	// a lost state's, and goes.
+	held, err := n.k.HeldKeys()
+	if err != nil {
+		return nil, fmt.Errorf("listing the held keys: %w", err)
+	}
+	for _, desc := range held {
+		user, ok := strings.CutPrefix(desc, n.heldKey(""))
+		if !ok {
+			continue // another agent's (another state directory)
+		}
+		att, _ := strings.CutPrefix(user, "ecto-")
+		if s := n.stagings[att]; s != nil && s.target != nil && !s.target.Promoted {
+			continue
+		}
+		if err := n.k.DropKey(desc); err != nil {
+			return nil, err
+		}
+		n.log.Info("dropped a held key without a target staging", "user", user)
 	}
 	return n, nil
 }
@@ -181,8 +220,14 @@ func (n *Plugin) response(id int) *volumepluginv1alpha1.StageResponse {
 // mapErr is a failed mapping's status: an image with a feature the kernel
 // lacks (ENXIO) is FAILED_PRECONDITION, a mapping to remove that is open
 // (errBusy) CONFLICT, a key the kernel cannot use (errKeyUnsupported)
-// FAILED_PRECONDITION too, anything else Unavailable.
+// FAILED_PRECONDITION too, anything else Unavailable. A read-write
+// mapping refused because another client holds the image's exclusive
+// lock (EROFS: an exclusive mapping elsewhere) is CONFLICT: reported, and
+// not retried here into a fight for the lock.
 func mapErr(att string, err error) error {
+	if errors.Is(err, syscall.EROFS) {
+		return eristatus.Conflict("staging %s: another client holds the image's exclusive lock (a writer elsewhere): %v", att, err)
+	}
 	if errors.Is(err, errBusy) {
 		return eristatus.Conflict("staging %s: %v", att, err)
 	}
@@ -210,7 +255,7 @@ func (n *Plugin) ensureMapped(ctx context.Context, att string, spec mapSpec, ado
 			return 0, err
 		}
 		if m, ok := find(ms, spec); ok {
-			if err := n.share(m.ID); err != nil {
+			if err := n.share(n.k.Device(m.ID)); err != nil {
 				return 0, err
 			}
 			return m.ID, nil
@@ -224,7 +269,7 @@ func (n *Plugin) ensureMapped(ctx context.Context, att string, spec mapSpec, ado
 	if err != nil {
 		return 0, err
 	}
-	if err := n.share(id); err != nil {
+	if err := n.share(n.k.Device(id)); err != nil {
 		_ = n.k.Unmap(id)
 		return 0, err
 	}
@@ -245,10 +290,9 @@ func (n *Plugin) unmapUser(att string) error {
 	return nil
 }
 
-// share gives the device to opts.DeviceGroup (0660), or keeps it root's
-// (0600).
-func (n *Plugin) share(id int) error {
-	dev := n.k.Device(id)
+// share gives the device node dev to opts.DeviceGroup (0660), or keeps
+// it root's (0600).
+func (n *Plugin) share(dev string) error {
 	if n.opts.deviceGID >= 0 {
 		if err := os.Chown(dev, -1, n.opts.deviceGID); err != nil {
 			return err
@@ -303,10 +347,29 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 	}
 	bare, digest := withoutKey(req)
 
+	// forget removes the staging and the tracker's admission as if the
+	// Stage had never come: a failed mapping must not tombstone the
+	// attachment. The volume's lock makes the snapshot current.
+	forget := func() error {
+		return n.update(func() {
+			delete(n.stagings, att)
+			if known {
+				_ = n.tracker.Restore(vol, before)
+			} else {
+				n.tracker.Forget(vol)
+			}
+		})
+	}
+	if stored != nil && !grant.Same(stored.req, bare) {
+		return nil, eristatus.Conflict("attachment %s is already staged with different content", att)
+	}
+	// A read-write migration target, staged or promoted, whatever the mode
+	// it is staged again in (a promoted holder in either): target.go.
+	if isTarget(req) || (stored != nil && stored.target != nil) {
+		return n.stageTarget(ctx, att, conn, stored, bare, digest, forget)
+	}
+
 	if stored != nil {
-		if !grant.Same(stored.req, bare) {
-			return nil, eristatus.Conflict("attachment %s is already staged with different content", att)
-		}
 		if digest != stored.keySHA256 {
 			// The same staging with another key: the backend re-issued it
 			// (a re-Publish after Fence and Unfence makes a new user). A
@@ -338,19 +401,6 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 		return n.response(id), nil
 	}
 
-	// forget removes the staging and the tracker's admission as if the
-	// Stage had never come: a failed mapping must not tombstone the
-	// attachment. The volume's lock makes the snapshot current.
-	forget := func() error {
-		return n.update(func() {
-			delete(n.stagings, att)
-			if known {
-				_ = n.tracker.Restore(vol, before)
-			} else {
-				n.tracker.Forget(vol)
-			}
-		})
-	}
 	// A mapping the attachment has without a record is of an unknown key:
 	// it goes before the record does, so that a mapping beside a pending
 	// record is always of the record's key, and a crash in between does
@@ -418,21 +468,40 @@ func (n *Plugin) Unstage(_ context.Context, req *volumepluginv1alpha1.UnstageReq
 	if vol != "" {
 		defer n.locks.lock("volume/" + vol)()
 	}
-	m, ok, err := n.findUser(att)
-	if err != nil {
+	// The staging's mappings, of its image, and its dm device; with no
+	// staging (a lost state's), whatever the attachment's user maps.
+	var conn *rbdconn.Connection
+	t := &targetState{Name: dmName(att), UUID: dmUUID(att)}
+	if stored != nil {
+		c, err := rbdconn.ParseWithoutKey(stored.req.GetConnection())
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "unstaging %s: %v", att, err)
+		}
+		conn = &c
+		if stored.target != nil {
+			t = stored.target
+		}
+	}
+	unmapped, err := n.retire(att, conn, t)
+	if errors.Is(err, errBusy) {
+		return nil, status.Errorf(codes.Unavailable, "unstaging %s: its device is still open: %v", att, err)
+	} else if errors.Is(err, errUnverified) {
+		return nil, status.Errorf(codes.FailedPrecondition, "unstaging %s: %v", att, err)
+	} else if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 	}
-	if ok {
-		if err := n.k.Unmap(m.ID); errors.Is(err, errBusy) {
-			return nil, status.Errorf(codes.Unavailable, "unstaging %s: %s is still open", att, n.k.Device(m.ID))
-		} else if err != nil {
-			return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
-		}
+	// A promoted target's read-only client went at its Promote.
+	unmapped = append(slices.Clone(t.Unmapped), unmapped...)
+	now := time.Now().UTC()
+	if len(unmapped) > 0 {
+		// The retirement's evidence (design §4.24): these clients write
+		// no more. An operator releases their fence obligations on it.
+		n.log.Info("retired the staging: its kernel clients are unmapped", "attachment", att, "volume", vol, "clients", unmapped)
 	}
 	err = n.update(func() {
 		if stored != nil {
 			delete(n.stagings, att)
-			n.released[att] = released{VolumeID: vol, Epoch: stored.req.GetEpoch()}
+			n.released[att] = released{VolumeID: vol, Epoch: stored.req.GetEpoch(), Unmapped: unmapped, At: &now}
 		}
 		if vol != "" {
 			n.tracker.Release(vol, att)
@@ -444,8 +513,11 @@ func (n *Plugin) Unstage(_ context.Context, req *volumepluginv1alpha1.UnstageReq
 	return &volumepluginv1alpha1.UnstageResponse{}, nil
 }
 
-// Promote is node-local bookkeeping: the tracker's promotion.
-func (n *Plugin) Promote(_ context.Context, req *volumepluginv1alpha1.PromoteRequest) (*volumepluginv1alpha1.PromoteResponse, error) {
+// Promote promotes a staging: the tracker's promotion and, for a
+// read-write migration target, the handoff of its device onto an
+// exclusive read-write mapping (target.go), first; a plain staging's is
+// bookkeeping only.
+func (n *Plugin) Promote(ctx context.Context, req *volumepluginv1alpha1.PromoteRequest) (*volumepluginv1alpha1.PromoteResponse, error) {
 	att := req.GetAttachmentId()
 	defer n.lockAttachment(att, req.GetVolumeId())()
 	n.mu.Lock()
@@ -456,6 +528,18 @@ func (n *Plugin) Promote(_ context.Context, req *volumepluginv1alpha1.PromoteReq
 	}
 	if vol != req.GetVolumeId() || epoch != req.GetEpoch() {
 		return nil, eristatus.Conflict("attachment %s stages volume %s at epoch %d", att, vol, epoch)
+	}
+	n.mu.Lock()
+	s := n.stagings[att]
+	n.mu.Unlock()
+	if s != nil && s.target != nil {
+		// The epoch rules first: a stale or fenced Promote maps nothing.
+		if err := n.tracker.Use(vol, att, epoch); err != nil {
+			return nil, err
+		}
+		if err := n.promoteTarget(ctx, s); err != nil {
+			return nil, targetErr(att, err)
+		}
 	}
 	var perr error
 	if err := n.update(func() { perr = n.tracker.Promote(vol, epoch) }); perr != nil {
@@ -505,7 +589,7 @@ func (n *Plugin) persist() error {
 		if err != nil {
 			return err
 		}
-		st.Stagings[att] = stagingState{Request: b, KeySHA256: s.keySHA256, Pending: s.pending, Device: s.device}
+		st.Stagings[att] = stagingState{Request: b, KeySHA256: s.keySHA256, Pending: s.pending, Device: s.device, Target: s.target}
 	}
 	return saveState(n.opts.StateDir, st)
 }
@@ -519,4 +603,35 @@ func withoutKey(req *volumepluginv1alpha1.StageRequest) (*volumepluginv1alpha1.S
 		bare.Connection.Credential = nil
 	}
 	return bare, hex.EncodeToString(sum[:])
+}
+
+// heldKey is the description of user's held key (keyring.go): scoped by
+// the state directory, so agents of separate state directories on one
+// kernel (the tests' hosts) keep apart.
+func (n *Plugin) heldKey(user string) string {
+	sum := sha256.Sum256([]byte(n.opts.StateDir))
+	return heldKeyPrefix + hex.EncodeToString(sum[:4]) + ":" + user
+}
+
+// Retirement is the evidence an Unstage recorded of a staging's
+// retirement (design §4.24, source retire): the kernel clients it
+// unmapped, their addresses as the OSD blocklist names them, and when.
+type Retirement struct {
+	VolumeID string
+	Epoch    int64
+	Unmapped []string
+	At       time.Time
+}
+
+// Retired returns attachment att's retirement evidence; false when no
+// Unstage of it here recorded any (a release on evidence names it:
+// ReleaseFence with EvidenceUnmapped).
+func (n *Plugin) Retired(att string) (Retirement, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	r, ok := n.released[att]
+	if !ok || r.At == nil {
+		return Retirement{}, false
+	}
+	return Retirement{VolumeID: r.VolumeID, Epoch: r.Epoch, Unmapped: slices.Clone(r.Unmapped), At: *r.At}, true
 }

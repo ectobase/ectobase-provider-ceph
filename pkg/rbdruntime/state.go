@@ -83,6 +83,8 @@ type record struct {
 	Tracker *subject.SubjectState `json:"tracker,omitempty"`
 	// Attachments are the attachments ever published, by id.
 	Attachments map[string]*attachment `json:"attachments,omitempty"`
+	// Handoff is the volume's last writer handoff (handoff.go).
+	Handoff *handoff `json:"handoff,omitempty"`
 }
 
 // sourceID is a source's identity: its reference and digest, never its
@@ -109,6 +111,15 @@ type attachment struct {
 	// Pending: a Publish recorded the attachment, and may have made its
 	// user, but did not finish: the tracker has not admitted it.
 	Pending bool `json:"pending,omitempty"`
+	// Promoted: a read-write MIGRATION_TARGET whose handoff is done: its
+	// user has read-write caps (handoff.go); until then, read-only.
+	Promoted bool `json:"promoted,omitempty"`
+}
+
+// readOnlyCaps reports whether a's user gets read-only caps: a read-only
+// attachment's, and a read-write migration target's until its handoff.
+func (a *attachment) readOnlyCaps() bool {
+	return a.ReadOnly || (a.Mode == subject.MigrationTarget && !a.Promoted)
 }
 
 // tracker returns a backend-tier tracker holding the record's subject state

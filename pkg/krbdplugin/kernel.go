@@ -27,11 +27,18 @@ import (
 // errBusy: the device is open (remove_single_major answers EBUSY).
 var errBusy = errors.New("krbdplugin: the device is open")
 
-// mapSpec is one mapping to make.
+// mapSpec is one mapping to make. A read-write mapping is exclusive
+// (krbd's exclusive option): it takes the image's exclusive lock when it
+// is made and never gives it up on request, so a second read-write
+// mapping of the image fails (EROFS) instead of fighting for the lock
+// (design §4.24).
 type mapSpec struct {
 	Conn     rbdconn.Connection
 	User     string // without "client."
 	ReadOnly bool
+	// HeldKey, when set, is the description of the held key (HoldKey) the
+	// mapping uses instead of Conn.Key.
+	HeldKey string
 }
 
 // String prints s without its key (rbdconn.Connection.String), as
@@ -59,8 +66,14 @@ type mapping struct {
 	User string
 	// ReadOnly: config_info's ro (or read_only) option.
 	ReadOnly bool
-	// ClientAddr is the kernel client's entity address.
-	ClientAddr string
+	// Exclusive: config_info's exclusive option.
+	Exclusive bool
+	// ClientAddr is the kernel client's entity address; ClientID its
+	// global id (client<N>).
+	ClientAddr, ClientID string
+	// Dev is the block device's number, Size its size in bytes.
+	Dev  uint64
+	Size uint64
 }
 
 // matches reports whether m maps spec's image as spec's user, read-only
@@ -81,6 +94,16 @@ type kernel interface {
 	Mappings() ([]mapping, error)
 	// Device is mapping id's block device.
 	Device(id int) string
+	// HoldKey keeps a key (base64) in the kernel's keyring as desc (which
+	// starts with heldKeyPrefix), for a later Map with HeldKey: a migration
+	// target's key, until its Promote. The kernel keeps it across
+	// restarts of the agent, and never gives it back (a ceph key cannot be
+	// read). A held key of desc is replaced.
+	HoldKey(desc, key string) error
+	// DropKey drops the held key desc; none is no error.
+	DropKey(desc string) error
+	// HeldKeys returns the descriptions of the held keys.
+	HeldKeys() ([]string, error)
 }
 
 // sysfsKernel is the kernel's rbd bus.
@@ -193,12 +216,27 @@ func addString(s mapSpec, key string, timeout time.Duration) (string, error) {
 	}
 	if s.ReadOnly {
 		opts = append(opts, "ro")
+	} else {
+		opts = append(opts, "exclusive")
 	}
 	return fmt.Sprintf("%s %s %s %s -", mons, strings.Join(opts, ","), s.Conn.Pool, s.Conn.Image), nil
 }
 
 func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 	start := time.Now()
+	if s.HeldKey != "" {
+		desc := s.HeldKey
+		add, err := addString(s, desc, k.mapTimeout)
+		if err != nil {
+			return 0, err
+		}
+		if err := withHeldKey(desc, func() error {
+			return os.WriteFile(filepath.Join(k.bus, "add_single_major"), []byte(add), 0)
+		}); err != nil {
+			return 0, fmt.Errorf("mapping %s as %s with its held key: %w", s.Conn.Handle(), s.User, err)
+		}
+		return k.awaitDevice(ctx, s, start.Add(k.mapTimeout))
+	}
 	secret, err := base64.StdEncoding.DecodeString(s.Conn.Key)
 	if err != nil {
 		return 0, fmt.Errorf("the key is not base64: %w", err)
@@ -394,8 +432,12 @@ func (k *sysfsKernel) Mappings() ([]mapping, error) {
 			b, _ := os.ReadFile(filepath.Join(dir, f))
 			return strings.TrimSpace(string(b))
 		}
-		m := mapping{ID: id, Pool: read("pool"), Namespace: read("pool_ns"), Image: read("name"), ClientAddr: read("client_addr")}
-		m.User, m.ReadOnly = configInfo(read("config_info"))
+		m := mapping{ID: id, Pool: read("pool"), Namespace: read("pool_ns"), Image: read("name"), ClientAddr: read("client_addr"), ClientID: read("client_id")}
+		m.User, m.ReadOnly, m.Exclusive = configInfo(read("config_info"))
+		if maj, min := read("major"), read("minor"); maj != "" {
+			m.Dev, _ = devOf(maj + ":" + min)
+		}
+		m.Size, _ = strconv.ParseUint(read("size"), 10, 64)
 		if m.Pool == "" {
 			continue // removed meanwhile
 		}
@@ -407,12 +449,13 @@ func (k *sysfsKernel) Mappings() ([]mapping, error) {
 
 // configInfo returns the client name of a config_info ("<mons> <options>
 // <pool> <image> <snap>", the add string as written): its name= option;
-// and whether it maps read-only: its ro or read_only option (the last of
-// ro, read_only and rw wins, as in the kernel's parser).
-func configInfo(config string) (user string, readOnly bool) {
+// whether it maps read-only: its ro or read_only option (the last of
+// ro, read_only and rw wins, as in the kernel's parser); and whether it
+// is exclusive: its exclusive option.
+func configInfo(config string) (user string, readOnly, exclusive bool) {
 	fields := strings.Fields(config)
 	if len(fields) < 2 {
-		return "", false
+		return "", false, false
 	}
 	for _, o := range strings.Split(fields[1], ",") {
 		switch o {
@@ -420,11 +463,13 @@ func configInfo(config string) (user string, readOnly bool) {
 			readOnly = true
 		case "rw", "read_write":
 			readOnly = false
+		case "exclusive":
+			exclusive = true
 		default:
 			if v, ok := strings.CutPrefix(o, "name="); ok {
 				user = v
 			}
 		}
 	}
-	return user, readOnly
+	return user, readOnly, exclusive
 }

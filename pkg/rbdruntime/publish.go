@@ -7,13 +7,16 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/internal/grant"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
@@ -48,6 +51,12 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		}
 		if rec.Phase != phaseReady {
 			return status.Errorf(codes.FailedPrecondition, "volume %s is %s; only a READY volume can be published", id, rec.Phase)
+		}
+		if h := rec.Handoff; h.unfinished() && h.involves(att) {
+			// handoff.go: a Promote again finishes it. An old attachment
+			// published again would get a new user and a new client that no
+			// fence entry cuts off.
+			return status.Errorf(codes.Unavailable, "a writer handoff of volume %s to attachment %s is in progress (%s): its Promote finishes it; attachment %s waits", id, h.Target, h.Step, att)
 		}
 		t, err := rec.tracker(id)
 		if err != nil {
@@ -86,7 +95,9 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		var key string
 		makeUser := func() error {
 			var err error
-			key, err = r.cluster.ensureUser(att, id, imageID, req.GetReadOnly())
+			// A read-write MIGRATION_TARGET's user may only read until its
+			// handoff (handoff.go).
+			key, err = r.cluster.ensureUser(att, id, imageID, stored.readOnlyCaps())
 			return err
 		}
 		granted := !stored.Pending && !stored.Released && stored.Epoch == req.GetEpoch()
@@ -173,6 +184,11 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		// unknown here may hold a user for another volume.
 		if a := rec.Attachments[att]; a != nil {
 			a.Released = true
+			if h := rec.Handoff; h != nil && h.Target == att && h.Step == stepIntent {
+				// An abort before the handoff cut anything of the source
+				// off: the source goes on, and may be published again.
+				rec.Handoff = nil
+			}
 			b := r.newFenceBatch(ctx, id, "Unpublish", 0)
 			if _, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att))); err != nil {
 				return err
@@ -196,8 +212,11 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 	return &volumeruntimev1alpha1.UnpublishResponse{}, nil
 }
 
-// Promote makes a migration target the active holder; Ceph-side nothing
-// changes (spec §3).
+// Promote makes a migration target the active holder (spec §3). A
+// read-write target first takes the writer authority over from the old
+// attachments: the writer handoff (handoff.go), each step persisted and
+// idempotent, so a Promote again after a crash or a lost answer goes on
+// where the last stopped, and one of a promoted target is a no-op.
 func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.PromoteRequest) (*volumeruntimev1alpha1.PromoteResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -232,10 +251,14 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			return err
 		}
 		rec.setTracker(t, id)
-		if reflect.DeepEqual(before, rec.Tracker) {
+		promoted := rec.Tracker
+		if reflect.DeepEqual(before, promoted) {
 			// Promoted already: nothing new is granted.
 			return nil
 		}
+		// A read-write target takes the writer authority over (handoff.go);
+		// the record is saved unpromoted until the last step.
+		rec.Tracker = before
 		// The promotion makes a new writer active: granted only while the
 		// pool's fence integrity holds (admission.go).
 		if r.beforeGrant != nil {
@@ -243,7 +266,36 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 				return err
 			}
 		}
-		return r.grantUnderFenceIntegrity(ctx, "Promote", id, func() error { return l.save(rec) })
+		var h *handoff
+		if a.Mode == subject.MigrationTarget && !a.ReadOnly {
+			// Checked first: a Promote refused for the fence integrity cuts
+			// nothing of the source off, and the source runs on.
+			if err := r.checkFenceIntegrity(ctx, "Promote", id); err != nil {
+				return err
+			}
+			if h, err = r.handOff(ctx, l, rec, id, att, req.GetEpoch()); err != nil {
+				return err
+			}
+		}
+		return r.grantUnderFenceIntegrity(ctx, "Promote", id, func() error {
+			if h != nil {
+				imageID, err := imageID(l.ioctx)
+				if err != nil {
+					return err
+				}
+				if err := faults.Hit("rbdruntime.handoff.granting"); err != nil {
+					return err
+				}
+				if err := r.cluster.setCaps(att, id, imageID, false); err != nil {
+					return err
+				}
+				now := time.Now().UTC()
+				a.Promoted, h.Step, h.Done = true, stepGranted, &now
+				r.log.Info("writer handoff done: the target may write", "volume", id, "target", att, "epoch", req.GetEpoch(), "old", h.Old)
+			}
+			rec.Tracker = promoted
+			return l.save(rec)
+		})
 	})
 	if errors.Is(err, errNoVolume) {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)

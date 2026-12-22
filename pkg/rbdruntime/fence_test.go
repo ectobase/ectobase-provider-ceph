@@ -344,8 +344,8 @@ func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
 // monitor (a failover) has no monitor session for a moment, and Fence,
 // seeing only its watch, blocklisted it as it would a dead client. Fence
 // judges a session-less watcher again after FenceSessionGrace: the
-// unfenced migration target, whose session the monitors hide from the
-// first reads (as during its hunt), keeps writing.
+// unfenced holder of the next epoch, whose session the monitors hide from
+// the first reads (as during its hunt), keeps writing.
 func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.FenceSessionGrace = time.Second
@@ -353,7 +353,7 @@ func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
 	id := newReadyVolume(t, rt)
 	publishKey(t, rt, id, 1)
 	live, key := newAttachmentID(), ""
-	resp, err := publish(t, rt, publishReq(live, id, 2, target))
+	resp, err := publish(t, rt, publishReq(live, id, 2, active))
 	if err != nil {
 		t.Fatal(err)
 	}

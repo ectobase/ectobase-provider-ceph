@@ -4,11 +4,14 @@
 package krbdplugin
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,4 +83,105 @@ func withKey(log *slog.Logger, keyType, desc string, secret []byte, ttl time.Dur
 	err = fn()
 	invalidate()
 	return err
+}
+
+// Held keys. A migration target's staging maps read-only, and its
+// Promote maps the image again, read-write, once the backend granted its
+// user write authority (design §4.24). PromoteRequest carries no
+// credential, and the agent writes none to disk; so Stage holds the
+// target's key in the kernel, in root's user keyring (@u), until the
+// Promote, the Unstage or a reboot, under
+// heldKeyPrefix+<the plugin's scope>:<user> (Plugin.heldKey). A ceph
+// key cannot be read back (its key type has no read), only used: by a
+// mapping that names it. @u outlives the agent, so a restarted agent
+// still promotes. A held key is reached as its possessor through @u (a
+// special keyring is looked up possessed), linked into the calling
+// thread's keyring for the write that uses it, or for its invalidation.
+
+// heldKeyPrefix starts the description of a held key.
+const heldKeyPrefix = "ectobase:hold:"
+
+// errNoHeldKey: no key is held for the user.
+var errNoHeldKey = errors.New("no key is held for the attachment (the host rebooted, or the staging was not a migration target's)")
+
+func (k *sysfsKernel) HoldKey(desc, key string) error {
+	secret, err := base64.StdEncoding.DecodeString(key)
+	if err != nil {
+		return fmt.Errorf("the key is not base64: %w", err)
+	}
+	typ, secretLen, _ := rbdconn.KeyType(secret)
+	_, err = unix.AddKey("ceph", desc, secret, unix.KEY_SPEC_USER_KEYRING)
+	clear(secret)
+	if err != nil {
+		return fmt.Errorf("holding key %s: %w", desc, keyRefused(fmt.Errorf("%w: %w", errAddKey, err), typ, secretLen))
+	}
+	return nil
+}
+
+// withHeldKey runs fn with the held key desc linked into the calling
+// thread's keyring, where the kernel looks a mapping's key up, and
+// unlinks it when fn returns.
+func withHeldKey(desc string, fn func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	id, err := unix.KeyctlSearch(unix.KEY_SPEC_USER_KEYRING, "ceph", desc, unix.KEY_SPEC_THREAD_KEYRING)
+	if errors.Is(err, unix.ENOKEY) {
+		return errNoHeldKey
+	}
+	if err != nil {
+		return fmt.Errorf("looking the held key up: %w", err)
+	}
+	defer func() { _, _ = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_THREAD_KEYRING, 0, 0) }()
+	return fn()
+}
+
+func (k *sysfsKernel) DropKey(desc string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for {
+		// Linked into the thread's keyring: possessed, so it can be
+		// invalidated. The loop drops a duplicate, should there be one.
+		id, err := unix.KeyctlSearch(unix.KEY_SPEC_USER_KEYRING, "ceph", desc, unix.KEY_SPEC_THREAD_KEYRING)
+		if errors.Is(err, unix.ENOKEY) || errors.Is(err, unix.EKEYREVOKED) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("looking the held key %s up: %w", desc, err)
+		}
+		if _, err := unix.KeyctlInt(unix.KEYCTL_INVALIDATE, id, 0, 0, 0); err != nil {
+			return fmt.Errorf("dropping the held key %s: %w", desc, err)
+		}
+		_, _ = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_THREAD_KEYRING, 0, 0)
+	}
+}
+
+func (k *sysfsKernel) HeldKeys() ([]string, error) {
+	buf := make([]byte, 4096)
+	for {
+		n, err := unix.KeyctlBuffer(unix.KEYCTL_READ, unix.KEY_SPEC_USER_KEYRING, buf, 0)
+		if err != nil {
+			return nil, fmt.Errorf("listing the user keyring: %w", err)
+		}
+		if n <= len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, n)
+	}
+	var users []string
+	for i := 0; i+4 <= len(buf); i += 4 {
+		id := int(int32(binary.NativeEndian.Uint32(buf[i:])))
+		d, err := unix.KeyctlString(unix.KEYCTL_DESCRIBE, id)
+		if err != nil {
+			continue // gone meanwhile, or not ours to view
+		}
+		// type;uid;gid;perm;description
+		f := strings.SplitN(d, ";", 5)
+		if len(f) == 5 && f[0] == "ceph" {
+			if strings.HasPrefix(f[4], heldKeyPrefix) {
+				users = append(users, f[4])
+			}
+		}
+	}
+	return users, nil
 }

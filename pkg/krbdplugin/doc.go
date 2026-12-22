@@ -6,14 +6,19 @@
 // device, /dev/rbd<N>, that the hypervisor opens as a block_path. Each
 // staging is one krbd mapping, made as the attachment's own cephx user
 // with its own kernel client (noshare), so a Fence of one attachment never
-// cuts off another.
+// cuts off another. A read-write mapping is exclusive: it takes the
+// image's exclusive lock when made and never gives it up on request. A
+// read-write live migration target is staged read-only under a
+// device-mapper device, which its Promote swaps onto an exclusive
+// read-write mapping (target.go).
 //
 // The key reaches the kernel through a keyring, never a command line: the
 // agent adds it as a "ceph" key to the keyring of the OS thread that writes
 // the mapping (the goroutine locked to it), names it in the mapping's
 // options, and invalidates it as soon as the write returns, a timeout of a
 // few seconds its backstop; the kernel client keeps its copy. Nothing on
-// disk holds it.
+// disk holds it. A migration target's key is held in root's user keyring
+// until its Promote (keyring.go).
 //
 // The state directory holds node.json only: the node-tier tracker, the
 // staging requests without their credentials, each staging's device id,

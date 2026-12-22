@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/ectobase/ectobase/eri/subject"
 )
@@ -49,11 +50,22 @@ type stagingState struct {
 	// Device is the mapping's device id: /dev/rbd<Device>. Valid unless
 	// Pending.
 	Device int `json:"device"`
+	// Target is a read-write migration target's device-mapper staging
+	// (target.go); nil for a plain mapping.
+	Target *targetState `json:"target,omitempty"`
 }
 
+// released is an unstaged attachment, and the retirement evidence of its
+// staging: the kernel clients its Unstage unmapped, and when.
 type released struct {
 	VolumeID string `json:"volumeID"`
 	Epoch    int64  `json:"epoch"`
+	// Unmapped are the client addresses (ip:port/nonce) of the mappings
+	// the Unstage removed, the instances a fence of the attachment
+	// blocklists: evidence that they write no more (design §4.24, source
+	// retire). Empty when it found none.
+	Unmapped []string   `json:"unmapped,omitempty"`
+	At       *time.Time `json:"at,omitempty"`
 }
 
 // loadState reads the node's state; a missing file is an empty state.

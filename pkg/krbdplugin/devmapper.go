@@ -1,0 +1,383 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdplugin
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// A migration target's staging is a device-mapper device over its krbd
+// mappings (writer handoff, design §4.24): a linear table over a read-only
+// mapping while staged, swapped onto a read-write one by Promote, an error
+// table at its retirement. The plugin talks to device-mapper through its
+// ioctls (linux/dm-ioctl.h), with no dmsetup and no udev: it makes the
+// /dev/mapper/<name> node itself, as libdevmapper does without udev rules.
+
+// dmTarget is a one-target table: sectors [0, Length) of Type, with
+// Params ("<major>:<minor> 0" for a linear target over a device).
+type dmTarget struct {
+	Length uint64
+	Type   string
+	Params string
+}
+
+// linearOver is a linear table of length sectors over device dev.
+func linearOver(dev uint64, length uint64) dmTarget {
+	return dmTarget{Length: length, Type: "linear", Params: fmt.Sprintf("%d:%d 0", unix.Major(dev), unix.Minor(dev))}
+}
+
+// errorTable is an error table of length sectors: every I/O fails.
+func errorTable(length uint64) dmTarget { return dmTarget{Length: length, Type: "error"} }
+
+func (t dmTarget) String() string {
+	return strings.TrimSpace(fmt.Sprintf("0 %d %s %s", t.Length, t.Type, t.Params))
+}
+
+// dmInfo is a device-mapper device as DM_DEV_STATUS reports it.
+type dmInfo struct {
+	Exists    bool
+	Name      string
+	UUID      string
+	Dev       uint64
+	Suspended bool
+	// Active and Inactive: a live table, a loaded one not yet resumed.
+	Active, Inactive bool
+	ReadOnly         bool
+	OpenCount        int
+}
+
+// devMapper is device-mapper; tests replace it.
+type devMapper interface {
+	// Info reports device name; Exists is false when there is none.
+	Info(name string) (dmInfo, error)
+	// Create makes device name with uuid and no table.
+	Create(name, uuid string) (dmInfo, error)
+	// Load loads t as name's inactive table, read-write.
+	Load(name string, t dmTarget) error
+	// Clear drops name's inactive table.
+	Clear(name string) error
+	// Suspend suspends name: I/O queues until Resume.
+	Suspend(name string) error
+	// Resume makes the inactive table, if any, the live one, and
+	// resumes I/O.
+	Resume(name string) error
+	// Table returns name's live (or inactive) table; ok is false when
+	// there is none.
+	Table(name string, inactive bool) (t dmTarget, ok bool, err error)
+	// Remove removes name; deferred: once its last opener closes it,
+	// when it is open.
+	Remove(name string, deferred bool) error
+	// Path is name's node, /dev/mapper/<name>.
+	Path(name string) string
+	// MakeNode makes name's node for device dev, unless one of dev is
+	// there.
+	MakeNode(name string, dev uint64) error
+	// RemoveNode removes name's node, if it is one of dev.
+	RemoveNode(name string, dev uint64) error
+}
+
+// The dm ioctl interface (linux/dm-ioctl.h).
+const (
+	dmHeaderSize   = 312 // sizeof(struct dm_ioctl)
+	dmSpecSize     = 40  // sizeof(struct dm_target_spec)
+	dmNameLen      = 128
+	dmUUIDLen      = 129
+	dmMaxTypeName  = 16
+	dmBufferSize   = 16 << 10
+	dmVersionMajor = 4
+
+	dmDevCreate   = 3
+	dmDevRemove   = 4
+	dmDevSuspend  = 6
+	dmDevStatus   = 7
+	dmTableLoad   = 9
+	dmTableClear  = 10
+	dmTableStatus = 12
+
+	dmReadonlyFlag         = 1 << 0
+	dmSuspendFlag          = 1 << 1
+	dmStatusTableFlag      = 1 << 4
+	dmActivePresentFlag    = 1 << 5
+	dmInactivePresentFlag  = 1 << 6
+	dmBufferFullFlag       = 1 << 8
+	dmQueryInactiveTableFl = 1 << 12
+	dmDeferredRemove       = 1 << 17
+)
+
+// dmIoctlNum is _IOWR(0xfd, nr, struct dm_ioctl).
+func dmIoctlNum(nr uintptr) uintptr {
+	return 3<<30 | dmHeaderSize<<16 | 0xfd<<8 | nr
+}
+
+// ioctlMapper is device-mapper through /dev/mapper/control.
+type ioctlMapper struct {
+	// dev is /dev.
+	dev string
+	// mknod makes a device node: unix.Mknod; tests replace it.
+	mknod func(path string, mode uint32, dev uint64) error
+}
+
+func (m *ioctlMapper) Path(name string) string { return filepath.Join(m.dev, "mapper", name) }
+
+// dmReply is what an ioctl answered.
+type dmReply struct {
+	flags     uint32
+	targets   uint32
+	openCount int32
+	dev       uint64
+	name      string
+	uuid      string
+	data      []byte
+}
+
+// call runs dm ioctl nr on device name with flags and payload (target
+// specs, count of them), and returns the kernel's answer.
+func (m *ioctlMapper) call(nr uintptr, name, uuid string, flags uint32, payload []byte, targets uint32) (dmReply, error) {
+	if len(name) >= dmNameLen || len(uuid) >= dmUUIDLen {
+		return dmReply{}, fmt.Errorf("device-mapper name %q or uuid %q too long", name, uuid)
+	}
+	f, err := os.OpenFile(filepath.Join(m.dev, "mapper", "control"), os.O_RDWR, 0)
+	if err != nil {
+		return dmReply{}, fmt.Errorf("opening device-mapper's control (is dm_mod loaded?): %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, dmHeaderSize+max(len(payload), dmBufferSize))
+	le := binary.LittleEndian
+	le.PutUint32(buf[0:], dmVersionMajor)
+	le.PutUint32(buf[12:], uint32(len(buf)))
+	le.PutUint32(buf[16:], dmHeaderSize)
+	le.PutUint32(buf[20:], targets)
+	le.PutUint32(buf[28:], flags)
+	copy(buf[48:48+dmNameLen], name)
+	copy(buf[176:176+dmUUIDLen], uuid)
+	copy(buf[dmHeaderSize:], payload)
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), dmIoctlNum(nr), uintptr(unsafe.Pointer(&buf[0]))); errno != 0 {
+		return dmReply{}, errno
+	}
+	r := dmReply{
+		targets:   le.Uint32(buf[20:]),
+		openCount: int32(le.Uint32(buf[24:])),
+		flags:     le.Uint32(buf[28:]),
+		dev:       le.Uint64(buf[40:]),
+		name:      cString(buf[48 : 48+dmNameLen]),
+		uuid:      cString(buf[176 : 176+dmUUIDLen]),
+	}
+	if r.flags&dmBufferFullFlag != 0 {
+		return dmReply{}, errors.New("device-mapper: the answer does not fit the buffer")
+	}
+	start, size := le.Uint32(buf[16:]), le.Uint32(buf[12:])
+	if start <= size && int(size) <= len(buf) {
+		r.data = buf[start:size]
+	}
+	return r, nil
+}
+
+func cString(b []byte) string {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
+func (r dmReply) info() dmInfo {
+	return dmInfo{
+		Exists: true, Name: r.name, UUID: r.uuid, Dev: r.dev,
+		Suspended: r.flags&dmSuspendFlag != 0,
+		Active:    r.flags&dmActivePresentFlag != 0,
+		Inactive:  r.flags&dmInactivePresentFlag != 0,
+		ReadOnly:  r.flags&dmReadonlyFlag != 0,
+		OpenCount: int(r.openCount),
+	}
+}
+
+func (m *ioctlMapper) Info(name string) (dmInfo, error) {
+	r, err := m.call(dmDevStatus, name, "", 0, nil, 0)
+	// No device; or no device-mapper at all (no control node): none.
+	if errors.Is(err, syscall.ENXIO) || errors.Is(err, os.ErrNotExist) {
+		return dmInfo{}, nil
+	}
+	if err != nil {
+		return dmInfo{}, fmt.Errorf("device-mapper status of %s: %w", name, err)
+	}
+	return r.info(), nil
+}
+
+func (m *ioctlMapper) Create(name, uuid string) (dmInfo, error) {
+	r, err := m.call(dmDevCreate, name, uuid, 0, nil, 0)
+	if err != nil {
+		return dmInfo{}, fmt.Errorf("creating device-mapper device %s: %w", name, err)
+	}
+	return r.info(), nil
+}
+
+func (m *ioctlMapper) Load(name string, t dmTarget) error {
+	if len(t.Type) >= dmMaxTypeName {
+		return fmt.Errorf("target type %q too long", t.Type)
+	}
+	spec := make([]byte, dmSpecSize+len(t.Params)+1)
+	spec = append(spec, make([]byte, (8-len(spec)%8)%8)...)
+	le := binary.LittleEndian
+	le.PutUint64(spec[0:], 0)
+	le.PutUint64(spec[8:], t.Length)
+	le.PutUint32(spec[20:], uint32(len(spec)))
+	copy(spec[24:24+dmMaxTypeName], t.Type)
+	copy(spec[dmSpecSize:], t.Params)
+	if _, err := m.call(dmTableLoad, name, "", 0, spec, 1); err != nil {
+		return fmt.Errorf("loading table %q into %s: %w", t, name, err)
+	}
+	return nil
+}
+
+func (m *ioctlMapper) Clear(name string) error {
+	if _, err := m.call(dmTableClear, name, "", 0, nil, 0); err != nil {
+		return fmt.Errorf("clearing %s's inactive table: %w", name, err)
+	}
+	return nil
+}
+
+func (m *ioctlMapper) Suspend(name string) error {
+	if _, err := m.call(dmDevSuspend, name, "", dmSuspendFlag, nil, 0); err != nil {
+		return fmt.Errorf("suspending %s: %w", name, err)
+	}
+	return nil
+}
+
+func (m *ioctlMapper) Resume(name string) error {
+	if _, err := m.call(dmDevSuspend, name, "", 0, nil, 0); err != nil {
+		return fmt.Errorf("resuming %s: %w", name, err)
+	}
+	return nil
+}
+
+func (m *ioctlMapper) Table(name string, inactive bool) (dmTarget, bool, error) {
+	flags := uint32(dmStatusTableFlag)
+	if inactive {
+		flags |= dmQueryInactiveTableFl
+	}
+	r, err := m.call(dmTableStatus, name, "", flags, nil, 0)
+	if err != nil {
+		return dmTarget{}, false, fmt.Errorf("reading %s's table: %w", name, err)
+	}
+	present := r.flags&dmActivePresentFlag != 0
+	if inactive {
+		present = r.flags&dmInactivePresentFlag != 0
+	}
+	if !present || len(r.data) < dmSpecSize {
+		return dmTarget{}, false, nil
+	}
+	le := binary.LittleEndian
+	if r.targets != 1 {
+		// Never one of the plugin's tables.
+		return dmTarget{}, true, fmt.Errorf("%s's table has %d targets", name, r.targets)
+	}
+	if le.Uint64(r.data[0:]) != 0 {
+		return dmTarget{}, true, fmt.Errorf("%s's table does not start at sector 0", name)
+	}
+	return dmTarget{
+		Length: le.Uint64(r.data[8:]),
+		Type:   cString(r.data[24 : 24+dmMaxTypeName]),
+		Params: strings.TrimSpace(cString(r.data[dmSpecSize:])),
+	}, true, nil
+}
+
+func (m *ioctlMapper) Remove(name string, deferred bool) error {
+	var flags uint32
+	if deferred {
+		flags = dmDeferredRemove
+	}
+	_, err := m.call(dmDevRemove, name, "", flags, nil, 0)
+	if errors.Is(err, syscall.ENXIO) {
+		return nil
+	}
+	if errors.Is(err, syscall.EBUSY) {
+		return errBusy
+	}
+	if err != nil {
+		return fmt.Errorf("removing %s: %w", name, err)
+	}
+	return nil
+}
+
+// MakeNode makes /dev/mapper/<name> for dev, mode 0600, unless a node
+// (or a udev symlink) of dev is there; a node of another device is
+// replaced.
+func (m *ioctlMapper) MakeNode(name string, dev uint64) error {
+	path := m.Path(name)
+	if got, err := nodeDev(path); err == nil && got == dev {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := m.mknod(path, unix.S_IFBLK|0o600, dev); err != nil && !errors.Is(err, unix.EEXIST) {
+		return fmt.Errorf("making %s: %w", path, err)
+	}
+	if got, err := nodeDev(path); err != nil || got != dev {
+		return fmt.Errorf("%s is not the device %d:%d after its mknod (%v)", path, unix.Major(dev), unix.Minor(dev), err)
+	}
+	return nil
+}
+
+func (m *ioctlMapper) RemoveNode(name string, dev uint64) error {
+	path := m.Path(name)
+	got, err := nodeDev(path)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && got != dev) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// nodeDev returns the device number of the block device at path,
+// following a symlink.
+func nodeDev(path string) (uint64, error) {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return 0, os.ErrNotExist
+		}
+		return 0, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFBLK {
+		return 0, fmt.Errorf("%s is not a block device", path)
+	}
+	return st.Rdev, nil
+}
+
+// devOf parses a "major:minor" device number, as sysfs and a linear
+// table write it.
+func devOf(s string) (uint64, error) {
+	maj, min, ok := strings.Cut(strings.TrimSpace(s), ":")
+	if !ok {
+		return 0, fmt.Errorf("%q is no major:minor", s)
+	}
+	a, err := strconv.ParseUint(maj, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	b, err := strconv.ParseUint(min, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return unix.Mkdev(uint32(a), uint32(b)), nil
+}

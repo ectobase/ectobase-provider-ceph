@@ -43,7 +43,7 @@ func newID(prefix string) string {
 // fakePlugin is a Plugin on a fake kernel.
 func fakePlugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()
-	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), kernel: k})
+	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestUnstage(t *testing.T) {
 func TestDeviceGroup(t *testing.T) {
 	k := newFakeKernel(t)
 	gid := os.Getgid()
-	n, err := New(Options{StateDir: t.TempDir(), DeviceGroup: strconv.Itoa(gid), Log: slog.New(slog.DiscardHandler), kernel: k})
+	n, err := New(Options{StateDir: t.TempDir(), DeviceGroup: strconv.Itoa(gid), Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -456,7 +456,7 @@ func TestRestartLogsReadoption(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	if _, err := New(Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(&logs, nil)), kernel: k}); err != nil {
+	if _, err := New(Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(&logs, nil)), kernel: k, dm: k.dm}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(logs.String(), "re-adopted the mapping") || strings.Contains(logs.String(), "is gone") {

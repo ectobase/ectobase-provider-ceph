@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -157,6 +158,12 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 		}
 		if size > rec.Size {
 			was, err := resizeImage(l.ioctx, size)
+			if errno(err) == int(syscall.EROFS) {
+				// A read-write mapping is exclusive (krbd's exclusive
+				// option, design §4.24): its owner never gives the lock
+				// up, and librbd resizes only under it.
+				return eristatus.Conflict("volume %s is mapped read-write (an exclusive kernel client holds its lock): it grows only while no read-write mapping holds it; retry once it is unstaged", id)
+			}
 			if err != nil {
 				return err
 			}

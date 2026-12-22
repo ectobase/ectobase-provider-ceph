@@ -78,7 +78,7 @@ func TestPublishUnpublishAndFenceReapSnapshots(t *testing.T) {
 
 	ids, oid := snapshotsOf(t, tio, id, 20)
 	targetAtt := newAttachmentID()
-	resp, err := publish(t, rt, publishReq(targetAtt, id, 2, target))
+	resp, err := publish(t, rt, publishReq(targetAtt, id, 2, active))
 	if err != nil {
 		t.Fatal(err)
 	}

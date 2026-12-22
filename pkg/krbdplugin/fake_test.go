@@ -6,13 +6,18 @@ package krbdplugin
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // fakeBusyGrace is the fake's busyGrace: Unmap waits this long for an open
@@ -40,6 +45,18 @@ type fakeKernel struct {
 	unmapCrash bool
 	// mapCalls counts the Map calls.
 	mapCalls int
+	// held are the held keys, by description.
+	held map[string]string
+	// readOnlyCaps are the users whose caps are read-only: a read-write
+	// Map of theirs fails EACCES.
+	readOnlyCaps map[string]bool
+	// dm is the fake device-mapper of the fake kernel's devices.
+	dm *fakeDM
+	// exclusive makes a read-write Map of an image another read-write
+	// mapping has fail EROFS, as krbd's exclusive mappings do. Off for
+	// core's conformance suite: its node-tier rows stage two read-write
+	// holders of a volume on one host (TestConformance's skip list).
+	exclusive bool
 }
 
 type fakeMap struct {
@@ -62,7 +79,9 @@ func (k *fakeKernel) String() string { return "fakeKernel(" + k.dir + ")" }
 func (k *fakeKernel) GoString() string { return k.String() }
 
 func newFakeKernel(t testing.TB) *fakeKernel {
-	return &fakeKernel{dir: t.TempDir(), maps: map[int]fakeMap{}, open: map[int]bool{}}
+	k := &fakeKernel{dir: t.TempDir(), maps: map[int]fakeMap{}, open: map[int]bool{}, held: map[string]string{}, readOnlyCaps: map[string]bool{}}
+	k.dm = newFakeDM(k)
+	return k
 }
 
 func (k *fakeKernel) Device(id int) string { return filepath.Join(k.dir, "rbd"+strconv.Itoa(id)) }
@@ -74,7 +93,25 @@ func (k *fakeKernel) Map(_ context.Context, s mapSpec) (int, error) {
 	if k.mapErr != nil {
 		return 0, k.mapErr
 	}
-	config, err := addString(s, "ectobase:"+s.User+":1", time.Second)
+	keyName := "ectobase:" + s.User + ":1"
+	if s.HeldKey != "" {
+		if _, ok := k.held[s.HeldKey]; !ok {
+			return 0, errNoHeldKey
+		}
+		keyName = s.HeldKey
+	}
+	if !s.ReadOnly {
+		if k.readOnlyCaps[s.User] {
+			return 0, &os.PathError{Op: "write", Path: "/sys/bus/rbd/add_single_major", Err: syscall.EACCES}
+		}
+		// An exclusive mapping of the image elsewhere: krbd's EROFS.
+		for _, m := range k.maps {
+			if k.exclusive && !m.spec.ReadOnly && m.spec.Conn.Handle() == s.Conn.Handle() {
+				return 0, &os.PathError{Op: "write", Path: "/sys/bus/rbd/add_single_major", Err: syscall.EROFS}
+			}
+		}
+	}
+	config, err := addString(s, keyName, time.Second)
 	if err != nil {
 		return 0, err
 	}
@@ -128,8 +165,9 @@ func (k *fakeKernel) Mappings() ([]mapping, error) {
 		if !ok {
 			continue
 		}
-		user, ro := configInfo(m.config)
-		out = append(out, mapping{ID: id, Pool: m.spec.Conn.Pool, Namespace: m.spec.Conn.Namespace, Image: m.spec.Conn.Image, User: user, ReadOnly: ro})
+		user, ro, excl := configInfo(m.config)
+		out = append(out, mapping{ID: id, Pool: m.spec.Conn.Pool, Namespace: m.spec.Conn.Namespace, Image: m.spec.Conn.Image, User: user, ReadOnly: ro, Exclusive: excl,
+			ClientAddr: fmt.Sprintf("192.0.2.9:0/%d", 1000+id), ClientID: fmt.Sprintf("client%d", 4000+id), Dev: unix.Mkdev(251, uint32(id)<<4), Size: fakeSize})
 	}
 	return out, nil
 }
@@ -160,3 +198,218 @@ var errCrash = errors.New("the agent crashed")
 // errENXIO is what the kernel answers for an image with a feature it
 // lacks.
 var errENXIO error = &os.PathError{Op: "write", Path: "/sys/bus/rbd/add_single_major", Err: syscall.ENXIO}
+
+// fakeSize is every fake mapping's size: 16 MiB.
+const fakeSize = 16 << 20
+
+func (k *fakeKernel) HoldKey(desc, key string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.held[desc] = key
+	return nil
+}
+
+func (k *fakeKernel) DropKey(desc string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.held, desc)
+	return nil
+}
+
+func (k *fakeKernel) HeldKeys() ([]string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return slices.Sorted(maps.Keys(k.held)), nil
+}
+
+// heldCount is the number of held keys.
+func (k *fakeKernel) heldCount() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.held)
+}
+
+// fakeDM is device-mapper in memory, its nodes files in the fake kernel's
+// directory. A linear table's params name a fake mapping by its Dev.
+type fakeDM struct {
+	k    *fakeKernel
+	mu   sync.Mutex
+	devs map[string]*fakeDMDev
+	next uint32
+	// calls records the calls, "<verb> <name>", in order.
+	calls []string
+}
+
+type fakeDMDev struct {
+	uuid            string
+	dev             uint64
+	live, inactive  *dmTarget
+	suspended       bool
+	open            bool
+	deferredRemoval bool
+}
+
+func newFakeDM(k *fakeKernel) *fakeDM { return &fakeDM{k: k, devs: map[string]*fakeDMDev{}} }
+
+func (m *fakeDM) record(verb, name string) { m.calls = append(m.calls, verb+" "+name) }
+
+func (m *fakeDM) Info(name string) (dmInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := m.devs[name]
+	if d == nil {
+		return dmInfo{}, nil
+	}
+	return dmInfo{Exists: true, Name: name, UUID: d.uuid, Dev: d.dev, Suspended: d.suspended, Active: d.live != nil, Inactive: d.inactive != nil}, nil
+}
+
+func (m *fakeDM) Create(name, uuid string) (dmInfo, error) {
+	m.mu.Lock()
+	if m.devs[name] != nil {
+		m.mu.Unlock()
+		return dmInfo{}, syscall.EBUSY
+	}
+	m.record("create", name)
+	m.devs[name] = &fakeDMDev{uuid: uuid, dev: unix.Mkdev(253, m.next)}
+	m.next++
+	m.mu.Unlock()
+	return m.Info(name)
+}
+
+func (m *fakeDM) dev(name string) (*fakeDMDev, error) {
+	d := m.devs[name]
+	if d == nil {
+		return nil, syscall.ENXIO
+	}
+	return d, nil
+}
+
+func (m *fakeDM) Load(name string, t dmTarget) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.dev(name)
+	if err != nil {
+		return err
+	}
+	m.record("load "+t.Type, name)
+	d.inactive = &t
+	return nil
+}
+
+func (m *fakeDM) Clear(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.dev(name)
+	if err != nil {
+		return err
+	}
+	m.record("clear", name)
+	d.inactive = nil
+	return nil
+}
+
+func (m *fakeDM) Suspend(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.dev(name)
+	if err != nil {
+		return err
+	}
+	m.record("suspend", name)
+	d.suspended = true
+	return nil
+}
+
+func (m *fakeDM) Resume(name string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.dev(name)
+	if err != nil {
+		return err
+	}
+	m.record("resume", name)
+	if d.inactive != nil {
+		d.live, d.inactive = d.inactive, nil
+	}
+	if d.live == nil {
+		return syscall.EINVAL
+	}
+	d.suspended = false
+	return nil
+}
+
+func (m *fakeDM) Table(name string, inactive bool) (dmTarget, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d, err := m.dev(name)
+	if err != nil {
+		return dmTarget{}, false, err
+	}
+	t := d.live
+	if inactive {
+		t = d.inactive
+	}
+	if t == nil {
+		return dmTarget{}, false, nil
+	}
+	return *t, true, nil
+}
+
+func (m *fakeDM) Remove(name string, deferred bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := m.devs[name]
+	if d == nil {
+		return nil
+	}
+	m.record("remove", name)
+	if d.open {
+		if !deferred {
+			return errBusy
+		}
+		d.deferredRemoval = true
+		return nil
+	}
+	delete(m.devs, name)
+	return nil
+}
+
+func (m *fakeDM) Path(name string) string { return filepath.Join(m.k.dir, "mapper", name) }
+
+func (m *fakeDM) MakeNode(name string, _ uint64) error {
+	if err := os.MkdirAll(filepath.Dir(m.Path(name)), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(m.Path(name), nil, 0o600)
+}
+
+func (m *fakeDM) RemoveNode(name string, _ uint64) error {
+	if err := os.Remove(m.Path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// setOpen marks dm device name open (a hypervisor holds it) or closed; a
+// deferred removal happens at the close.
+func (m *fakeDM) setOpen(name string, open bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d := m.devs[name]; d != nil {
+		d.open = open
+		if !open && d.deferredRemoval {
+			delete(m.devs, name)
+		}
+	}
+}
+
+// live returns dm device name's live table, and whether it exists.
+func (m *fakeDM) state(name string) (fakeDMDev, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d := m.devs[name]
+	if d == nil {
+		return fakeDMDev{}, false
+	}
+	return *d, true
+}
