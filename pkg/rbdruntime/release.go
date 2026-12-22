@@ -149,7 +149,9 @@ var errRelease = errors.New("refusing the release")
 // Evidence, without a note, an evidence that does not fit an obligation
 // (unmapped is an attachment's), and an attachment's obligation while its
 // user exists: its credentials are not revoked. Nothing else releases an
-// obligation: not Unfence, an Unpublish, a DeleteVolume, nor time.
+// obligation: not Unfence, an Unpublish, a DeleteVolume, nor time; but an
+// Unpublish with core's holder_released releases its attachment's writer
+// handoff obligations (releaseHolder).
 func (r *Runtime) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceReleased, error) {
 	var out FenceReleased
 	if !slices.Contains(Evidences, rel.Evidence) {
@@ -431,4 +433,90 @@ func (a *Admin) ResolveVolumeIntegrity(ctx context.Context, res VolumeResolve) (
 // VolumeRestrictions: see Runtime.VolumeRestrictions.
 func (a *Admin) VolumeRestrictions(ctx context.Context) ([]VolumeRestriction, error) {
 	return a.r.VolumeRestrictions(ctx)
+}
+
+// EvidenceHolderReleased is not an operator's: core's Unpublish of the
+// attachment carried holder_released. The cell that held it confirmed its
+// teardown: its host deleted the machine, its VolumePlugin answered
+// Unstage (which retires the staging: error table, unmap), and the cell
+// let the grant go only after that. Core never sets it when it let the
+// grant go in the cell's place (a lost host or cell, a Fence).
+const EvidenceHolderReleased Evidence = "holder-released"
+
+// releaseHolder releases, on core's holder_released (live-migration plan
+// LM5), the obligations a writer handoff left for the attachment att of
+// volume, as an old writer of a migration's source (handOff): those of
+// this pool's volume, holder attachment/<att>, reason WriterHandoff, and
+// no other: a HostLost, Manual or Migration Fence's obligations, and an
+// Unpublish's own, stay for an operator's evidence. It is atomic (one
+// record transaction) and idempotent (a repeat finds none). The
+// attachment's user must be gone (its credentials revoked, as Unpublish
+// did before): while it exists, nothing is released (logged; an operator
+// releases them). It returns what it released; the release is recorded in
+// the record's release history with EvidenceHolderReleased.
+func (r *Runtime) releaseHolder(ctx context.Context, volume, att string) (FenceReleased, error) {
+	var out FenceReleased
+	holder := attachmentHolder(att)
+	ok, err := r.cluster.entityExists("client." + rbdconn.User(att))
+	if err != nil {
+		return out, err
+	}
+	if ok {
+		r.log.Warn("not releasing a writer handoff's fence obligations on holder_released: the attachment's user exists, its credentials are not revoked",
+			"volume", volume, "attachment", att, "user", "client."+rbdconn.User(att))
+		return out, nil
+	}
+	var drop []string
+	err = r.store.withObligations(ctx, func(tx *obligationTx) error {
+		named := map[string]bool{}
+		for _, e := range tx.o.Entries {
+			for id, ref := range e.Refs {
+				if ref.Pool == r.cfg.Pool && ref.Volume == volume && ref.Holder == holder && ref.Reason == handoffReason {
+					named[id] = true
+				}
+			}
+		}
+		if len(named) == 0 {
+			return nil
+		}
+		out.Obligations = slices.Sorted(maps.Keys(named))
+		for _, key := range slices.Sorted(maps.Keys(tx.o.Entries)) {
+			e := tx.o.Entries[key]
+			n := len(e.Refs)
+			for id := range named {
+				delete(e.Refs, id)
+			}
+			switch {
+			case len(e.Refs) == n:
+			case len(e.Refs) == 0:
+				drop = append(drop, key)
+			default:
+				out.Kept = append(out.Kept, key)
+			}
+		}
+		tx.o.Released = append(tx.o.Released, releaseRecord{At: time.Now().UTC(), Obligations: out.Obligations, AsOf: tx.o.Seq,
+			Evidence: EvidenceHolderReleased, Note: fmt.Sprintf("holder-released by core: the Unpublish of attachment %s of volume %s", att, volume), Removed: drop})
+		if len(tx.o.Released) > releaseHistory {
+			tx.o.Released = tx.o.Released[len(tx.o.Released)-releaseHistory:]
+		}
+		// As ReleaseFence: the entries without an obligation are saved
+		// first, so a crash before their removal leaves them to the
+		// auditor, never an owed entry unlisted.
+		if err := tx.save(); err != nil {
+			return err
+		}
+		if _, err := r.reconcileEntries(tx, drop); err != nil {
+			return err
+		}
+		out.Removed = drop
+		return nil
+	})
+	if err != nil {
+		return FenceReleased{}, err
+	}
+	if len(out.Obligations) > 0 {
+		r.log.Info("released a writer handoff's fence obligations: holder-released by core", "volume", volume, "attachment", att,
+			"obligations", out.Obligations, "removed", out.Removed, "kept", out.Kept)
+	}
+	return out, nil
 }

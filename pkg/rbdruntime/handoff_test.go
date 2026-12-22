@@ -305,3 +305,80 @@ func TestHandoffRefusesAForeignLockOwner(t *testing.T) {
 	}
 	_ = img.LockRelease()
 }
+
+// TestHolderReleasedReleasesTheHandoffObligations (live-migration plan
+// LM5): an Unpublish of the retired source without holder_released keeps
+// the writer handoff's obligations for an operator; with it (core: the
+// cell confirmed the source's teardown after its Unstage) they go, in one
+// record transaction, recorded with EvidenceHolderReleased, and a repeat
+// is a no-op. A HostLost fence of the volume, and any obligation of the
+// same attachment of another reason, stand.
+func TestHolderReleasedReleasesTheHandoffObligations(t *testing.T) {
+	f := newHandoffFixture(t)
+	if err := f.promote(t, f.rt); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	f.checkHandedOver(t)
+	if _, err := f.rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"192.0.2.71"}}); err != nil {
+		t.Fatalf("HostLost Fence: %v", err)
+	}
+	b := f.rt.newFenceBatch(t.Context(), f.vol, "Manual", 1)
+	if err := b.add(attachmentHolder(f.src), false, "192.0.2.72:0/7272"); err != nil {
+		t.Fatalf("a Manual obligation of the source: %v", err)
+	}
+	// standing counts the obligations of the volume by kind.
+	standing := func() (handoff, other int, seq uint64) {
+		t.Helper()
+		obs, seq, err := f.rt.FenceObligations(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range obs {
+			switch {
+			case o.Volume != f.vol:
+			case o.Holder == attachmentHolder(f.src) && o.Reason == handoffReason:
+				handoff++
+			default:
+				other++
+			}
+		}
+		return handoff, other, seq
+	}
+	handoff, other, _ := standing()
+	if handoff == 0 || other != 2 {
+		t.Fatalf("before the Unpublish: %d handoff and %d other obligations, want some and 2", handoff, other)
+	}
+
+	unpublish := func(released bool) {
+		t.Helper()
+		if _, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, HolderReleased: released}); err != nil {
+			t.Fatalf("Unpublish (holder_released %v): %v", released, err)
+		}
+	}
+	unpublish(false)
+	if h, o, _ := standing(); h != handoff || o != other {
+		t.Fatalf("after an Unpublish without holder_released: %d handoff and %d other obligations, want %d and %d", h, o, handoff, other)
+	}
+
+	// The source's client goes, as its host's Unstage unmaps it.
+	_ = f.srcImg.Close()
+	unpublish(true)
+	h, o, seq := standing()
+	if h != 0 || o != other {
+		t.Fatalf("after an Unpublish with holder_released: %d handoff and %d other obligations, want 0 and %d", h, o, other)
+	}
+	var last releaseRecord
+	if err := f.rt.store.withObligations(t.Context(), func(tx *obligationTx) error {
+		last = tx.o.Released[len(tx.o.Released)-1]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if last.Evidence != EvidenceHolderReleased || len(last.Obligations) != handoff || !strings.Contains(last.Note, "holder-released by core") {
+		t.Fatalf("the release record %+v, want %d obligations on %s", last, handoff, EvidenceHolderReleased)
+	}
+	unpublish(true)
+	if h, o, again := standing(); h != 0 || o != other || again != seq {
+		t.Fatalf("a repeated Unpublish: %d handoff and %d other obligations at seq %d, want 0, %d, %d", h, o, again, other, seq)
+	}
+}

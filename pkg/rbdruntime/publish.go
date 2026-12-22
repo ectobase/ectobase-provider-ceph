@@ -154,6 +154,11 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 // fence obligation an operator releases on evidence (ReleaseFence), like
 // a Fence's. Like every cleanup verb it succeeds for unknown volumes and
 // attachments.
+//
+// With holder_released (core: the cell confirmed the holder's teardown,
+// after its Unstage), the writer handoff obligations that made this
+// attachment an old writer are released too (releaseHolder); without it,
+// they stand for an operator, as every other obligation does.
 func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -208,6 +213,14 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 	})
 	if err != nil && !errors.Is(err, errNoVolume) {
 		return nil, r.grpcError(err)
+	}
+	if req.GetHolderReleased() {
+		// The cell confirmed the holder's teardown: a writer handoff's
+		// obligations for this attachment go (releaseHolder). Failing, the
+		// Unpublish fails and core repeats it.
+		if _, err := r.releaseHolder(ctx, id, att); err != nil {
+			return nil, r.grpcError(err)
+		}
 	}
 	return &volumeruntimev1alpha1.UnpublishResponse{}, nil
 }

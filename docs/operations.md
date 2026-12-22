@@ -506,7 +506,26 @@ holds it gets errors, and its mappings are let go), unmaps every mapping,
 and removes the device (deferred while open). It records and logs the
 kernel clients it unmapped (`retired the staging: its kernel clients are
 unmapped`, with their addresses). That is the evidence the source's
-`WriterHandoff` obligations are released on:
+`WriterHandoff` obligations are released on.
+
+**Automatically, when core confirms the source's teardown.** Core sends
+the source's `Unpublish` with `holder_released` only when the cell that
+held the attachment confirmed its teardown: its host deleted the machine
+and its VolumePlugin answered `Unstage`, and the cell let the grant go after
+that. The provider then releases that attachment's `WriterHandoff`
+obligations (holder `attachment/<source>`, this pool's volume) in one record
+transaction, recorded in the release history with evidence
+`holder-released` and the note `holder-released by core: the Unpublish of
+attachment <source> of volume <volume>`; a repeat finds none. Nothing else
+goes with them: a HostLost, Manual or Migration fence's obligations, an
+`Unpublish`'s own, and every obligation of another attachment stay. While
+the attachment's cephx user exists (its credentials not revoked), nothing is
+released (logged).
+
+**Otherwise by an operator.** Core never sends `holder_released` when it
+let the grant go in the cell's place (a lost host or cell, a Fence), nor
+for a release that did not unstage: those obligations stay until an
+operator releases them on the source's evidence:
 
 ```
 ectobase-ceph-volumeprovider fence list ...      # the obligations of attachment/<source>
@@ -948,7 +967,10 @@ both the claim and the record hides the loss).
 ### Releasing a fence
 
 Only an operator releases an obligation, on evidence that its fenced
-client can no longer write:
+client can no longer write. The one exception is a live migration's
+retired source: core's `Unpublish` with `holder_released` releases that
+attachment's `WriterHandoff` obligations (*Live migration: the writer
+handoff*, the source's retirement).
 
 | Evidence | Releases? |
 |---|---|
