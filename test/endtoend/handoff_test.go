@@ -149,9 +149,9 @@ func (p *provider) attach(t *testing.T, h *host, vol string, epoch int64, mode c
 	t.Cleanup(func() {
 		_, _ = p.vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch})
 	})
-	pub, err := p.vr.Publish(t.Context(), &volumeruntimev1alpha1.PublishRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode})
+	pub, err := eritest.PublishBound(t.Context(), p.vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode}, h.name, eritest.HostAddr(t, cephtest.Shared(t).MonHost))
 	if err != nil {
-		t.Fatalf("Publish at epoch %d: %v", epoch, err)
+		t.Fatalf("Publish and AuthorizeHost at epoch %d: %v", epoch, err)
 	}
 	t.Cleanup(func() { a.unstage(t) })
 	st, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: pub.GetConnection()})
@@ -203,7 +203,7 @@ func (a *attachment) verify(t *testing.T) []string {
 	for _, n := range rbds {
 		dir := "/sys/bus/rbd/devices/" + n
 		got := [4]string{read(dir + "/pool"), read(dir + "/pool_ns"), read(dir + "/name"), read(dir + "/config_info")}
-		if got[0] != c.Pool || got[1] != a.vol || got[2] != cephtest.Image || !strings.Contains(got[3], "name="+rbdconn.User(a.id)+",") {
+		if got[0] != c.Pool || got[1] != a.vol || got[2] != cephtest.Image || !strings.Contains(got[3], "name="+rbdconn.User(a.id, 1)+",") {
 			t.Fatalf("%s is over rbd%s, which maps %v: refusing to use it", a.path, n, got[:3])
 		}
 	}
@@ -430,7 +430,7 @@ func (p *provider) migrate(t *testing.T, g *guest, src *attachment, h *host, epo
 
 	start := time.Now()
 	promoteBackend := func() error {
-		_, err := p.vr.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: epoch})
+		_, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, epoch, h.name))
 		return err
 	}
 	if o.crashProvider != "" {
@@ -645,7 +645,7 @@ func TestHandoffAbortBeforeTheTransfer(t *testing.T) {
 	if !bytes.Equal(readImage(t, vol, (n-1)*blockSize, blockSize), block(n-1)) {
 		t.Fatal("the source's last write is not on the image")
 	}
-	if _, err := p.vr.Publish(t.Context(), &volumeruntimev1alpha1.PublishRequest{AttachmentId: src.id, VolumeId: vol, Epoch: 1, Mode: active}); err != nil {
+	if _, err := eritest.PublishBound(t.Context(), p.vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: src.id, VolumeId: vol, Epoch: 1, Mode: active}, src.h.name, eritest.HostAddr(t, cephtest.Shared(t).MonHost)); err != nil {
 		t.Fatalf("Publish of the source after the abort: %v", err)
 	}
 	obs, _, err := p.rt.FenceObligations(t.Context())
@@ -658,7 +658,7 @@ func TestHandoffAbortBeforeTheTransfer(t *testing.T) {
 		}
 	}
 	// A Promote now (the attempt's) finds no target.
-	_, err = p.vr.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: 2})
+	_, err = p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, 2, dst.h.name))
 	if status.Code(err) == codes.OK {
 		t.Fatal("a Promote of the aborted target succeeded")
 	}
@@ -694,7 +694,7 @@ func TestHandoffDestinationDiesAfterPromotion(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := p.attach(t, b, vol, 2, target)
-	if _, err := p.vr.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: 2}); err != nil {
+	if _, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, 2, dst.h.name)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := b.vn.Promote(t.Context(), &volumepluginv1alpha1.PromoteRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: 2}); err != nil {

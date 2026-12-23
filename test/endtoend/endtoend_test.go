@@ -134,8 +134,8 @@ func TestImportPublishStageRead(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	// Publish, then stage the published connection.
-	pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE})
+	// Publish, authorize the host, then stage the connection it gets.
+	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE}, "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestImportPublishStageRead(t *testing.T) {
 		}
 		raw, _ := base64.StdEncoding.DecodeString(conn.Key)
 		if typ, _, _ := rbdconn.KeyType(raw); rbdconn.KeyTypeName(typ) != kt {
-			t.Fatalf("the published key is of type %s, want %s", rbdconn.KeyTypeName(typ), kt)
+			t.Fatalf("the authorized key is of type %s, want %s", rbdconn.KeyTypeName(typ), kt)
 		}
 	}
 	st, err := vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection()})
