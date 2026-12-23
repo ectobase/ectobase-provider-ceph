@@ -30,7 +30,7 @@ import (
 // Which volumes an incident implicates:
 //   - missing, shortened: the volumes of the entry's obligations when it
 //     was found (incidentRecord.Volumes): a client fenced for one of them
-//     may have written to it. A HostLost range shared by several volumes'
+//     may have written to it. A lost host's range shared by several volumes'
 //     obligations implicates each of them;
 //   - record-lost, and a missing or shortened entry of which an obligation
 //     names no volume (one adopted when the record was re-established,

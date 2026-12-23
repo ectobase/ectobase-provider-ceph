@@ -408,7 +408,7 @@ func TestFenceNeverBlocklistsTheProviderOrTheMonitors(t *testing.T) {
 // loopback address of its own (testdata/bindaddr.c), as a client of
 // another host would.
 //
-// Without host_addresses (the control: Manual and Migration fences, and
+// Without host_addresses (the control: a Fence of a host not known to be lost, and
 // this provider before it fenced by address) the zombie's write lands;
 // with the zombie's address in host_addresses it fails.
 func TestFenceCutsOffALostHostsZombie(t *testing.T) {

@@ -120,9 +120,9 @@ judged again after `--fence-session-grace` (10 s): a live holder between
 monitors (a failover) has one again by then, and is spared unless fenced. What this guarantees: every client of the
 fenced user that has a monitor session, was seen with one, watches the
 image or owns its lock is cut off when Fence returns (each OSD applies the blocklist with the
-OSD map the next holder's operations carry). **A lost host** (core's
-reasons `HostLost` and `CellLost`, which carry the host's storage addresses
-in `host_addresses`): Fence also blocklists each address (`ceph osd
+OSD map the next holder's operations carry). **A lost host** (a Fence
+for any reason, `Manual` too, that carries the host's storage addresses in
+`host_addresses`: core knows the host to be lost): Fence also blocklists each address (`ceph osd
 blocklist range add`, as a `/32` or `/128`), so every Ceph client at the
 host's storage addresses is cut off, also one with no monitor session,
 watch or lock at the time (a partitioned client whose tickets still work),
@@ -133,11 +133,12 @@ interface) and any address of a monitor, mgr or OSD (`mon dump`, `mgr
 dump`, `osd dump`) are refused with a logged error, as is an address Ceph
 itself refuses (`EINVAL`), and the rest is fenced. In production, set
 core's `--storage-address` on every computelet.
-**Manual and Migration fences** (a live host; no addresses) cut off the
+**A Fence without addresses** (`Migration`, `Terminated`, `BindingChanged`,
+and `Manual` of a host not known to be lost) cuts off the
 fenced holders' sessions, watches and locks only: a client with none of
 these that no repeated AuthorizeHost saw either (a hand-written client that
 dropped its monitor session within seconds and neither watches nor locks
-the image) is invisible to them, and keeps its open OSD
+the image) is invisible to it, and keeps its open OSD
 connections and its tickets; `--fence-blocklists-hosts` blocklists the
 whole IP of every fenced client (never the provider host's or a Ceph
 daemon's) for every reason, or fence at the network.
@@ -338,7 +339,7 @@ provider's cephx caps, host requirements, Fencing and egress.
   does); the earlier qemu-storage-daemon vhost-user-blk node lost them.
 - A qcow2 import needs scratch space in `--state-dir`: at most
   `size + size/16 + 64 MiB` per running import.
-- A Manual or Migration Fence cannot see a client of the fenced user that
+- A Fence without host addresses cannot see a client of the fenced user that
   has no monitor session and neither watches nor locks the image (see
   *Security*). A lost host's Fence cuts off every client at its storage
   addresses; a host that changed its address while partitioned is fenced at

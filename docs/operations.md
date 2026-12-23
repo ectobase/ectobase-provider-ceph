@@ -603,7 +603,7 @@ obligations (holder `attachment/<source>`, this pool's volume) in one record
 transaction, recorded in the release history with evidence
 `holder-released` and the note `holder-released by core: the Unpublish of
 attachment <source> of volume <volume>`; a repeat finds none. Nothing else
-goes with them: a HostLost, Manual or Migration fence's obligations, an
+goes with them: a Fence's obligations, whatever its reason, an
 `Unpublish`'s own, and every obligation of another attachment stay. While
 the attachment's cephx user exists (its credentials not revoked), nothing is
 released (logged).
@@ -697,9 +697,10 @@ fenced until 2106 like a Fence's, and so is one DeleteVolume finds. After a
 Fence or a writer handoff revoked the key, neither looks for its clients
 again: the obligations made then stand until they are released.
 
-**A lost host** (reasons `HostLost` and `CellLost`): core sends the host's
-storage-network addresses in `host_addresses`, and Fence first blocklists
-each (`ceph osd blocklist range add <ip>/32`, or `/128`), until 2106,
+**A lost host**: for the Fence of a host it knows to be lost, whatever the
+reason (`HostLost`, `CellLost`, or a `Manual` fence of such a host), core
+sends the host's storage-network addresses in `host_addresses`, and Fence
+first blocklists each (`ceph osd blocklist range add <ip>/32`, or `/128`), until 2106,
 then waits for the OSD map.
 **The guarantee:** when the Fence of a lost host returns, every Ceph client
 at the host's storage addresses is cut off, whatever it holds, until the
@@ -737,8 +738,9 @@ addresses it detects, `docker0` and shared VIPs included (core drops an
 address another live host reports, and the provider those above). Set
 `--storage-cidr` here to the storage networks, too.
 
-**Manual and Migration fences** run while the host is alive, and core
-sends no addresses for them: they cut off the fenced holders' sessions,
+**A Fence without addresses** is one of a host that is not known to be lost:
+reasons `Migration`, `Terminated` and `BindingChanged`, and `Manual` unless
+core knows the host to be lost. It cuts off the fenced holders' sessions,
 watches and locks only, and the host's other volumes stay writable. **The
 limit** there: a client of a fenced user with no monitor session that
 neither watches nor locks the image (a hand-written client that dropped its

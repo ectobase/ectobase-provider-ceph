@@ -469,7 +469,7 @@ const EvidenceHolderReleased Evidence = "holder-released"
 // LM5), the obligations a writer handoff left for the attachment att of
 // volume, as an old writer of a migration's source (handOff): those of
 // this pool's volume, holder attachment/<att>, reason WriterHandoff, and
-// no other: a HostLost, Manual or Migration Fence's obligations, and an
+// no other: a Fence's obligations, whatever its reason, and an
 // Unpublish's own, stay for an operator's evidence. It is atomic (one
 // record transaction) and idempotent (a repeat finds none). The
 // attachment's user must be gone (its credentials revoked, as Unpublish
