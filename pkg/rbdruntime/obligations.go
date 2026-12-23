@@ -856,9 +856,16 @@ func (i FenceIncident) Message() string {
 		i.ID, i.Entry, strings.Join(i.Obligations, ", "), what, done, strings.Join(i.Volumes, ", "), strings.Join(i.Pools, ", "))
 }
 
-// report logs each incident as an error, and hands it to
-// Config.FenceIncident.
+// report logs each incident as an error, hands it to
+// Config.FenceIncident, and wakes the auditor, which revokes the unused
+// credentials it covers.
 func (r *Runtime) report(incidents []FenceIncident) {
+	if len(incidents) > 0 && r.auditor != nil {
+		select {
+		case r.auditor.opened <- struct{}{}:
+		default:
+		}
+	}
 	for _, i := range incidents {
 		r.log.Error(i.Message(), "incident", i.ID, "entry", i.Entry, "kind", i.Kind, "obligations", i.Obligations, "pools", i.Pools, "volumes", i.Volumes, "reinstalled", i.Reinstalled)
 		if r.cfg.FenceIncident != nil {
@@ -931,15 +938,24 @@ func integrityOf(o *obligations, pool string) FenceIntegrity {
 // AuditFences checks every fence obligation's entry against the OSD
 // blocklist, reinstalls each that is missing, and returns the incidents
 // it opened (also reported: report). It finishes interrupted releases,
-// and retires the restrictions of deleted volumes verified gone.
+// retires the restrictions of deleted volumes verified gone, and revokes
+// the unused credentials an open incident covers (revokeUnused).
 func (r *Runtime) AuditFences(ctx context.Context) ([]FenceIncident, error) {
-	res, _, err := r.audit(ctx)
+	res, fi, err := r.audit(ctx)
 	if !errors.Is(err, errRecordLost) {
 		// Retire the restrictions of deleted volumes verified gone now.
 		r.retireDeletions(ctx)
 	}
+	if fi.restricted() {
+		if rerr := r.revokeUnused(ctx); rerr != nil {
+			err = errors.Join(err, fmt.Errorf("revoking the unused credentials: %w", rerr))
+		}
+	}
 	return res.incidents, err
 }
+
+// restricted reports whether new access to some volume may be refused.
+func (fi FenceIntegrity) restricted() bool { return !fi.Healthy || len(fi.Unresolved) > 0 }
 
 // audit is AuditFences, with the pass's result and the pool's integrity:
 // lostIntegrity, with errRecordLost, when the record is lost.
@@ -992,11 +1008,13 @@ func (r *Runtime) integrity(ctx context.Context, pool string) (FenceIntegrity, e
 type auditor struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	// opened wakes it at once: a call opened an incident (report).
+	opened chan struct{}
 }
 
 func (r *Runtime) startAuditor() *auditor {
 	ctx, cancel := context.WithCancel(context.Background())
-	a := &auditor{cancel: cancel}
+	a := &auditor{cancel: cancel, opened: make(chan struct{}, 1)}
 	if r.cfg.FenceAuditInterval < 0 {
 		return a
 	}
@@ -1023,12 +1041,19 @@ func (r *Runtime) startAuditor() *auditor {
 					r.cfg.FenceIntegrity(fi)
 				}
 			}
+			if fi.restricted() {
+				if err := r.revokeUnused(ctx); err != nil && ctx.Err() == nil {
+					r.recoverFrom(err)
+					r.log.Error("revoking the unused credentials an open incident covers; the next audit goes on", "error", err)
+				}
+			}
 			if !res.lapse.IsZero() {
 				wait = min(wait, max(time.Until(res.lapse)+minLapseWait, minLapseWait))
 			}
 			select {
 			case <-ctx.Done():
 				return
+			case <-a.opened:
 			case <-time.After(wait):
 			}
 		}

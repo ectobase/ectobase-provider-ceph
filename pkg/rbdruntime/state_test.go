@@ -288,13 +288,13 @@ func TestReadRecordRefusesAnotherVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ioctx.Destroy()
-	if err := ioctx.WriteFull(oid, []byte(`{"version":2,"requested":1,"size":1,"phase":"READY"}`)); err != nil {
+	if err := ioctx.WriteFull(oid, []byte(`{"version":1,"requested":1,"size":1,"phase":"READY"}`)); err != nil {
 		t.Fatal(err)
 	}
 	called := false
 	err = s.withLock(t.Context(), id, func(*locked) error { called = true; return nil })
-	if err == nil || called || !strings.Contains(err.Error(), "version 2") {
-		t.Fatalf("withLock of a version 2 record = %v (fn called: %v), want an error", err, called)
+	if err == nil || called || !strings.Contains(err.Error(), "version 1") {
+		t.Fatalf("withLock of a version 1 record = %v (fn called: %v), want an error", err, called)
 	}
 	// Clean up the record by hand: the store cannot read it.
 	if err := ioctx.Delete(oid); err != nil {

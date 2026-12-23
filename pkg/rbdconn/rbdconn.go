@@ -37,14 +37,36 @@ var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 // an RBD namespace, part of a cephx user name and a directory name.
 func ValidID(id string) bool { return idPattern.MatchString(id) }
 
-// User is attachment id's cephx user, without "client.".
-func User(attachmentID string) string { return userPrefix + attachmentID }
+// User is attachment id's cephx user number serial, without "client.":
+// ecto-<id>.<serial>. Every credential an attachment ever gets has a user
+// of its own: the monitors look the caps of a ticket's renewal up by the
+// user's name, so a client of a revoked credential would live on in a user
+// made anew under the same name.
+func User(attachmentID string, serial int64) string {
+	return userPrefix + attachmentID + "." + strconv.FormatInt(serial, 10)
+}
 
 // AttachmentOf returns the attachment id of a cephx entity name
-// ("client.ecto-<id>"), and false for any other entity.
+// ("client.ecto-<id>.<serial>"), and false for any other entity.
 func AttachmentOf(entity string) (string, bool) {
-	id, ok := strings.CutPrefix(entity, "client."+userPrefix)
-	return id, ok && id != ""
+	user, ok := strings.CutPrefix(entity, "client.")
+	if !ok {
+		return "", false
+	}
+	return AttachmentOfUser(user)
+}
+
+// AttachmentOfUser is AttachmentOf for a name without "client.".
+func AttachmentOfUser(user string) (string, bool) {
+	rest, ok := strings.CutPrefix(user, userPrefix)
+	i := strings.LastIndexByte(rest, '.')
+	if !ok || i <= 0 {
+		return "", false
+	}
+	if n, err := strconv.ParseInt(rest[i+1:], 10, 64); err != nil || n < 1 {
+		return "", false
+	}
+	return rest[:i], true
 }
 
 // Connection is a decoded ceph-rbd VolumeConnection.
@@ -56,8 +78,10 @@ func AttachmentOf(entity string) (string, bool) {
 type Connection struct {
 	Pool, Namespace, Image string
 	MonHost, FSID          string
-	// Key is the attachment's cephx key. Never log it.
-	Key string
+	// User is the cephx user, without "client."; Key its key. Never log
+	// Key. Together they are the connection's credential ("<user>:<key>"),
+	// which AuthorizeHost answers: a published connection has neither.
+	User, Key string
 }
 
 // String prints c without its key, as GoString (%#v) and LogValue do:
@@ -67,7 +91,7 @@ func (c Connection) String() string {
 	if c.Key != "" {
 		key = "redacted"
 	}
-	return fmt.Sprintf("%s (mon_host %s, fsid %s, key %s)", c.Handle(), c.MonHost, c.FSID, key)
+	return fmt.Sprintf("%s (mon_host %s, fsid %s, user %q, key %s)", c.Handle(), c.MonHost, c.FSID, c.User, key)
 }
 
 // GoString is String.
@@ -75,11 +99,20 @@ func (c Connection) GoString() string { return "rbdconn.Connection{" + c.String(
 
 // LogValue is c without its key.
 func (c Connection) LogValue() slog.Value {
-	return slog.GroupValue(slog.String("handle", c.Handle()), slog.String("mon_host", c.MonHost), slog.String("fsid", c.FSID), slog.Bool("key", c.Key != ""))
+	return slog.GroupValue(slog.String("handle", c.Handle()), slog.String("mon_host", c.MonHost), slog.String("fsid", c.FSID), slog.String("user", c.User), slog.Bool("key", c.Key != ""))
 }
 
 // Handle is <pool>/<namespace>/<image>.
 func (c Connection) Handle() string { return c.Pool + "/" + c.Namespace + "/" + c.Image }
+
+// Credential is c's credential, "<user>:<key>"; nil without a user. Never
+// log it.
+func (c Connection) Credential() []byte {
+	if c.User == "" {
+		return nil
+	}
+	return []byte(c.User + ":" + c.Key)
+}
 
 // Proto encodes c.
 func (c Connection) Proto() *corev1alpha1.VolumeConnection {
@@ -87,7 +120,7 @@ func (c Connection) Proto() *corev1alpha1.VolumeConnection {
 		Driver:     Driver,
 		Handle:     c.Handle(),
 		Attributes: map[string]string{AttrMonHost: c.MonHost, AttrClusterFSID: c.FSID},
-		Credential: []byte(c.Key),
+		Credential: c.Credential(),
 	}
 }
 
@@ -98,15 +131,18 @@ func Parse(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 	if err != nil {
 		return Connection{}, err
 	}
-	if c.Key == "" {
+	if len(vc.GetCredential()) == 0 {
 		return Connection{}, errors.New("the connection has no credential")
+	}
+	if c.User == "" || c.Key == "" {
+		return Connection{}, errors.New("the connection's credential is not <user>:<key>")
 	}
 	return c, nil
 }
 
 // ParseWithoutKey decodes a ceph-rbd connection as Parse does, but takes
-// one without a credential: a stored connection, its key removed, names
-// its image all the same.
+// one without a credential, or whose credential has no key: a stored
+// connection (WithoutKey) names its image and user all the same.
 func ParseWithoutKey(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 	if vc == nil {
 		return Connection{}, errors.New("no connection")
@@ -122,18 +158,29 @@ func ParseWithoutKey(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 		Pool: parts[0], Namespace: parts[1], Image: parts[2],
 		MonHost: vc.GetAttributes()[AttrMonHost],
 		FSID:    vc.GetAttributes()[AttrClusterFSID],
-		Key:     string(vc.GetCredential()),
 	}
+	c.User, c.Key, _ = strings.Cut(string(vc.GetCredential()), ":")
 	if c.MonHost == "" {
 		return Connection{}, fmt.Errorf("the connection has no %s attribute", AttrMonHost)
 	}
 	// The values end up in a ceph.conf, a keyring and qemu options.
-	for name, v := range map[string]string{"handle": vc.GetHandle(), AttrMonHost: c.MonHost, AttrClusterFSID: c.FSID, "credential": c.Key} {
+	for name, v := range map[string]string{"handle": vc.GetHandle(), AttrMonHost: c.MonHost, AttrClusterFSID: c.FSID, "credential": string(vc.GetCredential())} {
 		if strings.ContainsAny(v, "\r\n") {
 			return Connection{}, fmt.Errorf("the connection's %s contains a line break", name)
 		}
 	}
 	return c, nil
+}
+
+// WithoutKey returns credential without its key: the user's name alone,
+// which may be stored and logged.
+func WithoutKey(credential []byte) []byte {
+	user, _, ok := strings.Cut(string(credential), ":")
+	if !ok {
+		// Not a credential of this driver: nothing of it is kept.
+		return nil
+	}
+	return []byte(user)
 }
 
 // Caps returns the cephx caps of an attachment of image, whose RBD image id
@@ -154,7 +201,15 @@ func ParseWithoutKey(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 // (rbd_blocklist_on_break_lock = false): the provider's Fence does.
 //
 // A read-only attachment gets the same objects read-only.
-func Caps(pool, ns, image, imageID string, readOnly bool) (mon, osd string) {
+//
+// networks (single addresses, as a /32 or /128) are the client's: every
+// grant, the mon's too, holds only from one of them. The monitors and OSDs
+// check the address a client connects from, for each command and
+// operation, so the key, and a ticket made with it, is worth nothing from
+// another. The caps name a network source, not a host: another machine at
+// the address passes. Without networks the caps hold from anywhere (an
+// import's user, on the provider's own host).
+func Caps(pool, ns, image, imageID string, networks []string, readOnly bool) (mon, osd string) {
 	rw := "rwx"
 	if readOnly {
 		rw = "rx"
@@ -168,7 +223,21 @@ func Caps(pool, ns, image, imageID string, readOnly bool) (mon, osd string) {
 		fmt.Sprintf("allow %s %s rbd_data.%s.", rw, at, imageID),
 		fmt.Sprintf("allow %s %s rbd_object_map.%s", rw, at, imageID),
 	}
-	return "allow r", strings.Join(grants, ", ")
+	return scoped([]string{"allow r"}, networks), scoped(grants, networks)
+}
+
+// scoped joins grants into a cap string, each once per network.
+func scoped(grants, networks []string) string {
+	if len(networks) == 0 {
+		return strings.Join(grants, ", ")
+	}
+	var out []string
+	for _, n := range networks {
+		for _, g := range grants {
+			out = append(out, g+" network "+n)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 // CapsOn reports whether osd caps given by Caps are on namespace ns of pool.

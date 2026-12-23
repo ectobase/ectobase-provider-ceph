@@ -245,8 +245,8 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// that may write: it is fenced until 2106 (a fence obligation).
 		if rec != nil {
 			b := r.newFenceBatch(ctx, id, "DeleteVolume", 0)
-			for att := range rec.Attachments {
-				if _, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att))); err != nil {
+			for att, a := range rec.Attachments {
+				if _, err := r.revokeUsers(att, a, b); err != nil {
 					return err
 				}
 			}

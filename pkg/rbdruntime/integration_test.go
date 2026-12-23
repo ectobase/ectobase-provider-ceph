@@ -112,15 +112,15 @@ func TestCephxIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		keys[att] = c.Key
+		keys[att] = string(c.Credential())
 	}
 	for _, c := range []struct{ att, own, other string }{{attA, volA, volB}, {attB, volB, volA}} {
-		img, err := openAs(t, c.att, keys[c.att], c.own)
+		img, err := openAs(t, keys[c.att], c.own)
 		if err != nil {
 			t.Fatalf("%s can't open its own volume: %v", c.att, err)
 		}
 		_ = img.Close()
-		img, err = openAs(t, c.att, keys[c.att], c.other)
+		img, err = openAs(t, keys[c.att], c.other)
 		if err == nil {
 			_ = img.Close()
 			t.Fatalf("%s opened another attachment's volume %s", c.att, c.other)

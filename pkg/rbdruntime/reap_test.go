@@ -94,7 +94,7 @@ func TestPublishUnpublishAndFenceReapSnapshots(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err = cephtest.Shared(t).ConnectAs(rbdconn.User(targetAtt), c.Key)
+	conn, err = cephtest.Shared(t).ConnectAs(rbdconn.User(targetAtt, 1), c.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

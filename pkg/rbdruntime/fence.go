@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
@@ -77,18 +76,16 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 				}
 			}
 		}
-		// A Publish that failed after it made the user: no holder, but a
-		// key.
-		for att, a := range rec.Attachments {
-			if a.Pending && a.Epoch <= upTo {
-				set[att] = true
-			}
-		}
-		if blocked, err = r.fence(b, l.ioctx, set); err != nil {
+		if blocked, err = r.fence(b, l.ioctx, rec, set); err != nil {
 			return err
 		}
 		if err := b.establish(); err != nil {
 			return err
+		}
+		for att := range set {
+			if a := rec.Attachments[att]; a != nil {
+				a.revoked()
+			}
 		}
 		fenced = slices.Sorted(maps.Keys(set))
 		rec.setTracker(t, id)
@@ -113,7 +110,8 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 // fence cuts the attachments in fenced of volume id off, and returns the
 // addresses it blocklisted, each a fence obligation of batch b (b.add):
 //   - each attachment's user is revoked: every monitor session of it is
-//     blocklisted, then the user deleted (revokeUser);
+//     blocklisted, then the user deleted (revokeUser); so is every other
+//     client seen with the attachment's credential (attachment.Clients);
 //   - every watcher of the image that is a fenced attachment's client, or
 //     that has no monitor session (a client cut off from the monitors, or
 //     dead: it cannot be attributed to a live holder), is blocklisted;
@@ -130,21 +128,37 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 // With Config.FenceBlocklistsHosts, every IP blocklisted is also
 // blocklisted as a whole (ip:0/0), except the provider host's and the Ceph
 // daemons' (protectedIPs).
-func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, fenced map[string]bool) ([]string, error) {
+func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenced map[string]bool) ([]string, error) {
 	if len(fenced) == 0 {
 		return nil, nil
 	}
 	id := b.volume
 	done := map[string]bool{}
 	for att := range fenced {
-		addrs, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att)))
+		a := rec.Attachments[att]
+		if a == nil || a.Serial == 0 {
+			// Never authorized: it has no user, nor a client.
+			continue
+		}
+		add := b.addHolder(attachmentHolder(att))
+		addrs, err := r.revokeUsers(att, a, b)
 		if err != nil {
 			return nil, err
 		}
-		for _, a := range addrs {
-			done[bareAddr(a)] = true
+		for _, addr := range addrs {
+			done[bareAddr(addr)] = true
+		}
+		for _, addr := range a.Clients {
+			if done[addr] {
+				continue
+			}
+			if err := add(addr); err != nil {
+				return nil, err
+			}
+			done[addr] = true
 		}
 	}
+	r.sessionCache.forget()
 	block := func(addr, holder, why string) error {
 		addr = bareAddr(addr)
 		if done[addr] {
@@ -218,10 +232,8 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, fenced map[string
 		if c.cookie == "" {
 			continue
 		}
-		if ret, err := ioctx.BreakLock(header, imageLock, c.locker, c.cookie); err != nil {
-			return nil, fmt.Errorf("breaking the image's lock: %w", err)
-		} else if ret < 0 && ret != -int(syscall.ENOENT) {
-			return nil, fmt.Errorf("breaking the image's lock: errno %d", -ret)
+		if err := breakLock(ioctx, header, c); err != nil {
+			return nil, err
 		}
 	}
 
@@ -259,6 +271,9 @@ type imageClient struct {
 	// locker and cookie name a lock owner's lock.
 	locker, cookie string
 }
+
+// name is the client's RADOS name, client.<gid>.
+func (c imageClient) name() string { return "client." + strconv.FormatInt(c.gid, 10) }
 
 // sessionEntities maps the global id of every monitor session's client to
 // its entity.

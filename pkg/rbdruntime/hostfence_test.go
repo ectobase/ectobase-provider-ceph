@@ -24,6 +24,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
@@ -415,13 +418,29 @@ func TestFenceCutsOffALostHostsZombie(t *testing.T) {
 	setConfig(t, "mon", "mon_session_timeout", "20")
 	t.Run("without host_addresses the zombie writes", func(t *testing.T) {
 		t.Parallel()
-		if err := zombie(t, preload, "127.0.0.3", false); err != nil {
+		if err := zombie(t, preload, "127.0.0.3", zombieFenced); err != nil {
 			t.Fatalf("the control's zombie did not write (%v): the test no longer reproduces the gap", err)
+		}
+	})
+	t.Run("a zombie that a repeated AuthorizeHost saw is cut off by address", func(t *testing.T) {
+		t.Parallel()
+		if err := zombie(t, preload, "127.0.0.4", zombieSeen); err == nil {
+			t.Fatal("the zombie wrote after the recovery")
+		} else {
+			t.Logf("the zombie's write: %v", err)
+		}
+	})
+	t.Run("a zombie that a repeated AuthorizeHost saw is cut off by a newer binding", func(t *testing.T) {
+		t.Parallel()
+		if err := zombie(t, preload, "127.0.0.5", zombieRebound); err == nil {
+			t.Fatal("the zombie of the earlier binding wrote after the newer one was authorized")
+		} else {
+			t.Logf("the zombie's write: %v", err)
 		}
 	})
 	t.Run("with host_addresses the zombie is cut off", func(t *testing.T) {
 		t.Parallel()
-		if err := zombie(t, preload, "127.0.0.2", true); err == nil {
+		if err := zombie(t, preload, "127.0.0.2", zombieHostFenced); err == nil {
 			t.Fatal("the zombie of the lost host wrote after the recovery")
 		} else {
 			t.Logf("the zombie's write: %v", err)
@@ -429,28 +448,54 @@ func TestFenceCutsOffALostHostsZombie(t *testing.T) {
 	})
 }
 
+// zombieRecovery is how zombie's volume is recovered.
+type zombieRecovery int
+
+const (
+	// zombieFenced: a Fence without the host's addresses.
+	zombieFenced zombieRecovery = iota
+	// zombieHostFenced: a Fence with them.
+	zombieHostFenced
+	// zombieSeen: a Fence without them, but AuthorizeHost was repeated
+	// while the zombie was connected, as core does at every resync.
+	zombieSeen
+	// zombieRebound: likewise, and no Fence: the attachment is bound to
+	// another host.
+	zombieRebound
+)
+
 // zombie runs the scenario with the zombie on ip, and returns nil if its
-// write after the recovery landed. With fenceHost, Fence has ip in
-// host_addresses.
-func zombie(t *testing.T, preload, ip string, fenceHost bool) error {
+// write after the recovery landed.
+func zombie(t *testing.T, preload, ip string, recovery zombieRecovery) error {
 	c := cephtest.Shared(t)
 	cfg := testConfig(t)
 	cfg.FenceSessionGrace = time.Second
 	rt := newRuntimeWith(t, cfg)
 	id := newReadyVolume(t, rt)
-	att, key := publishKey(t, rt, id, 1)
-	entity := "client." + rbdconn.User(att)
+	att := newAttachmentID()
+	t.Cleanup(func() { _ = unpublish(rt, att, id) })
+	if _, err := rt.Publish(t.Context(), publishReq(att, id, 1, active)); err != nil {
+		t.Fatal(err)
+	}
+	bound := bindReq(publishReq(att, id, 1, active))
+	bound.Addresses = []string{ip}
+	auth, err := rt.AuthorizeHost(t.Context(), bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := string(auth.GetCredential())
+	entity := "client." + rbdconn.User(att, 1)
 
 	dir := t.TempDir()
 	keyring, conf := filepath.Join(dir, "keyring"), filepath.Join(dir, "ceph.conf")
-	if err := os.WriteFile(keyring, fmt.Appendf(nil, "[%s]\n\tkey = %s\n", entity, key), 0o600); err != nil {
+	if err := os.WriteFile(keyring, fmt.Appendf(nil, "[%s]\n\tkey = %s\n", entity, secretOf(key)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(conf, fmt.Appendf(nil, "[global]\nfsid = %s\nmon_host = %s\nkeyring = %s\n", c.FSID, c.MonHost, keyring), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	src := fmt.Sprintf(`json:{"driver":"raw","file":{"driver":"rbd","pool":%q,"namespace":%q,"image":%q,"user":%q,"conf":%q}}`,
-		c.Pool, id, ImageName, rbdconn.User(att), conf)
+		c.Pool, id, ImageName, rbdconn.User(att, 1), conf)
 	z := startQemuIO(t, src, "PATH="+os.Getenv("PATH"), "LD_PRELOAD="+preload, "ECTOBASE_TEST_BIND_ADDR="+ip)
 	if out := z.do(t, "read -P 0 0 4k", "read 4096/4096", "failed"); !strings.Contains(out, "read 4096/4096") {
 		t.Fatalf("the zombie's first read: %s", out)
@@ -462,6 +507,13 @@ func zombie(t *testing.T, preload, ip string, fenceHost bool) error {
 	}
 	if i := slices.IndexFunc(ss, func(s monSession) bool { return s.Entity == entity }); i < 0 || len(ss[i].Addrs) == 0 || !strings.HasPrefix(ss[i].Addrs[0], ip+":") {
 		t.Fatalf("the zombie's monitor session is not from %s: %v", ip, ss)
+	}
+
+	if recovery == zombieSeen || recovery == zombieRebound {
+		rt.sessionCache.forget()
+		if again, err := rt.AuthorizeHost(t.Context(), bound); err != nil || string(again.GetCredential()) != key {
+			t.Fatalf("a repeated AuthorizeHost beside the running client: %v, want the same credential", err)
+		}
 	}
 
 	// The partition: its session and its watch go.
@@ -491,16 +543,27 @@ func zombie(t *testing.T, preload, ip string, fenceHost bool) error {
 	}
 
 	// The recovery.
-	req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}
-	if fenceHost {
-		req.HostAddresses = []string{ip}
-		removeRangesLater(t, ip+"/32")
+	var nkey string
+	if recovery == zombieRebound {
+		next := proto.CloneOf(bound)
+		next.Host, next.Addresses, next.BindingRevision = &corev1alpha1.HostIncarnation{Name: "host-b", Uid: "host-b-uid"}, []string{testHostAddr}, 2
+		auth, err := rt.AuthorizeHost(t.Context(), next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nkey = string(auth.GetCredential())
+	} else {
+		req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}
+		if recovery == zombieHostFenced {
+			req.HostAddresses = []string{ip}
+			removeRangesLater(t, ip+"/32")
+		}
+		if _, err := rt.Fence(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+		_, nkey = publishKey(t, rt, id, 2)
 	}
-	if _, err := rt.Fence(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	natt, nkey := publishKey(t, rt, id, 2)
-	img, err := openAs(t, natt, nkey, id)
+	img, err := openAs(t, nkey, id)
 	if err != nil {
 		t.Fatal(err)
 	}

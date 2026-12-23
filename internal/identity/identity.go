@@ -7,6 +7,7 @@ package identity
 
 import (
 	"context"
+	"crypto/rand"
 	"maps"
 	"slices"
 	"sync"
@@ -29,6 +30,10 @@ const (
 	// SourceOCIDisk is the OCI disk artifact source.
 	SourceOCIDisk = "oci-disk"
 )
+
+// instanceID is this process's: every endpoint it serves reports the same,
+// and a restarted one another, so that a caller knows to ask GetInfo again.
+var instanceID = rand.Text()
 
 // Server is an Identity server.
 type Server struct {
@@ -68,6 +73,7 @@ func (s *Server) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*id
 		Services:        slices.Clone(s.Services),
 		Capabilities:    maps.Clone(s.Capabilities),
 		ContractVersion: ContractVersion,
+		InstanceId:      instanceID,
 	}, nil
 }
 
@@ -75,7 +81,7 @@ func (s *Server) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*id
 // check uses GetInfo, which never calls Ready.
 func (s *Server) Probe(ctx context.Context, _ *identityv1alpha1.ProbeRequest) (*identityv1alpha1.ProbeResponse, error) {
 	if s.Ready == nil {
-		return &identityv1alpha1.ProbeResponse{Ready: true}, nil
+		return &identityv1alpha1.ProbeResponse{Ready: true, InstanceId: instanceID}, nil
 	}
 	timeout := s.ReadyTimeout
 	if timeout <= 0 {
@@ -86,11 +92,11 @@ func (s *Server) Probe(ctx context.Context, _ *identityv1alpha1.ProbeRequest) (*
 	defer timer.Stop()
 	select {
 	case <-call.done:
-		return &identityv1alpha1.ProbeResponse{Ready: call.err == nil}, nil
+		return &identityv1alpha1.ProbeResponse{Ready: call.err == nil, InstanceId: instanceID}, nil
 	case <-timer.C:
 	case <-ctx.Done():
 	}
-	return &identityv1alpha1.ProbeResponse{Ready: false}, nil
+	return &identityv1alpha1.ProbeResponse{Ready: false, InstanceId: instanceID}, nil
 }
 
 // check returns the running Ready check, or starts one. The check has a

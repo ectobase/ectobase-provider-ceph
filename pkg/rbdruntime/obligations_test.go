@@ -63,8 +63,8 @@ func listedUntil(t testing.TB) map[string]time.Time {
 func TestFenceEntriesLastUntil2106(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	att, key := publishKey(t, rt, id, 1)
-	img, err := openAs(t, att, key, id)
+	_, key := publishKey(t, rt, id, 1)
+	img, err := openAs(t, key, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestFenceEntriesAreObligations(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	att, key := publishKey(t, rt, id, 1)
-	addr := openClient(t, rt, att, key, id)
+	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
 	fence(t, rt, id, "HostLost", "192.0.2.67")
 	fence(t, rt, id, "HostLost", "192.0.2.67")
@@ -142,7 +142,7 @@ func TestFenceObligationsOutliveEverythingButARelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	att, key := publishKey(t, rt, id, 1)
-	addr := openClient(t, rt, att, key, id)
+	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
 	fence(t, rt, id, "Manual")
 	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
@@ -183,7 +183,7 @@ func TestReleaseOnEvidenceOnly(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	att, key := publishKey(t, rt, id, 1)
-	addr := openClient(t, rt, att, key, id)
+	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
 	fence(t, rt, id, "HostLost", "192.0.2.68")
 	held := obligationOf(t, rt, id, attachmentHolder(att))
@@ -208,10 +208,10 @@ func TestReleaseOnEvidenceOnly(t *testing.T) {
 	refuse(FenceRelease{Obligations: []string{"1-nobody"}, AsOf: seq, Evidence: EvidenceUnmapped, Note: "n"}, "of no obligation")
 	refuse(FenceRelease{AsOf: seq, Evidence: EvidenceUnmapped, Note: "n"}, "naming no obligation")
 	// Its credentials exist again: not revoked.
-	c.NewUser(t, rbdconn.User(att), id)
+	c.NewUser(t, rbdconn.User(att, 1), id)
 	refuse(FenceRelease{Obligations: []string{held.ID}, AsOf: seq, Evidence: EvidenceUnmapped, Note: "n"}, "while the attachment's user exists")
 	refuse(FenceRelease{Obligations: []string{held.ID}, AsOf: seq, Evidence: EvidenceRebooted, Note: "n"}, "on a reboot while the attachment's user exists")
-	if err := c.RemoveUser(rbdconn.User(att)); err != nil {
+	if err := c.RemoveUser(rbdconn.User(att, 1)); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := listedUntil(t)[bareAddr(addr)]; !ok {
@@ -616,7 +616,7 @@ func TestUnpublishOfAConnectedClientIsAnObligation(t *testing.T) {
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
 	att, key := publishKey(t, rt, id, 1)
-	addr := openClient(t, rt, att, key, id)
+	addr := openClient(t, rt, key, id)
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatal(err)
 	}
@@ -642,14 +642,14 @@ func TestManualFenceSparesTheHostsOtherVolumes(t *testing.T) {
 	rt := newRuntime(t)
 	a, b := newReadyVolume(t, rt), newReadyVolume(t, rt)
 	releaseLater(t, rt, a)
-	attA, keyA := publishKey(t, rt, a, 1)
-	attB, keyB := publishKey(t, rt, b, 1)
-	imgA, err := openAs(t, attA, keyA, a)
+	_, keyA := publishKey(t, rt, a, 1)
+	_, keyB := publishKey(t, rt, b, 1)
+	imgA, err := openAs(t, keyA, a)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = imgA.Close() })
-	imgB, err := openAs(t, attB, keyB, b)
+	imgB, err := openAs(t, keyB, b)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -760,9 +760,9 @@ func TestFenceRecordClaimIsACompareAndSwap(t *testing.T) {
 
 // openClient opens volume id's image as attachment att, so its client has
 // a session and a watch, and returns the address Fence blocklists.
-func openClient(t testing.TB, rt *Runtime, att, key, id string) string {
+func openClient(t testing.TB, rt *Runtime, key, id string) string {
 	t.Helper()
-	img, err := openAs(t, att, key, id)
+	img, err := openAs(t, key, id)
 	if err != nil {
 		t.Fatal(err)
 	}

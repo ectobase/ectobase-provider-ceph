@@ -62,7 +62,7 @@ func TestFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The holder's client: it has the image open, so it watches it.
-	img, err := openAs(t, att, conn.Key, id)
+	img, err := openAs(t, string(conn.Credential()), id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestFence(t *testing.T) {
 			t.Fatalf("Fence(1) (idempotent): %v", err)
 		}
 	}
-	if c.UserExists(t, rbdconn.User(att)) {
+	if c.UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("the fenced holder's user still exists")
 	}
 	if !slices.Contains(blocklisted(t), ws[0].Addr) {
@@ -153,8 +153,8 @@ func TestIdentity(t *testing.T) {
 func TestFenceBreaksTheFencedOwnersLock(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	att, key := publishKey(t, rt, id, 1)
-	img, err := openAs(t, att, key, id)
+	_, key := publishKey(t, rt, id, 1)
+	img, err := openAs(t, key, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +191,7 @@ func TestFenceBlocklistsAWatcherWithoutASession(t *testing.T) {
 	att, key := publishKey(t, rt, id, 1)
 	dir := t.TempDir()
 	keyring, conf := filepath.Join(dir, "keyring"), filepath.Join(dir, "ceph.conf")
-	if err := os.WriteFile(keyring, []byte(fmt.Sprintf("[client.%s]\n\tkey = %s\n", rbdconn.User(att), key)), 0o600); err != nil {
+	if err := os.WriteFile(keyring, []byte(fmt.Sprintf("[client.%s]\n\tkey = %s\n", rbdconn.User(att, 1), secretOf(key))), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	body := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nkeyring = %s\n", c.FSID, c.MonHost, keyring)
@@ -199,7 +199,7 @@ func TestFenceBlocklistsAWatcherWithoutASession(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := fmt.Sprintf(`json:{"driver":"raw","file":{"driver":"rbd","pool":%q,"namespace":%q,"image":%q,"user":%q,"conf":%q}}`,
-		c.Pool, id, ImageName, rbdconn.User(att), conf)
+		c.Pool, id, ImageName, rbdconn.User(att, 1), conf)
 	qemuIO := exec.Command("qemu-io", "-c", "sleep 600000", src)
 	qemuIO.Env = []string{"PATH=" + os.Getenv("PATH")}
 	if err := qemuIO.Start(); err != nil {
@@ -245,8 +245,14 @@ func waitWatchers(t testing.TB, rt *Runtime, ioctx *rados.IOContext, n int) {
 	}
 }
 
+// secretOf is the key of a credential.
+func secretOf(credential string) string {
+	_, key, _ := strings.Cut(credential, ":")
+	return key
+}
+
 // publishKey publishes a new active attachment of volume id at epoch and
-// returns it with its key.
+// returns it with the credential testHost is authorized with.
 func publishKey(t testing.TB, rt *Runtime, id string, epoch int64) (att, key string) {
 	t.Helper()
 	att = newAttachmentID()
@@ -258,7 +264,7 @@ func publishKey(t testing.TB, rt *Runtime, id string, epoch int64) (att, key str
 	if err != nil {
 		t.Fatal(err)
 	}
-	return att, conn.Key
+	return att, string(conn.Credential())
 }
 
 // TestFenceBlocklistsHostsButNotItsOwn: with FenceBlocklistsHosts, Fence
@@ -309,8 +315,8 @@ func TestHostEntry(t *testing.T) {
 }
 
 // TestRepublishAfterUnfenceIssuesANewKey: Fence deleted the holder's user,
-// so its key cannot come back. After Unfence a repeated Publish of the
-// same attachment makes the user anew, with a new key that works; the
+// so its credential cannot come back. After Unfence a repeated Publish and
+// AuthorizeHost of the same binding issue another, which works; the
 // host's Stage maps the volume again with it (krbdplugin).
 func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
 	rt := newRuntime(t)
@@ -322,7 +328,7 @@ func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
 	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := rt.Publish(t.Context(), publishReq(att, id, 1, active))
+	resp, err := publishBound(rt, publishReq(att, id, 1, active))
 	if err != nil {
 		t.Fatalf("the repeated Publish after Unfence: %v", err)
 	}
@@ -330,10 +336,10 @@ func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Key == old {
-		t.Fatal("the fenced key came back")
+	if c.Key == secretOf(old) || strings.HasPrefix(old, c.User+":") {
+		t.Fatal("the fenced credential, or its user, came back")
 	}
-	img, err := openAs(t, att, c.Key, id)
+	img, err := openAs(t, string(c.Credential()), id)
 	if err != nil {
 		t.Fatalf("the new key does not open the image: %v", err)
 	}
@@ -360,9 +366,9 @@ func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
 	if c, err := rbdconn.Parse(resp.GetConnection()); err != nil {
 		t.Fatal(err)
 	} else {
-		key = c.Key
+		key = string(c.Credential())
 	}
-	img, err := openAs(t, live, key, id)
+	img, err := openAs(t, key, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +380,7 @@ func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
 	// more: the target's session is hidden from those three reads, and
 	// shown from the fourth on (after the grace).
 	reads := 0
-	entity := "client." + rbdconn.User(live)
+	entity := "client." + rbdconn.User(live, 1)
 	rt.cluster.monSessionsHook = func(_ string, ss []monSession) []monSession {
 		if reads++; reads > 3 {
 			return ss

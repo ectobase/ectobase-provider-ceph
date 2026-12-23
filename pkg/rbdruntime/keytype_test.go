@@ -4,7 +4,6 @@
 package rbdruntime
 
 import (
-	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -40,7 +39,7 @@ func TestConfigAttachmentKeyType(t *testing.T) {
 // keyTypeOf is the type of a published connection's key.
 func keyTypeOf(t testing.TB, key string) (typ, secretLen int) {
 	t.Helper()
-	raw, err := base64.StdEncoding.DecodeString(key)
+	raw, err := base64.StdEncoding.DecodeString(secretOf(key))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,14 +50,14 @@ func keyTypeOf(t testing.TB, key string) (typ, secretLen int) {
 	return typ, secretLen
 }
 
-// connKey is the key of a Publish answer.
+// connKey is the credential of a publishBound answer.
 func connKey(t testing.TB, pub *volumeruntimev1alpha1.PublishResponse) string {
 	t.Helper()
 	conn, err := rbdconn.Parse(pub.GetConnection())
 	if err != nil {
 		t.Fatal(err)
 	}
-	return conn.Key
+	return string(conn.Credential())
 }
 
 // setAllowedCiphers sets the monitors' auth_allowed_ciphers.
@@ -72,11 +71,10 @@ func setAllowedCiphers(t testing.TB, ciphers string) {
 
 // TestPublishAttachmentKeyType: by default an attachment's user has the
 // monitors' preferred key type (aes256k on the test cluster). With
-// AttachmentKeyType "aes", Publish is FAILED_PRECONDITION, naming
+// AttachmentKeyType "aes", AuthorizeHost is PROVIDER_NOT_READY, naming
 // auth_allowed_ciphers, while the monitors refuse aes keys; once they allow
 // them, its user has an aes key, which opens the image.
 func TestPublishAttachmentKeyType(t *testing.T) {
-	ctx := context.Background()
 	// Restored last, after the users are gone: cleanups run in reverse.
 	t.Cleanup(func() { setAllowedCiphers(t, "aes256k") })
 	def := newRuntime(t)
@@ -96,7 +94,7 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 	att := newAttachmentID()
 	_, err = publish(t, rt, publishReq(att, id, 1, active))
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "auth_allowed_ciphers") {
-		t.Fatalf("Publish with aes keys the monitors refuse: %v; want FailedPrecondition naming auth_allowed_ciphers", err)
+		t.Fatalf("AuthorizeHost with aes keys the monitors refuse: %v; want FailedPrecondition naming auth_allowed_ciphers", err)
 	}
 	t.Logf("refused: %v", err)
 
@@ -105,20 +103,20 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 	// mon_auth_allow_insecure_key) from their next health check.
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		pub, err = rt.Publish(ctx, publishReq(att, id, 1, active))
+		pub, err = publishBound(rt, publishReq(att, id, 1, active))
 		if err == nil || status.Code(err) != codes.FailedPrecondition || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 	if err != nil {
-		t.Fatalf("Publish with aes keys allowed: %v", err)
+		t.Fatalf("AuthorizeHost with aes keys allowed: %v", err)
 	}
 	key := connKey(t, pub)
 	if typ, n := keyTypeOf(t, key); typ != rbdconn.KeyTypeAES || n != 16 {
 		t.Fatalf("the attachment key: type %d, %d bytes; want aes, 16", typ, n)
 	}
-	img, err := openAs(t, att, key, id)
+	img, err := openAs(t, key, id)
 	if err != nil {
 		t.Fatalf("opening the image with the aes key: %v", err)
 	}

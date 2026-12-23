@@ -13,8 +13,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 // Evidence is what an operator verified before releasing a fence
@@ -254,15 +252,39 @@ func (r *Runtime) releasable(ref *fenceRef, evidence Evidence) error {
 		return fmt.Errorf("evidence %s is an attachment's; %s needs %s or %s", evidence, ref.Holder, EvidenceRebooted, EvidencePhysicallyFenced)
 	}
 	if isAttachment && evidence != EvidencePhysicallyFenced {
-		ok, err := r.cluster.entityExists("client." + rbdconn.User(att))
+		ok, err := r.credentialExists(ref.Volume, att, ref.Reason)
 		if err != nil {
 			return err
 		}
 		if ok {
-			return fmt.Errorf("the attachment's user client.%s exists: its credentials are not revoked", rbdconn.User(att))
+			return fmt.Errorf("the attachment %s has a cephx user: its credentials are not revoked", att)
 		}
 	}
 	return nil
+}
+
+// credentialExists reports whether the credential that an obligation of
+// attachment att of volume, for reason, was made for may still exist: the
+// attachment has a cephx user. One for a credential that was replaced
+// (exclude) concerns no later one: the attachment's user since is
+// another. A volume without a record has no user left (DeleteVolume).
+func (r *Runtime) credentialExists(volume, att, reason string) (bool, error) {
+	ns, oid := recordRef(volume)
+	sys, err := r.cluster.ioctx(ns)
+	if err != nil {
+		return false, err
+	}
+	defer sys.Destroy()
+	rec, _, err := readRecord(sys.IOContext, oid)
+	if err != nil || rec == nil || rec.Attachments[att] == nil || rec.Attachments[att].Serial == 0 {
+		return false, err
+	}
+	a := rec.Attachments[att]
+	if (reason == reasonRebind || reason == reasonIncident) && a.Binding != nil && a.Binding.State != bindingRevoking {
+		return false, nil
+	}
+	exists, on, err := r.cluster.userOn(a.entity(att), volume)
+	return exists && on, err
 }
 
 func evidenceList() string {
@@ -457,13 +479,13 @@ const EvidenceHolderReleased Evidence = "holder-released"
 func (r *Runtime) releaseHolder(ctx context.Context, volume, att string) (FenceReleased, error) {
 	var out FenceReleased
 	holder := attachmentHolder(att)
-	ok, err := r.cluster.entityExists("client." + rbdconn.User(att))
+	ok, err := r.credentialExists(volume, att, handoffReason)
 	if err != nil {
 		return out, err
 	}
 	if ok {
 		r.log.Warn("not releasing a writer handoff's fence obligations on holder_released: the attachment's user exists, its credentials are not revoked",
-			"volume", volume, "attachment", att, "user", "client."+rbdconn.User(att))
+			"volume", volume, "attachment", att)
 		return out, nil
 	}
 	var drop []string

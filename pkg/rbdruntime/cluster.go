@@ -17,6 +17,7 @@ import (
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
@@ -241,18 +242,13 @@ func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
 	return out, nil
 }
 
-// ensureUser creates attachment id's cephx user with caps on the image
-// imageID in namespace ns (rbdconn.Caps), with a key of
-// Config.AttachmentKeyType, or returns the key of the one that exists with
-// the same caps (spec §3). Its errors never contain the key.
-func (c *cluster) ensureUser(attachmentID, ns, imageID string, readOnly bool) (string, error) {
-	return c.ensureEntity("client."+rbdconn.User(attachmentID), ns, imageID, readOnly, c.cfg.AttachmentKeyType)
-}
-
-// ensureEntity is ensureUser for any entity name, with a key of keyType
-// (empty: the monitors' preferred type).
-func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool, keyType string) (string, error) {
-	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, readOnly)
+// ensureEntity creates cephx user entity with caps on the image imageID in
+// namespace ns (rbdconn.Caps), from networks, with a key of keyType (empty:
+// the monitors' preferred type), or returns the key of the one that exists
+// with the same caps (errCapsConflict with others). Its errors never
+// contain the key.
+func (c *cluster) ensureEntity(entity, ns, imageID string, networks []string, readOnly bool, keyType string) (string, error) {
+	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, networks, readOnly)
 	cmd := map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": entity,
@@ -275,7 +271,7 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool, keyTyp
 	return users[0].Key, nil
 }
 
-// revokeUser revokes attachment id's cephx user, if its caps are on
+// revokeUser revokes attachment id's cephx user number serial, if its caps are on
 // namespace ns (an attachment id released here may since have been
 // published on another volume, whose user this volume must leave alone): it
 // blocklists every monitor session of the user with block, deletes the
@@ -284,9 +280,10 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, readOnly bool, keyTyp
 // tickets it holds, which carry its caps. An attachment's client is krbd,
 // which writes again once its entry is gone: block is a fence batch's,
 // until 2106 (fenceBatch.addHolder). It returns the addresses it
-// blocklisted. A missing user is fine.
-func (c *cluster) revokeUser(attachmentID, ns string, block func(addr string) error) ([]string, error) {
-	return c.revokeEntity("client."+rbdconn.User(attachmentID), ns, block)
+// blocklisted. Without the user, a session it left is blocklisted all the
+// same: a revocation cut short after the user was deleted is finished.
+func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, block func(addr string) error) ([]string, error) {
+	return c.revokeEntity("client."+rbdconn.User(attachmentID, serial), ns, block)
 }
 
 // revokeImport revokes an import's user (revokeEntity), its sessions
@@ -305,21 +302,11 @@ func (c *cluster) revokeImport(user, ns string) ([]string, error) {
 
 // revokeEntity is revokeUser for any entity name.
 func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error) ([]string, error) {
-	out, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
-	if errno(err) == int(syscall.ENOENT) {
-		return nil, nil
-	}
+	exists, on, err := c.userOn(entity, ns)
 	if err != nil {
 		return nil, err
 	}
-	// The answer holds the key: it is decoded, never logged or returned.
-	var users []struct {
-		Caps map[string]string `json:"caps"`
-	}
-	if err := json.Unmarshal(out, &users); err != nil || len(users) != 1 {
-		return nil, fmt.Errorf("auth get %s: an answer without exactly one user", entity)
-	}
-	if !rbdconn.CapsOn(users[0].Caps["osd"], c.pool, ns) {
+	if exists && !on {
 		return nil, nil
 	}
 	done := map[string]bool{}
@@ -347,16 +334,58 @@ func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error)
 	if err := blocklistSessions(); err != nil {
 		return nil, err
 	}
-	if _, err := c.mon(map[string]any{"prefix": "auth rm", "entity": entity}); err != nil {
-		return nil, err
-	}
-	if err := blocklistSessions(); err != nil {
-		return nil, err
+	if exists {
+		if _, err := c.mon(map[string]any{"prefix": "auth rm", "entity": entity}); err != nil {
+			return nil, err
+		}
+		if err := faults.Hit("rbdruntime.revoke.deleted"); err != nil {
+			return nil, err
+		}
+		if err := blocklistSessions(); err != nil {
+			return nil, err
+		}
 	}
 	if err := c.blocklisted(len(done)); err != nil {
 		return nil, err
 	}
 	return slices.Sorted(maps.Keys(done)), nil
+}
+
+// cephxUser is a cephx user's caps, by service, and key. Never log it.
+type cephxUser struct {
+	caps map[string]string
+	key  string
+}
+
+// user returns cephx user entity, nil when there is none. Its errors never
+// contain the key.
+func (c *cluster) user(entity string) (*cephxUser, error) {
+	out, err := c.mon(map[string]any{"prefix": "auth get", "entity": entity, "format": "json"})
+	if errno(err) == int(syscall.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// The answer holds the key: it is decoded, never logged or returned.
+	var users []struct {
+		Key  string            `json:"key"`
+		Caps map[string]string `json:"caps"`
+	}
+	if err := json.Unmarshal(out, &users); err != nil || len(users) != 1 {
+		return nil, fmt.Errorf("auth get %s: an answer without exactly one user", entity)
+	}
+	return &cephxUser{caps: users[0].Caps, key: users[0].Key}, nil
+}
+
+// userOn reports whether cephx user entity exists, and whether its caps
+// are on namespace ns.
+func (c *cluster) userOn(entity, ns string) (exists, on bool, err error) {
+	u, err := c.user(entity)
+	if err != nil || u == nil {
+		return false, false, err
+	}
+	return true, rbdconn.CapsOn(u.caps["osd"], c.pool, ns), nil
 }
 
 // monSession is a client's session with a monitor.

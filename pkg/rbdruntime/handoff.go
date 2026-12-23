@@ -10,7 +10,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
@@ -25,8 +24,8 @@ import (
 // holder has effective write authority on a volume at any instant, and a
 // previous holder never regains it.
 //
-// A read-write MIGRATION_TARGET attachment is published with read-only
-// caps (Publish): its node maps the image read-only, which takes no
+// A read-write MIGRATION_TARGET attachment is authorized with read-only
+// caps (AuthorizeHost): its node maps the image read-only, which takes no
 // exclusive lock and registers no watch, while the source keeps its
 // exclusive mapping (krbdplugin). Promote of the target moves the writer
 // authority, each step idempotent and persisted before the next, so a
@@ -37,10 +36,10 @@ import (
 //     one published below the target's epoch and not released), in the
 //     volume's record;
 //  2. the old writer's exclusion: every client instance of the old
-//     attachments (their users' monitor sessions, and the watchers and
-//     lock owners those sessions name) is blocklisted, per instance, as
-//     a fence obligation until 2106, and read back from the OSD blocklist
-//     (establish). A lock owner no old attachment's session names fails
+//     attachments (their users' monitor sessions, the clients recorded for
+//     them (attachment.Clients), and the watchers and lock owners those
+//     name) is blocklisted, per instance, as a fence obligation until
+//     2106, and read back from the OSD blocklist (establish). A lock owner no old attachment's session names fails
 //     the Promote here, before any credential is revoked: it may be a
 //     writer the handoff cannot exclude, and a later Promote can still
 //     attribute it;
@@ -61,12 +60,13 @@ import (
 //
 // Steps 2 to 4 are the storage handoff's irreversible milestone: once a
 // client instance of the source is blocklisted, the source never writes
-// again, whatever happens to the target. Publish refuses the target and
-// the old attachments while a handoff is unfinished (an old attachment
-// published again would get a new user, and a new client, which no entry
-// cuts off), and Unpublish of the target forgets the intent only while
-// nothing of the source was blocklisted yet (an abort before the
-// handoff).
+// again, whatever happens to the target. Publish and AuthorizeHost refuse
+// the target and the old attachments while a handoff is unfinished (an old
+// attachment authorized again would get a new user, and a new client, which
+// no entry cuts off), but for a newer host binding of the target, whose
+// Promote then finishes the handoff; and Unpublish of the target forgets
+// the intent only while nothing of the source was blocklisted yet (an abort
+// before the handoff).
 
 // handoffStep is how far a handoff went.
 type handoffStep string
@@ -131,7 +131,7 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 		h = &handoff{Target: att, Epoch: epoch, Old: map[string][]string{}, Step: stepIntent, Since: time.Now().UTC()}
 		for o, a := range rec.Attachments {
 			if o != att && !a.Released && a.Epoch < epoch {
-				h.Old[o] = nil
+				h.Old[o] = slices.Clone(a.Clients)
 			}
 		}
 	}
@@ -150,7 +150,7 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 	r.log.Info("writer handoff", "volume", id, "target", att, "epoch", epoch, "old", slices.Sorted(maps.Keys(h.Old)), "step", h.Step, "attempt", h.Attempts)
 
 	// 2. The old writer's client instances, blocklisted and verified.
-	found, err := r.oldInstances(l.ioctx, h)
+	found, err := r.oldInstances(l.ioctx, rec, h)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +184,10 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 
 	// 3. The old attachments' credentials.
 	for _, o := range slices.Sorted(maps.Keys(h.Old)) {
-		addrs, err := r.cluster.revokeUser(o, id, b.addHolder(attachmentHolder(o)))
+		if rec.Attachments[o].Serial == 0 {
+			continue // never authorized: no user
+		}
+		addrs, err := r.revokeUsers(o, rec.Attachments[o], b)
 		if err != nil {
 			return nil, err
 		}
@@ -193,6 +196,10 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 	if err := b.establish(); err != nil {
 		return nil, err
 	}
+	for o := range h.Old {
+		rec.Attachments[o].revoked()
+	}
+	r.sessionCache.forget()
 	if err := save(stepRevoked); err != nil {
 		return nil, err
 	}
@@ -216,10 +223,8 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 			}
 		}
 		for _, c := range lockers {
-			if ret, err := l.ioctx.BreakLock(header, imageLock, c.locker, c.cookie); err != nil {
-				return nil, fmt.Errorf("breaking the image's lock: %w", err)
-			} else if ret < 0 && ret != -int(syscall.ENOENT) {
-				return nil, fmt.Errorf("breaking the image's lock: errno %d", -ret)
+			if err := breakLock(l.ioctx, header, c); err != nil {
+				return nil, err
 			}
 			r.log.Info("broke the old writer's exclusive lock", "volume", id, "owner", c.locker, "addr", c.addr)
 		}
@@ -236,10 +241,10 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 // owner that no session names, and that h does not hold already, fails it
 // (Unavailable): the owner may be an old client between monitors, which
 // a later Promote attributes, or a client the handoff must not cut off.
-func (r *Runtime) oldInstances(ioctx *rados.IOContext, h *handoff) (map[string][]string, error) {
+func (r *Runtime) oldInstances(ioctx *rados.IOContext, rec *record, h *handoff) (map[string][]string, error) {
 	users := map[string]string{}
 	for o := range h.Old {
-		users["client."+rbdconn.User(o)] = o
+		users[rec.Attachments[o].entity(o)] = o
 	}
 	ss, err := r.cluster.sessions()
 	if err != nil {
@@ -303,19 +308,18 @@ func mergeAddrs(have, addrs []string) []string {
 	return slices.Sorted(maps.Keys(set))
 }
 
-// setCaps sets attachment att's user's caps to an attachment's of the
-// image imageID in namespace ns, read-only or read-write (rbdconn.Caps).
-// The user must exist: auth caps never creates one.
-func (c *cluster) setCaps(att, ns, imageID string, readOnly bool) error {
-	entity := "client." + rbdconn.User(att)
+// setCaps sets cephx user entity's caps to an attachment's of the image
+// imageID in namespace ns, from networks, read-only or read-write
+// (rbdconn.Caps). The user must exist: auth caps never creates one.
+func (c *cluster) setCaps(entity, ns, imageID string, networks []string, readOnly bool) error {
 	ok, err := c.entityExists(entity)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return status.Errorf(codes.FailedPrecondition, "the target's user %s is gone (unpublished or fenced)", entity)
+		return status.Errorf(codes.FailedPrecondition, "the attachment's user %s is gone (unpublished or fenced)", entity)
 	}
-	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, readOnly)
+	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, networks, readOnly)
 	_, err = c.mon(map[string]any{"prefix": "auth caps", "entity": entity, "caps": []string{"mon", mon, "osd", osd}})
 	return err
 }

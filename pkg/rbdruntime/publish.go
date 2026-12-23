@@ -21,11 +21,15 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
-func (r *Runtime) connection(id, key string) *rbdconn.Connection {
-	return &rbdconn.Connection{Pool: r.cfg.Pool, Namespace: id, Image: ImageName, MonHost: r.cluster.monHost, FSID: r.cluster.fsid, Key: key}
+// connection is volume id's connection, without a credential.
+func (r *Runtime) connection(id string) *rbdconn.Connection {
+	return &rbdconn.Connection{Pool: r.cfg.Pool, Namespace: id, Image: ImageName, MonHost: r.cluster.monHost, FSID: r.cluster.fsid}
 }
 
-// Publish admits an attachment and returns its connection (spec §3).
+// Publish admits an attachment and returns its volume's connection (spec
+// §3). It makes no cephx user and answers no credential: no host can use
+// the volume until AuthorizeHost (binding.go). Repeated, it checks the
+// volume, its image and the fence integrity again.
 func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.PublishRequest) (*volumeruntimev1alpha1.PublishResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -43,7 +47,6 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 	if err != nil {
 		return nil, err
 	}
-	var resp *volumeruntimev1alpha1.PublishResponse
 	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
@@ -53,9 +56,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 			return status.Errorf(codes.FailedPrecondition, "volume %s is %s; only a READY volume can be published", id, rec.Phase)
 		}
 		if h := rec.Handoff; h.unfinished() && h.involves(att) {
-			// handoff.go: a Promote again finishes it. An old attachment
-			// published again would get a new user and a new client that no
-			// fence entry cuts off.
+			// handoff.go: a Promote again finishes it.
 			return status.Errorf(codes.Unavailable, "a writer handoff of volume %s to attachment %s is in progress (%s): its Promote finishes it; attachment %s waits", id, h.Target, h.Step, att)
 		}
 		t, err := rec.tracker(id)
@@ -66,77 +67,27 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 			return err
 		}
 		stored := rec.Attachments[att]
-		if stored != nil && !stored.Pending && stored.ReadOnly != req.GetReadOnly() {
+		if stored != nil && stored.ReadOnly != req.GetReadOnly() {
 			return eristatus.Conflict("attachment %s is already published with read_only=%v", att, stored.ReadOnly)
-		}
-		// The record names the attachment before its user exists, so that
-		// whatever fails after, Unpublish and DeleteVolume find the user.
-		// The tracker's admission is saved only with the user.
-		if stored == nil || stored.Pending {
-			if rec.Attachments == nil {
-				rec.Attachments = map[string]*attachment{}
-			}
-			stored = &attachment{Epoch: req.GetEpoch(), Mode: mode, ReadOnly: req.GetReadOnly(), Pending: true}
-			rec.Attachments[att] = stored
-			if err := l.save(rec); err != nil {
-				return err
-			}
 		}
 		imageID, err := r.checkImage(l.ioctx, id, rec)
 		if err != nil {
 			return err
 		}
-		// New access is granted only while the pool's fence integrity
-		// holds (admission.go). A Publish again of an attachment published
-		// already, whose user exists, gives nothing new: core publishes
-		// every grant again on each resync, and a running workload is left
-		// undisturbed. Under the volume's lock nothing of this provider
-		// deletes the user meanwhile.
-		var key string
-		makeUser := func() error {
-			var err error
-			// A read-write MIGRATION_TARGET's user may only read until its
-			// handoff (handoff.go).
-			key, err = r.cluster.ensureUser(att, id, imageID, stored.readOnlyCaps())
+		if err := r.checkAdmission("Publish", id, nil); err != nil {
 			return err
 		}
-		granted := !stored.Pending && !stored.Released && stored.Epoch == req.GetEpoch()
-		if granted {
-			if granted, err = r.cluster.entityExists("client." + rbdconn.User(att)); err != nil {
+		if stored == nil {
+			if rec.Attachments == nil {
+				rec.Attachments = map[string]*attachment{}
+			}
+			rec.Attachments[att] = &attachment{Epoch: req.GetEpoch(), Mode: mode, ReadOnly: req.GetReadOnly()}
+			rec.setTracker(t, id)
+			if err := l.save(rec); err != nil {
 				return err
 			}
-		}
-		if granted {
-			err = makeUser()
-		} else {
-			if r.beforeGrant != nil {
-				if err := r.beforeGrant(); err != nil {
-					return err
-				}
-			}
-			err = r.grantUnderFenceIntegrity(ctx, "Publish", id, makeUser)
-		}
-		if errors.Is(err, errCapsConflict) {
-			return eristatus.Conflict("attachment %s is already published elsewhere: %v", att, err)
-		}
-		if errors.Is(err, errKeyTypeRefused) {
-			return status.Errorf(codes.FailedPrecondition, "publishing %s: %v; %s", att, err, keyTypeHint(r.cfg.AttachmentKeyType))
-		}
-		if err != nil {
-			return err
-		}
-		if r.afterUser != nil {
-			if err := r.afterUser(); err != nil {
-				return err
-			}
-		}
-		stored.Pending = false
-		rec.setTracker(t, id)
-		if err := l.save(rec); err != nil {
-			return err
 		}
 		r.reapSnapshots(ctx, id, imageID)
-		resp = &volumeruntimev1alpha1.PublishResponse{Connection: r.connection(id, key).Proto()}
 		return nil
 	})
 	if errors.Is(err, errNoVolume) {
@@ -145,11 +96,11 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 	if err != nil {
 		return nil, r.grpcError(err)
 	}
-	return resp, nil
+	return &volumeruntimev1alpha1.PublishResponse{Connection: r.connection(id).Proto()}, nil
 }
 
-// Unpublish releases an attachment and revokes its user: deletes it and
-// blocklists its sessions (revokeUser). A session it still has is a
+// Unpublish releases an attachment and revokes its credential: its user is
+// deleted and its clients are cut off (exclude). One it still has is a
 // client that was not unmapped, which may write: it is fenced until 2106, a
 // fence obligation an operator releases on evidence (ReleaseFence), like
 // a Fence's. Like every cleanup verb it succeeds for unknown volumes and
@@ -194,13 +145,10 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 				// off: the source goes on, and may be published again.
 				rec.Handoff = nil
 			}
-			b := r.newFenceBatch(ctx, id, "Unpublish", 0)
-			if _, err := r.cluster.revokeUser(att, id, b.addHolder(attachmentHolder(att))); err != nil {
+			if err := r.exclude(ctx, l, rec, id, att, "Unpublish", excluding{lenient: true, holderReleased: req.GetHolderReleased()}); err != nil {
 				return err
 			}
-			if err := b.establish(); err != nil {
-				return err
-			}
+			a.revoked()
 		}
 		rec.setTracker(t, id)
 		if err := l.save(rec); err != nil {
@@ -225,10 +173,11 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 	return &volumeruntimev1alpha1.UnpublishResponse{}, nil
 }
 
-// Promote makes a migration target the active holder (spec §3). A
-// read-write target first takes the writer authority over from the old
-// attachments: the writer handoff (handoff.go), each step persisted and
-// idempotent, so a Promote again after a crash or a lost answer goes on
+// Promote makes a migration target the active holder (spec §3), on the host
+// binding it is authorized for: another host, or an earlier revision, moves
+// nothing. A read-write target first takes the writer authority over from
+// the old attachments: the writer handoff (handoff.go), each step persisted
+// and idempotent, so a Promote again after a crash or a lost answer goes on
 // where the last stopped, and one of a promoted target is a no-op.
 func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.PromoteRequest) (*volumeruntimev1alpha1.PromoteResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
@@ -258,6 +207,17 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		t, err := rec.tracker(id)
 		if err != nil {
 			return err
+		}
+		// The epoch first, then the binding the caller promotes on. One
+		// released has neither: its Promote moves nothing (the tracker's
+		// answer).
+		if !a.Released {
+			if err := t.Use(id, att, req.GetEpoch()); err != nil {
+				return err
+			}
+			if err := a.checkBinding(att, req); err != nil {
+				return err
+			}
 		}
 		before := rec.Tracker
 		if err := t.Promote(id, req.GetEpoch()); err != nil {
@@ -299,7 +259,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 				if err := faults.Hit("rbdruntime.handoff.granting"); err != nil {
 					return err
 				}
-				if err := r.cluster.setCaps(att, id, imageID, false); err != nil {
+				if err := r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.Networks, false); err != nil {
 					return err
 				}
 				now := time.Now().UTC()

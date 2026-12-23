@@ -33,7 +33,7 @@ func TestRevocationToleratesAMonitorDown(t *testing.T) {
 	rt := newRuntimeWith(t, cfg)
 	id := newReadyVolume(t, rt)
 	att := newAttachmentID()
-	resp, err := rt.Publish(t.Context(), publishReq(att, id, 1, active))
+	resp, err := publishBound(rt, publishReq(att, id, 1, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,7 @@ func TestRevocationToleratesAMonitorDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := c.ConnectAs(rbdconn.User(att), key.Key)
+	conn, err := c.ConnectAs(rbdconn.User(att, 1), key.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

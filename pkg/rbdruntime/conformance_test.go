@@ -4,6 +4,7 @@
 package rbdruntime
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -65,6 +66,19 @@ func TestConformance(t *testing.T) {
 		InvalidSource:    ociSourceOf(invalid.Reference),
 		Eventually:       2 * time.Minute,
 		PollInterval:     200 * time.Millisecond,
+		HostAddresses:    []string{testHostAddr},
+		OpenIncident:     openIncident(rt),
+		HoldRevocation: func(_ *testing.T, att string) func() {
+			// Set from the test, read by the calls it makes after.
+			rt.revoking = func(a string) error {
+				if a == att {
+					return errors.New("held by the test")
+				}
+				return nil
+			}
+			return func() { rt.revoking = nil }
+		},
+		CredentialWorks: func(t *testing.T, att string, credential []byte) bool { return credentialWorks(t, att, credential) },
 	})
 
 	listed := blocklistedRanges(t)

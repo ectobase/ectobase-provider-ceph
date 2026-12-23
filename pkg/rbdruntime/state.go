@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 const (
@@ -37,7 +39,7 @@ const (
 	// lockRetry is how often a busy lock is tried again.
 	lockRetry = 50 * time.Millisecond
 	// recordVersion is the record format.
-	recordVersion = 1
+	recordVersion = 2
 )
 
 // phase is a volume's import, or deletion, state.
@@ -85,6 +87,10 @@ type record struct {
 	Attachments map[string]*attachment `json:"attachments,omitempty"`
 	// Handoff is the volume's last writer handoff (handoff.go).
 	Handoff *handoff `json:"handoff,omitempty"`
+	// StaleHosts are the UIDs of the host incarnations that a newer binding
+	// of an attachment replaced by a later one of the same name and cell
+	// (binding.go).
+	StaleHosts []string `json:"staleHosts,omitempty"`
 }
 
 // sourceID is a source's identity: its reference and digest, never its
@@ -101,19 +107,54 @@ func (a *sourceID) equal(b *sourceID) bool {
 	return *a == *b
 }
 
-// attachment is one Publish: what a repeat must match, and whether it was
-// released.
+// attachment is one Publish: what a repeat must match, whether it was
+// released, and the host binding it is authorized for.
 type attachment struct {
 	Epoch    int64        `json:"epoch"`
 	Mode     subject.Mode `json:"mode"`
 	ReadOnly bool         `json:"readOnly,omitempty"`
 	Released bool         `json:"released,omitempty"`
-	// Pending: a Publish recorded the attachment, and may have made its
-	// user, but did not finish: the tracker has not admitted it.
-	Pending bool `json:"pending,omitempty"`
 	// Promoted: a read-write MIGRATION_TARGET whose handoff is done: its
 	// user has read-write caps (handoff.go); until then, read-only.
 	Promoted bool `json:"promoted,omitempty"`
+	// Binding is the newest host binding, nil before the first
+	// AuthorizeHost (binding.go).
+	Binding *binding `json:"binding,omitempty"`
+	// Hosts are the last incarnation (UID) of each host the attachment was
+	// bound to, by cell UID and host name ("cell/host").
+	Hosts map[string]string `json:"hosts,omitempty"`
+	// Serial numbers the attachment's last cephx user (rbdconn.User);
+	// 0: it never had one. It is saved before that user is made.
+	Serial int64 `json:"serial,omitempty"`
+	// Clients are the client instances (ip:port/nonce) seen with a session
+	// of the attachment's user since the last exclusion (noteClients).
+	Clients []string `json:"clients,omitempty"`
+}
+
+// entity is the cephx entity of attachment a, whose id is att.
+func (a *attachment) entity(att string) string { return "client." + rbdconn.User(att, a.Serial) }
+
+// owned reports whether cephx entity is one of the users 1 to Serial of a,
+// whose id is att: not one that a later call made.
+func (a *attachment) owned(att, entity string) bool {
+	for s := a.Serial; s > 0; s-- {
+		if entity == "client."+rbdconn.User(att, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// authorized reports whether a credential a's attachment was given may
+// still work.
+func (a *attachment) authorized() bool { return a.Binding != nil && a.Binding.State != bindingRevoked }
+
+// revoked records that no credential a's attachment was given works.
+func (a *attachment) revoked() {
+	a.Clients = nil
+	if a.Binding != nil {
+		a.Binding.State = bindingRevoked
+	}
 }
 
 // readOnlyCaps reports whether a's user gets read-only caps: a read-only

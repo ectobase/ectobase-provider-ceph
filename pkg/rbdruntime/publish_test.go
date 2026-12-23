@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ceph/go-ceph/rbd"
@@ -17,6 +18,7 @@ import (
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
@@ -44,12 +46,49 @@ func publishReq(att, id string, epoch int64, mode corev1alpha1.GrantMode) *volum
 	return &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: id, Epoch: epoch, Mode: mode}
 }
 
-// publish publishes req and unpublishes it when the test ends (before the
+// testHostAddr is where the test's clients connect from, and testHost the
+// host the helpers bind an attachment to.
+const testHostAddr = "127.0.0.1"
+
+func testHost() *corev1alpha1.HostIncarnation {
+	return &corev1alpha1.HostIncarnation{Name: "host-a", Uid: "host-a-uid-1"}
+}
+
+// bindReq is the first binding, to testHost, of the attachment req
+// publishes.
+func bindReq(req *volumeruntimev1alpha1.PublishRequest) *volumeruntimev1alpha1.AuthorizeHostRequest {
+	return &volumeruntimev1alpha1.AuthorizeHostRequest{
+		AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: req.GetEpoch(), Mode: req.GetMode(), ReadOnly: req.GetReadOnly(),
+		Host: testHost(), Addresses: []string{testHostAddr}, CellUid: "cell-1", InstanceUid: "instance-1", MachineEpoch: 7, BindingRevision: 1,
+	}
+}
+
+// promoteReq promotes attachment att on the binding of bindReq.
+func promoteReq(att, id string, epoch int64) *volumeruntimev1alpha1.PromoteRequest {
+	return &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: id, Epoch: epoch, Host: testHost(), BindingRevision: 1}
+}
+
+// publishBound publishes req, authorizes testHost for it, and returns the
+// connection as core hands it to the host: with the credential.
+func publishBound(rt *Runtime, req *volumeruntimev1alpha1.PublishRequest) (*volumeruntimev1alpha1.PublishResponse, error) {
+	resp, err := rt.Publish(context.Background(), req)
+	if err != nil {
+		return nil, err
+	}
+	auth, err := rt.AuthorizeHost(context.Background(), bindReq(req))
+	if err != nil {
+		return nil, err
+	}
+	resp.Connection.Credential = auth.GetCredential()
+	return resp, nil
+}
+
+// publish is publishBound, unpublished when the test ends (before the
 // volume is deleted).
 func publish(t testing.TB, rt *Runtime, req *volumeruntimev1alpha1.PublishRequest) (*volumeruntimev1alpha1.PublishResponse, error) {
 	t.Helper()
 	t.Cleanup(func() { _ = unpublish(rt, req.GetAttachmentId(), req.GetVolumeId()) })
-	return rt.Publish(context.Background(), req)
+	return publishBound(rt, req)
 }
 
 func unpublish(rt *Runtime, att, id string) error {
@@ -57,11 +96,12 @@ func unpublish(rt *Runtime, att, id string) error {
 	return err
 }
 
-// openAs opens volume id's image read-write as attachment att's user.
-func openAs(t testing.TB, att, key, id string) (*rbd.Image, error) {
+// openAs opens volume id's image read-write with credential.
+func openAs(t testing.TB, credential, id string) (*rbd.Image, error) {
 	t.Helper()
 	c := cephtest.Shared(t)
-	conn, err := c.ConnectAs(rbdconn.User(att), key)
+	user, key, _ := strings.Cut(credential, ":")
+	conn, err := c.ConnectAs(user, key)
 	if err != nil {
 		return nil, err
 	}
@@ -91,16 +131,16 @@ func TestPublish(t *testing.T) {
 	if conn.Pool != c.Pool || conn.Namespace != id || conn.Image != "disk" || conn.FSID != c.FSID || conn.MonHost == "" {
 		t.Fatalf("connection %s, fsid %s, mon_host %q; want pool %s, namespace %s, image disk, fsid %s and a mon_host", conn.Handle(), conn.FSID, conn.MonHost, c.Pool, id, c.FSID)
 	}
-	if !c.UserExists(t, rbdconn.User(att)) {
-		t.Fatal("Publish created no cephx user")
+	if !c.UserExists(t, rbdconn.User(att, 1)) {
+		t.Fatal("AuthorizeHost created no cephx user")
 	}
-	img, err := openAs(t, att, conn.Key, id)
+	img, err := openAs(t, string(conn.Credential()), id)
 	if err != nil {
 		t.Fatalf("the attachment's user can't open its volume: %v", err)
 	}
 	_ = img.Close()
 
-	again, err := rt.Publish(t.Context(), req)
+	again, err := publishBound(rt, req)
 	if err != nil || !proto.Equal(again, resp) {
 		t.Fatalf("repeated Publish = %v, %v; want the first answer", again, err)
 	}
@@ -117,7 +157,7 @@ func TestPublish(t *testing.T) {
 			t.Fatalf("Unpublish (idempotent): %v", err)
 		}
 	}
-	if c.UserExists(t, rbdconn.User(att)) {
+	if c.UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("Unpublish left the cephx user")
 	}
 	_, err = rt.Publish(t.Context(), req)
@@ -171,7 +211,7 @@ func TestPromote(t *testing.T) {
 		t.Fatalf("Publish of a migration target: %v", err)
 	}
 	promote := func(att string, epoch int64) error {
-		_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: id, Epoch: epoch})
+		_, err := rt.Promote(t.Context(), promoteReq(att, id, epoch))
 		return err
 	}
 	for range 2 {
@@ -192,10 +232,17 @@ func TestPublishOnAnotherVolumeIsConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := publish(t, rt, publishReq(att, two, 1, active))
-	expectReason(t, err, eristatus.ReasonConflict, "publishing one attachment on two volumes")
-	// The refused Publish left volume two's tracker untouched.
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), two, 1, active)); err != nil {
-		t.Fatalf("another attachment at epoch 1 on volume two: %v", err)
+	expectReason(t, err, eristatus.ReasonConflict, "authorizing one attachment on two volumes")
+	// Neither the refusal nor the Unpublish of volume two touches volume
+	// one's user; volume two goes on with another attachment.
+	if err := unpublish(rt, att, two); err != nil {
+		t.Fatal(err)
+	}
+	if !cephtest.Shared(t).UserExists(t, rbdconn.User(att, 1)) {
+		t.Fatal("volume two's refusal or Unpublish deleted volume one's user")
+	}
+	if _, err := publish(t, rt, publishReq(newAttachmentID(), two, 2, active)); err != nil {
+		t.Fatalf("another attachment on volume two: %v", err)
 	}
 }
 
@@ -207,18 +254,18 @@ func TestDeleteVolumeRemovesLeftoverUsers(t *testing.T) {
 		t.Fatal(err)
 	}
 	att := newAttachmentID()
-	if _, err := rt.Publish(t.Context(), publishReq(att, id, 1, active)); err != nil {
+	if _, err := publishBound(rt, publishReq(att, id, 1, active)); err != nil {
 		t.Fatal(err)
 	}
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatal(err)
 	}
 	// A user that outlived its Unpublish, e.g. a failed auth rm.
-	c.NewUser(t, rbdconn.User(att), id)
+	c.NewUser(t, rbdconn.User(att, 1), id)
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
 		t.Fatal(err)
 	}
-	if c.UserExists(t, rbdconn.User(att)) {
+	if c.UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("DeleteVolume left an attachment's user")
 	}
 }
@@ -242,21 +289,21 @@ func TestReleasedAttachmentKeepsAnotherVolumesUser(t *testing.T) {
 	if err := unpublish(rt, att, one); err != nil {
 		t.Fatal(err)
 	}
-	if !c.UserExists(t, rbdconn.User(att)) {
+	if !c.UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("a repeated Unpublish on volume one deleted the user of volume two's attachment")
 	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: one}); err != nil {
 		t.Fatal(err)
 	}
-	if !c.UserExists(t, rbdconn.User(att)) {
+	if !c.UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("DeleteVolume of volume one deleted the user of volume two's attachment")
 	}
 }
 
-// TestAFailedPublishLeaksNoUser: a Publish that fails after it created the
-// attachment's user (its final record write fails, e.g. the lock was lost)
-// leaves the attachment in the record, so DeleteVolume revokes the user.
-func TestAFailedPublishLeaksNoUser(t *testing.T) {
+// TestAFailedAuthorizeLeaksNoUser: an AuthorizeHost that dies after it made
+// the attachment's user leaves the user's serial in the record, so
+// DeleteVolume revokes the user.
+func TestAFailedAuthorizeLeaksNoUser(t *testing.T) {
 	c := cephtest.Shared(t)
 	rt := newRuntime(t)
 	id := newVolumeID(t)
@@ -264,19 +311,25 @@ func TestAFailedPublishLeaksNoUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	att := newAttachmentID()
-	t.Cleanup(func() { _ = c.RemoveUser(rbdconn.User(att)) })
-	rt.afterUser = func() error { return errors.New("the record write failed") }
-	if _, err := rt.Publish(t.Context(), publishReq(att, id, 1, active)); err == nil {
-		t.Fatal("the Publish succeeded despite its failure")
+	t.Cleanup(func() { _ = c.RemoveUser(rbdconn.User(att, 1)) })
+	reset := faults.Set("rbdruntime.authorize.created", func() error { return errors.New("crash") })
+	defer reset()
+	if _, err := publishBound(rt, publishReq(att, id, 1, active)); err == nil {
+		t.Fatal("the AuthorizeHost succeeded despite its failure")
 	}
-	rt.afterUser = nil
-	if !c.UserExists(t, rbdconn.User(att)) {
-		t.Fatal("the failed Publish made no user: the test failed it too early")
+	if !c.UserExists(t, rbdconn.User(att, 1)) {
+		t.Fatal("the failed AuthorizeHost made no user: the test failed it too early")
+	}
+	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err == nil {
+		t.Fatal("DeleteVolume of a published volume succeeded")
+	}
+	if err := unpublish(rt, att, id); err != nil {
+		t.Fatal(err)
+	}
+	if c.UserExists(t, rbdconn.User(att, 1)) {
+		t.Fatal("the failed AuthorizeHost's user outlived its Unpublish")
 	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
 		t.Fatal(err)
-	}
-	if c.UserExists(t, rbdconn.User(att)) {
-		t.Fatal("the failed Publish's user outlived its volume")
 	}
 }

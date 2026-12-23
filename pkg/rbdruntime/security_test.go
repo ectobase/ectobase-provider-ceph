@@ -36,7 +36,7 @@ func tenant(t *testing.T, rt *Runtime, id string) (att string, conn *rados.Conn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err = cephtest.Shared(t).ConnectAs(rbdconn.User(att), c.Key)
+	conn, err = cephtest.Shared(t).ConnectAs(rbdconn.User(att, 1), c.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestReadOnlyKeyCannotWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := c.ConnectAs(rbdconn.User(att), key.Key)
+	conn, err := c.ConnectAs(rbdconn.User(att, 1), key.Key)
 	if err != nil {
 		t.Fatal(err)
 	}

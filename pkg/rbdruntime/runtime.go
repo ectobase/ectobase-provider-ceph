@@ -33,11 +33,16 @@ type Runtime struct {
 	calls     calls
 	closeOnce sync.Once
 
-	// afterUser, a test hook, runs in Publish once the attachment's user
-	// exists; its error fails the Publish.
-	afterUser func() error
-	// beforeGrant, a test hook, runs in Publish and Promote once the call
-	// has decided to grant, before it checks the fence integrity; its
+	// sessionCache serves the repeated AuthorizeHosts (binding.go).
+	sessionCache sessionCache
+	// assessor serves AssessHosts (assess.go).
+	assessor assessor
+
+	// revoking, a test hook, runs before the credential of an attachment's
+	// earlier binding is revoked; its error fails the revocation.
+	revoking func(att string) error
+	// beforeGrant, a test hook, runs in AuthorizeHost and Promote once the
+	// call has decided to grant, before it checks the fence integrity; its
 	// error fails the call. granting, another, runs under the fence
 	// record's lock once the integrity is verified, before the grant.
 	beforeGrant func() error
@@ -88,6 +93,8 @@ func New(cfg Config) (*Runtime, error) {
 		imports: newImports(cfg.MaxConcurrentImports),
 		log:     cfg.Log,
 		calls:   calls{closing: make(chan struct{})},
+
+		sessionCache: sessionCache{maxAge: sessionsMaxAge},
 	}
 	// Logs the blocklist expiry of the imports' users at startup; a
 	// failure is retried at the first revocation.

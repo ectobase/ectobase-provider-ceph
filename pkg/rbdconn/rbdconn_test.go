@@ -19,12 +19,12 @@ import (
 )
 
 func TestConnectionRoundTrip(t *testing.T) {
-	c := rbdconn.Connection{Pool: "rbd", Namespace: "vol-1", Image: "disk", MonHost: "[v2:10.0.0.1:3300]", FSID: "f5c9", Key: "AQBk"}
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "vol-1", Image: "disk", MonHost: "[v2:10.0.0.1:3300]", FSID: "f5c9", User: "ecto-att.1", Key: "AQBk"}
 	want := &corev1alpha1.VolumeConnection{
 		Driver:     "ceph-rbd",
 		Handle:     "rbd/vol-1/disk",
 		Attributes: map[string]string{"mon_host": "[v2:10.0.0.1:3300]", "cluster_fsid": "f5c9"},
-		Credential: []byte("AQBk"),
+		Credential: []byte("ecto-att.1:AQBk"),
 	}
 	if got := c.Proto(); !proto.Equal(got, want) {
 		t.Fatalf("Proto() = %v, want %v", got, want)
@@ -40,7 +40,7 @@ func TestConnectionRoundTrip(t *testing.T) {
 
 func TestParseRejects(t *testing.T) {
 	good := func() *corev1alpha1.VolumeConnection {
-		return rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", Key: "SECRETKEY"}.Proto()
+		return rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", User: "ecto-att.1", Key: "SECRETKEY"}.Proto()
 	}
 	cases := map[string]func(*corev1alpha1.VolumeConnection){
 		"another driver":          func(c *corev1alpha1.VolumeConnection) { c.Driver = "nvme-of" },
@@ -48,6 +48,8 @@ func TestParseRejects(t *testing.T) {
 		"an empty handle part":    func(c *corev1alpha1.VolumeConnection) { c.Handle = "rbd//disk" },
 		"no mon_host":             func(c *corev1alpha1.VolumeConnection) { delete(c.Attributes, "mon_host") },
 		"no credential":           func(c *corev1alpha1.VolumeConnection) { c.Credential = nil },
+		"a credential of no user": func(c *corev1alpha1.VolumeConnection) { c.Credential = []byte("SECRETKEY") },
+		"a credential of no key":  func(c *corev1alpha1.VolumeConnection) { c.Credential = []byte("ecto-att.1:") },
 		"a line break in a value": func(c *corev1alpha1.VolumeConnection) { c.Attributes["mon_host"] = "m\nkeyring = /etc/shadow" },
 	}
 	for name, mutate := range cases {
@@ -71,10 +73,10 @@ func TestParseRejects(t *testing.T) {
 // TestParseWithoutKey: a stored connection, its credential removed, still
 // names its image; every other check holds.
 func TestParseWithoutKey(t *testing.T) {
-	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", Key: "SECRETKEY"}.Proto()
-	c.Credential = nil
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", User: "ecto-att.1", Key: "SECRETKEY"}.Proto()
+	c.Credential = rbdconn.WithoutKey(c.Credential)
 	got, err := rbdconn.ParseWithoutKey(c)
-	if err != nil || got.Handle() != "rbd/v/disk" || got.MonHost != "m" || got.FSID != "f" || got.Key != "" {
+	if err != nil || got.User != "ecto-att.1" || got.Handle() != "rbd/v/disk" || got.MonHost != "m" || got.FSID != "f" || got.Key != "" {
 		t.Fatalf("ParseWithoutKey = %s (mon_host %s, fsid %s, key set %v), %v", got.Handle(), got.MonHost, got.FSID, got.Key != "", err)
 	}
 	c.Handle = "rbd/disk"
@@ -98,13 +100,15 @@ func TestIDsAndUsers(t *testing.T) {
 			t.Errorf("ValidID(%q) = true", id)
 		}
 	}
-	if got := rbdconn.User("att-1"); got != "ecto-att-1" {
-		t.Fatalf("User = %q, want ecto-att-1", got)
+	if got := rbdconn.User("att-1", 3); got != "ecto-att-1.3" {
+		t.Fatalf("User = %q, want ecto-att-1.3", got)
 	}
-	if id, ok := rbdconn.AttachmentOf("client.ecto-att-1"); !ok || id != "att-1" {
-		t.Fatalf("AttachmentOf(client.ecto-att-1) = %q, %v", id, ok)
+	for _, id := range []string{"att-1", "a.b.2"} {
+		if got, ok := rbdconn.AttachmentOf("client." + rbdconn.User(id, 12)); !ok || got != id {
+			t.Fatalf("AttachmentOf(User(%q, 12)) = %q, %v", id, got, ok)
+		}
 	}
-	for _, e := range []string{"client.admin", "client.ecto-", "mgr.x", "ecto-att-1"} {
+	for _, e := range []string{"client.admin", "client.ecto-", "mgr.x", "ecto-att-1.1", "client.ecto-att-1", "client.ecto-att.0", "client.ecto-.1", "client.ecto-att.x"} {
 		if _, ok := rbdconn.AttachmentOf(e); ok {
 			t.Errorf("AttachmentOf(%q) matched", e)
 		}
@@ -112,7 +116,7 @@ func TestIDsAndUsers(t *testing.T) {
 }
 
 func TestCaps(t *testing.T) {
-	mon, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", false)
+	mon, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", nil, false)
 	if mon != "allow r" {
 		t.Fatalf("mon caps %q", mon)
 	}
@@ -125,7 +129,7 @@ func TestCaps(t *testing.T) {
 	if osd != want {
 		t.Fatalf("osd caps\n%s\nwant\n%s", osd, want)
 	}
-	_, ro := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", true)
+	_, ro := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", nil, true)
 	if strings.Contains(ro, "rw") {
 		t.Fatalf("read-only osd caps grant writes: %s", ro)
 	}
@@ -137,12 +141,30 @@ func TestCaps(t *testing.T) {
 	if rbdconn.CapsOn(osd, "other", "vol-1") {
 		t.Error("CapsOn names another pool")
 	}
+
+	// Every grant names a network, for each network.
+	mon, osd = rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", []string{"192.0.2.7/32", "2001:db8::7/128"}, false)
+	if mon != "allow r network 192.0.2.7/32, allow r network 2001:db8::7/128" {
+		t.Fatalf("scoped mon caps %q", mon)
+	}
+	grants := strings.Split(osd, ", ")
+	if len(grants) != 12 {
+		t.Fatalf("%d scoped osd grants, want 6 per network: %s", len(grants), osd)
+	}
+	for i, g := range grants {
+		if want := " network " + []string{"192.0.2.7/32", "2001:db8::7/128"}[i/6]; !strings.HasSuffix(g, want) {
+			t.Errorf("grant %q, want it to end in %q", g, want)
+		}
+	}
+	if !rbdconn.CapsOn(osd, "volumes", "vol-1") {
+		t.Error("CapsOn does not see scoped caps")
+	}
 }
 
 // TestConnectionRedactsKey: no fmt verb and no slog handler prints the
 // key, of a Connection or of a struct holding one.
 func TestConnectionRedactsKey(t *testing.T) {
-	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", Key: "SECRETKEY"}
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", User: "ecto-att.1", Key: "SECRETKEY"}
 	holder := struct{ Conn rbdconn.Connection }{c}
 	var logs bytes.Buffer
 	slog.New(slog.NewJSONHandler(&logs, nil)).Info("x", "conn", c)

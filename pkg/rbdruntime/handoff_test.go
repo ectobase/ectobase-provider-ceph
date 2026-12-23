@@ -45,7 +45,7 @@ func newHandoffFixture(t *testing.T) *handoffFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.srcImg, err = openAs(t, f.src, string(pub.GetConnection().GetCredential()), f.vol); err != nil {
+	if f.srcImg, err = openAs(t, string(pub.GetConnection().GetCredential()), f.vol); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = f.srcImg.Close() })
@@ -82,14 +82,20 @@ func tryWrite(img *rbd.Image, n int64) error {
 
 func (f *handoffFixture) promote(t *testing.T, rt *Runtime) error {
 	t.Helper()
-	_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: f.tgt, VolumeId: f.vol, Epoch: 2})
+	_, err := rt.Promote(t.Context(), promoteReq(f.tgt, f.vol, 2))
 	return err
 }
 
 // osdCaps returns attachment att's user's osd caps; "" when it is gone.
 func osdCaps(t *testing.T, att string) string {
 	t.Helper()
-	out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"auth get","entity":"client.` + rbdconn.User(att) + `","format":"json"}`))
+	return osdCapsOf(t, rbdconn.User(att, 1))
+}
+
+// osdCapsOf returns cephx user's osd caps; "" when it is gone.
+func osdCapsOf(t *testing.T, user string) string {
+	t.Helper()
+	out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"auth get","entity":"client.` + user + `","format":"json"}`))
 	if err != nil {
 		if strings.Contains(err.Error(), "ENOENT") || strings.Contains(info, "failed to find") {
 			return ""
@@ -138,7 +144,7 @@ func (f *handoffFixture) checkHandedOver(t *testing.T) {
 	if caps := osdCaps(t, f.tgt); !strings.Contains(caps, "allow rwx") {
 		t.Fatalf("the target's caps after the handoff: %s", caps)
 	}
-	img, err := openAs(t, f.tgt, f.tgtKey, f.vol)
+	img, err := openAs(t, f.tgtKey, f.vol)
 	if err != nil {
 		t.Fatalf("the target opens the image: %v", err)
 	}
@@ -166,7 +172,7 @@ func (f *handoffFixture) checkHandedOver(t *testing.T) {
 	}
 }
 
-// TestHandoffMovesWriterAuthority: the target is published with read-only
+// TestHandoffMovesWriterAuthority: the target is authorized with read-only
 // caps and takes no lock while the source writes (§4.24 tests 1, 3); its
 // Promote cuts the source off per instance, revokes its user, breaks its
 // lock and upgrades the target's caps (test 4); a Promote again, as for
@@ -176,7 +182,7 @@ func TestHandoffMovesWriterAuthority(t *testing.T) {
 	if caps := osdCaps(t, f.tgt); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow rx") {
 		t.Fatalf("the staged target's caps: %s, want read-only", caps)
 	}
-	img, err := openAs(t, f.tgt, f.tgtKey, f.vol)
+	img, err := openAs(t, f.tgtKey, f.vol)
 	if err == nil {
 		err = tryWrite(img, 5)
 		_ = img.Close()
@@ -206,9 +212,11 @@ func TestHandoffMovesWriterAuthority(t *testing.T) {
 	}
 	_, err = f.rt.Publish(t.Context(), publishReq(f.src, f.vol, 1, active))
 	expectReason(t, err, eristatus.ReasonStaleEpoch, "Publish of the old source")
-	pub, err := f.rt.Publish(t.Context(), publishReq(f.tgt, f.vol, 2, active))
+	_, err = f.rt.AuthorizeHost(t.Context(), bindReq(publishReq(f.src, f.vol, 1, active)))
+	expectReason(t, err, eristatus.ReasonStaleEpoch, "AuthorizeHost of the old source")
+	pub, err := publishBound(f.rt, publishReq(f.tgt, f.vol, 2, active))
 	if err != nil || string(pub.GetConnection().GetCredential()) != f.tgtKey {
-		t.Fatalf("Publish of the promoted target as ACTIVE: %v; want its key", err)
+		t.Fatalf("Publish and AuthorizeHost of the promoted target as ACTIVE: %v; want its credential", err)
 	}
 }
 
@@ -227,6 +235,8 @@ func TestHandoffAfterACrash(t *testing.T) {
 			reset()
 			_, err := f.rt.Publish(t.Context(), publishReq(f.src, f.vol, 1, active))
 			expectCode(t, err, codes.Unavailable, "Publish of the source during the handoff")
+			_, err = f.rt.AuthorizeHost(t.Context(), bindReq(publishReq(f.src, f.vol, 1, active)))
+			expectCode(t, err, codes.Unavailable, "AuthorizeHost of the source during the handoff")
 			// A new provider; the old one, whose Promote died, is left
 			// idle (its cleanup deletes the volume).
 			rt := newRuntime(t)
@@ -268,7 +278,7 @@ func TestHandoffAbortBeforeTheTransfer(t *testing.T) {
 			if again := f.lockOwners(t); len(again) != 1 || again[0] != owners[0] {
 				t.Fatalf("the source's lock after the abort: %v, was %v", again, owners)
 			}
-			if _, err := f.rt.Publish(t.Context(), publishReq(f.src, f.vol, 1, active)); err != nil {
+			if _, err := publishBound(f.rt, publishReq(f.src, f.vol, 1, active)); err != nil {
 				t.Fatalf("Publish of the source after the abort: %v", err)
 			}
 		})
