@@ -66,7 +66,9 @@ func (r *Runtime) Delegate(ctx context.Context, req *volumeruntimev1alpha1.Deleg
 		if !rec.setSubject(rc) {
 			return nil
 		}
-
+		if err := r.checkObligationLimit(d.GetCellUid()); err != nil {
+			return err
+		}
 		return l.save(rec)
 	})
 	if errors.Is(err, errNoVolume) {
@@ -93,7 +95,7 @@ func (r *Runtime) endDelegation(ctx context.Context, l *locked, rec *record, rc 
 	for _, att := range released {
 		set[att] = true
 	}
-	blocked, err := r.cutOff(r.newFenceBatch(ctx, id, reasonDelegationEnded, upTo), l, rec, set)
+	blocked, err := r.cutOff(r.newFenceBatch(ctx, rec, id, reasonDelegationEnded, upTo), l, rec, set)
 	if err != nil {
 		return err
 	}

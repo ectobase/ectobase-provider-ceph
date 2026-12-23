@@ -80,7 +80,11 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 			return err
 		}
 		if stored == nil {
-
+			if ref := req.GetDelegation(); ref != nil {
+				if err := r.checkObligationLimit(ref.GetCellUid()); err != nil {
+					return err
+				}
+			}
 			if rec.Attachments == nil {
 				rec.Attachments = map[string]*attachment{}
 			}

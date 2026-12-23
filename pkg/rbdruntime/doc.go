@@ -19,7 +19,8 @@
 // request as it was received, and the record's new state is stored in the same
 // write as the volume's, before the call is OK. This is where a delegation is
 // enforced: whose call it is, and up to which epoch. delegation.go has what the
-// provider adds, hostexclusion.go when a lost host counts as excluded.
+// provider adds, hostexclusion.go when a lost host counts as excluded, limit.go
+// how many obligations one cell may have outstanding.
 //
 // A sourced volume is imported asynchronously from an OCI disk artifact
 // (package ocidisk). Each attachment gets its own cephx user

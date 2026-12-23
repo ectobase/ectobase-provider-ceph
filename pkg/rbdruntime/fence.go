@@ -68,8 +68,12 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 			return err
 		}
 		before := rec.Tracker
-
-		b := r.newFenceBatch(ctx, id, req.GetReason(), upTo)
+		if ref := req.GetDelegation(); ref != nil {
+			if err := r.checkFenceLimit(ref.GetCellUid(), id, req.GetReason(), upTo, before.FencedUpTo >= upTo, req.GetHostAddresses()); err != nil {
+				return err
+			}
+		}
+		b := r.newFenceBatch(ctx, rec, id, req.GetReason(), upTo)
 		// A lost host first: every client at its addresses, whatever it
 		// holds (fenceHosts).
 		var refused []refusal

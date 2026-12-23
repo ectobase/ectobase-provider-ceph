@@ -48,6 +48,8 @@ type FenceObligation struct {
 	Seq    uint64
 	Pool   string
 	Volume string
+	// Cell is the UID of the ComputeCell it counts for (limit.go), if known.
+	Cell string
 	// Holder is attachment/<id>, client/<gid> or host/<ip>.
 	Holder string
 	Reason string
@@ -92,7 +94,7 @@ func (r *Runtime) FenceObligations(ctx context.Context) ([]FenceObligation, uint
 				until = &u
 			}
 			for id, ref := range e.Refs {
-				o := FenceObligation{ID: id, Seq: ref.Seq, Pool: ref.Pool, Volume: ref.Volume, Holder: ref.Holder, Reason: ref.Reason,
+				o := FenceObligation{ID: id, Seq: ref.Seq, Pool: ref.Pool, Volume: ref.Volume, Cell: ref.Cell, Holder: ref.Holder, Reason: ref.Reason,
 					UpTo: ref.UpTo, Since: ref.Since, Entry: key, Until: until, Installed: e.Installed, OpenIncidents: open}
 				for other := range e.Refs {
 					if other != id {

@@ -332,7 +332,7 @@ func TestHolderReleasedReleasesTheHandoffObligations(t *testing.T) {
 	if _, err := f.rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"192.0.2.71"}}); err != nil {
 		t.Fatalf("HostLost Fence: %v", err)
 	}
-	b := f.rt.newFenceBatch(t.Context(), f.vol, "Manual", 1)
+	b := f.rt.newFenceBatch(t.Context(), nil, f.vol, "Manual", 1)
 	if err := b.add(attachmentHolder(f.src), false, "192.0.2.72:0/7272"); err != nil {
 		t.Fatalf("a Manual obligation of the source: %v", err)
 	}

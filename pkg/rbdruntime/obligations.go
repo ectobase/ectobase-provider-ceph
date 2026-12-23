@@ -120,7 +120,9 @@ type fenceRef struct {
 	// Pool is the RADOS pool of the volume (the VolumePool's provider).
 	Pool   string `json:"pool"`
 	Volume string `json:"volume"`
-
+	// Cell is the UID of the ComputeCell it counts for (limit.go): the
+	// holder's; empty if the volume's record names none.
+	Cell string `json:"cell,omitempty"`
 	// Holder is attachment/<id> (the attachment's client: its sessions
 	// and its watch or lock), client/<gid> (a watcher or lock owner of the
 	// image no session tells: dead, or cut off from the monitors) or
@@ -488,15 +490,17 @@ type fenceBatch struct {
 	reason string
 	upTo   int64
 	keys   map[string]bool
+	// rec is the volume's record, which names the cells (record.cellOf).
+	rec *record
 }
 
-func (r *Runtime) newFenceBatch(ctx context.Context, volume, reason string, upTo int64) *fenceBatch {
-	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}}
+func (r *Runtime) newFenceBatch(ctx context.Context, rec *record, volume, reason string, upTo int64) *fenceBatch {
+	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}, rec: rec}
 }
 
 // ref is the obligation of holder for b's fence.
 func (b *fenceBatch) ref(holder string) *fenceRef {
-	return &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Holder: holder, Reason: b.reason, UpTo: b.upTo}
+	return &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Cell: b.rec.cellOf(holder), Holder: holder, Reason: b.reason, UpTo: b.upTo}
 }
 
 // owe records ref on e, once for the same fence of the same holder, and returns
@@ -908,6 +912,10 @@ type FenceIntegrity struct {
 	// change Healthy, which a fence acknowledgement restores while the
 	// volumes stay restricted.
 	Unresolved []string
+	// Obligations counts the standing fence obligations of the whole Ceph
+	// cluster by the UID of the ComputeCell they count for (limit.go); ""
+	// has those of no known cell. Nil while the record is lost.
+	Obligations map[string]int
 }
 
 // The reasons of FenceIntegrity.
@@ -936,7 +944,7 @@ func (in *incidentRecord) touches(pool string) bool {
 
 // integrityOf is pool's FenceIntegrity in o; every pool's for "".
 func integrityOf(o *obligations, pool string) FenceIntegrity {
-	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident", Unresolved: unresolvedVolumes(o)}
+	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident", Unresolved: unresolvedVolumes(o), Obligations: o.byCell()}
 	var ids []string
 	for _, in := range o.Incidents {
 		if in.Acknowledged == nil && in.touches(pool) {

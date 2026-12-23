@@ -162,7 +162,7 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 	if err := save(stepExcluding); err != nil {
 		return nil, err
 	}
-	b := r.newFenceBatch(ctx, id, handoffReason, epoch-1)
+	b := r.newFenceBatch(ctx, rec, id, handoffReason, epoch-1)
 	for _, o := range slices.Sorted(maps.Keys(h.Old)) {
 		for _, addr := range h.Old[o] {
 			if err := b.add(attachmentHolder(o), false, addr); err != nil {

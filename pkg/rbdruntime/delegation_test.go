@@ -131,7 +131,7 @@ func TestReleaseOfABaseGrantCutsTheCellOff(t *testing.T) {
 		}
 	}
 	if !slices.ContainsFunc(now, func(o FenceObligation) bool {
-		return o.Reason == reasonDelegationEnded && o.Holder == "attachment/"+second.GetAttachmentId() && o.UpTo == d.GetUpToEpoch()
+		return o.Reason == reasonDelegationEnded && o.Holder == "attachment/"+second.GetAttachmentId() && o.Cell == cell && o.UpTo == d.GetUpToEpoch()
 	}) {
 		t.Errorf("no obligation of the cut off writer, for its cell: %+v", now)
 	}

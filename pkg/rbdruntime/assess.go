@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 const (
 	ReasonProviderUnavailable  = "ProviderUnavailable"
 	ReasonOutstandingHostFence = "OutstandingHostFence"
+	ReasonFenceObligationLimit = "FenceObligationLimit"
 )
 
 // assessTimeout bounds one AssessHosts: within the 30 s core gives it, and
@@ -49,8 +51,12 @@ type assessor struct {
 
 // AssessHosts reports the readiness of each host (design §4.26): not Ready
 // while the cluster is unreachable (its monitors have no quorum, or the
-// fence record cannot be read), or while a host-wide fence stands on one of
-// its addresses; with the pool's fence integrity and its open incidents.
+// fence record cannot be read), while a host-wide fence stands on one of
+// its addresses, or while its cell is at the limit of its fence obligations
+// (limit.go); with the pool's fence integrity and its open incidents. Central
+// names no cell for its hosts, so only a cell's own call (cell_uid) tells of the
+// limit. The message of a Ready host has the number of the cell's obligations,
+// or the cluster's for central.
 // The backend is asked anew by every call: a host is never reported Ready
 // from what was true before.
 func (r *Runtime) AssessHosts(ctx context.Context, req *volumeruntimev1alpha1.AssessHostsRequest) (*volumeruntimev1alpha1.AssessHostsResponse, error) {
@@ -69,6 +75,14 @@ func (r *Runtime) AssessHosts(ctx context.Context, req *volumeruntimev1alpha1.As
 	case <-ctx.Done():
 		a = r.unassessed(ctx.Err())
 	}
+	cell := req.GetCellUid()
+	outstanding := a.integrity.Obligations[cell]
+	if cell == "" {
+		outstanding = 0
+		for _, n := range a.integrity.Obligations {
+			outstanding += n
+		}
+	}
 	resp := &volumeruntimev1alpha1.AssessHostsResponse{}
 	for _, h := range req.GetHosts() {
 		// ExclusionGuarantee: a Fence cuts a host's clients off, whatever
@@ -85,9 +99,21 @@ func (r *Runtime) AssessHosts(ctx context.Context, req *volumeruntimev1alpha1.As
 		}
 		if a.err != nil {
 			out.Ready, out.ReadyReason, out.Message = false, ReasonProviderUnavailable, a.err.Error()
+			if cell != "" {
+				// The text of Ceph's errors is not a cell's to read (answer).
+				out.Message = "the storage cluster cannot be reached, or does not answer"
+			}
 		} else if key := a.o.fencedHost(hostRangesOf(h.GetAddresses())); key != "" {
 			out.Ready, out.ReadyReason = false, ReasonOutstandingHostFence
 			out.Message = "a host-wide fence stands on the host (" + key + "): an operator releases it on evidence (fence release)"
+		} else if cell != "" && outstanding >= r.cfg.FenceObligationLimit {
+			out.Ready, out.ReadyReason = false, ReasonFenceObligationLimit
+			out.Message = limitMessage(outstanding, r.cfg.FenceObligationLimit)
+		} else if out.Message == "" && outstanding > 0 {
+			out.Message = fmt.Sprintf("%d fence obligations are outstanding", outstanding)
+			if cell != "" {
+				out.Message += fmt.Sprintf(" for the cell, of at most %d", r.cfg.FenceObligationLimit)
+			}
 		}
 		resp.Hosts = append(resp.Hosts, out)
 	}

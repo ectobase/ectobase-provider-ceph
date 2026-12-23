@@ -248,7 +248,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// the namespace. A session one of them still has is a client
 		// that may write: it is fenced until 2106 (a fence obligation).
 		if rec != nil {
-			b := r.newFenceBatch(ctx, id, "DeleteVolume", 0)
+			b := r.newFenceBatch(ctx, rec, id, "DeleteVolume", 0)
 			for att, a := range rec.Attachments {
 				if _, err := r.revokeUsers(att, a, b); err != nil {
 					return err

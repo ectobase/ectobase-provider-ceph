@@ -49,6 +49,14 @@ const DefaultPurgeBudget = 20 * time.Second
 // DefaultSnapshotReapInterval: see Config.SnapshotReapInterval.
 const DefaultSnapshotReapInterval = 10 * time.Minute
 
+// DefaultFenceObligationLimit: see Config.FenceObligationLimit. It is room for
+// about three lost hosts with 100 volumes and two storage addresses each (an
+// obligation per volume and address, and one per client). Ten cells at it are
+// still cheap: with 10,000 obligations (3.7 MB) a change of the record took
+// 45 ms and the check of a grant 49 ms on the test cluster, with 1,000 about
+// 20 ms and 7 ms.
+const DefaultFenceObligationLimit = 1000
+
 // Config configures a Runtime.
 type Config struct {
 	// ConfPath is the ceph.conf the provider connects with. Required.
@@ -174,7 +182,10 @@ type Config struct {
 	// (eri.ectobase.dev/delegation; delegation.go). Off, Delegate is
 	// Unimplemented; a delegation on record stands all the same.
 	EnableDelegation bool
-
+	// FenceObligationLimit is how many fence obligations may stand for one
+	// ComputeCell, over every pool of the Ceph cluster, before the cell gets
+	// no new authority (limit.go). Default DefaultFenceObligationLimit.
+	FenceObligationLimit int
 	// FenceAuditInterval is how often every fence obligation's blocklist
 	// entry is checked, and added again if it is missing (a data-integrity
 	// incident when it was installed: FenceIncident); the first check runs
@@ -263,7 +274,9 @@ func (c *Config) complete() error {
 	if c.FenceAuditInterval == 0 {
 		c.FenceAuditInterval = DefaultFenceAuditInterval
 	}
-
+	if c.FenceObligationLimit <= 0 {
+		c.FenceObligationLimit = DefaultFenceObligationLimit
+	}
 	if c.FenceRecordPool == "" {
 		c.FenceRecordPool = c.Pool
 	}

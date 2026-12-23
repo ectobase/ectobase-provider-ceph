@@ -211,7 +211,12 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		if slices.Contains(rec.StaleHosts, staleHost(want.CellUID, want.HostUID)) {
 			return refuse(eristatus.ReasonStaleHostIncarnation, "host %s (%s) was replaced by a later incarnation", want.HostName, want.HostUID)
 		}
-
+		if ref := req.GetDelegation(); ref != nil && newer && a.authorized() {
+			// Each rebind excludes the clients of the credential before.
+			if err := r.checkObligationLimit(ref.GetCellUid()); err != nil {
+				return err
+			}
+		}
 		if newer {
 			// Before the checks below: a delayed request for an earlier
 			// binding is stale from here on, also if this one is refused.
@@ -329,7 +334,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	// answered: nobody has its key, and it goes. Its name may also be the
 	// user of an attachment of that id on another volume: left alone.
 	if a.Serial > 0 {
-		batch := r.newFenceBatch(ctx, id, reasonRebind, a.Epoch)
+		batch := r.newFenceBatch(ctx, rec, id, reasonRebind, a.Epoch)
 		if _, err := r.revokeUsers(att, a, batch); err != nil {
 			return nil, r.notReady(err)
 		}
@@ -372,7 +377,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 		// Nobody has the key, and no other call issues this serial: had
 		// one taken the lock over, it went on to the next. The user goes,
 		// best effort; else the next revocation finds it (revokeUsers).
-		batch := r.newFenceBatch(ctx, id, reasonRebind, a.Epoch)
+		batch := r.newFenceBatch(ctx, rec, id, reasonRebind, a.Epoch)
 		if _, rerr := r.cluster.revokeUser(att, a.Serial, id, batch.addHolder(attachmentHolder(att))); rerr != nil {
 			r.log.Warn("deleting a user that was not recorded as issued", "volume", id, "attachment", att, "user", rbdconn.User(att, a.Serial), "error", rerr)
 		}
@@ -570,7 +575,7 @@ type excluding struct{ lenient, holderReleased bool }
 // from the host's addresses, until they expire (docs/operations.md).
 func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att, reason string, how excluding) error {
 	a := rec.Attachments[att]
-	b := r.newFenceBatch(ctx, id, reason, 0)
+	b := r.newFenceBatch(ctx, rec, id, reason, 0)
 	if reason == reasonRebind {
 		b.upTo = a.Epoch
 	}
