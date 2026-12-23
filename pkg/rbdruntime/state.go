@@ -385,12 +385,19 @@ func (s *store) keepRenewing(l *locked, cookie string, duration time.Duration, o
 }
 
 func (s *store) lock(ctx context.Context, ioctx *rados.IOContext, oid, cookie string, duration time.Duration) error {
+	return s.waitLock(ctx, func() (int, error) {
+		return ioctx.LockExclusive(oid, lockName, cookie, lockDesc, duration, nil)
+	})
+}
+
+// waitLock tries to take a lock until it is free.
+func (s *store) waitLock(ctx context.Context, take func() (int, error)) error {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	for {
 		// 0: taken. -EBUSY: another cookie holds it (go-ceph returns it with
 		// a nil error). Taking it creates the object if needed.
-		ret, err := ioctx.LockExclusive(oid, lockName, cookie, lockDesc, duration, nil)
+		ret, err := take()
 		if err != nil {
 			return fmt.Errorf("locking the volume record: %w", err)
 		}

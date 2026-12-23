@@ -43,10 +43,14 @@ type Runtime struct {
 	revoking func(att string) error
 	// beforeGrant, a test hook, runs in AuthorizeHost and Promote once the
 	// call has decided to grant, before it checks the fence integrity; its
-	// error fails the call. granting, another, runs under the fence
-	// record's lock once the integrity is verified, before the grant.
+	// error fails the call. granting, another, runs once the integrity is
+	// verified, before the grant.
 	beforeGrant func() error
 	granting    func()
+	// passes and removals batch the changes of the OSD blocklist (entries.go).
+	passes   batcher[*pass]
+	removals batcher[*removal]
+
 	// beforeRetire, a test hook, runs when a deleted volume's restriction
 	// is about to be retired, with the verification's outcome, which it may
 	// replace; an error fails the retirement (a crash before it).

@@ -268,25 +268,41 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 				return err
 			}
 		}
-		return r.grantUnderFenceIntegrity(ctx, "Promote", id, func() error {
-			if h != nil {
-				imageID, err := imageID(l.ioctx)
-				if err != nil {
-					return err
-				}
-				if err := faults.Hit("rbdruntime.handoff.granting"); err != nil {
-					return err
-				}
-				if err := r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.Networks, false); err != nil {
-					return err
-				}
-				now := time.Now().UTC()
-				a.Promoted, h.Step, h.Done = true, stepGranted, &now
-				r.log.Info("writer handoff done: the target may write", "volume", id, "target", att, "epoch", req.GetEpoch(), "old", h.Old)
+		setCaps := func(readOnly bool) error {
+			if h == nil {
+				return nil
 			}
-			rec.Tracker = promoted
-			return l.save(rec)
-		})
+			imageID, err := imageID(l.ioctx)
+			if err != nil {
+				return err
+			}
+			return r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.Networks, readOnly)
+		}
+		if err := r.grantUnderFenceIntegrity(ctx, access{verb: "Promote", volume: id, grant: func() error {
+			if err := faults.Hit("rbdruntime.handoff.granting"); err != nil {
+				return err
+			}
+			return setCaps(false)
+		}, undo: func() {
+			// Best effort: the caller has no answer to resume the guest on.
+			if err := setCaps(true); err != nil {
+				r.log.Warn("putting the target's caps back after a refused Promote", "volume", id, "attachment", att, "error", err)
+			}
+		}}); err != nil {
+			return err
+		}
+		if h != nil {
+			now := time.Now().UTC()
+			a.Promoted, h.Step, h.Done = true, stepGranted, &now
+		}
+		rec.Tracker = promoted
+		if err := l.save(rec); err != nil {
+			return err
+		}
+		if h != nil {
+			r.log.Info("writer handoff done: the target may write", "volume", id, "target", att, "epoch", req.GetEpoch(), "old", h.Old)
+		}
+		return nil
 	})
 	if errors.Is(err, errNoVolume) {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)

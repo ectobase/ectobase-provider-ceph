@@ -1037,8 +1037,7 @@ func TestFenceFailsWhenItCannotRecord(t *testing.T) {
 // TestReleaseRacingAFence: a release and a Fence of the same entry, run
 // concurrently, never leave the entry listed without an obligation (a
 // leak no release would ever remove), nor an obligation without its
-// entry: the record and the entry change together, under the
-// obligations' lock.
+// entry: they take turns on the entries' lock (entries.go).
 func TestReleaseRacingAFence(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)

@@ -353,14 +353,22 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 			return nil, err
 		}
 	}
+	// A user that is not issued goes at once, best effort: nobody has its key.
+	// Else the next revocation finds it (revokeUsers).
+	drop := func() {
+		batch := r.newFenceBatch(ctx, rec, id, reasonRebind, a.Epoch)
+		if _, err := r.cluster.revokeUser(att, a.Serial, id, batch.addHolder(attachmentHolder(att))); err != nil {
+			r.log.Warn("deleting a user that was not issued", "volume", id, "attachment", att, "user", rbdconn.User(att, a.Serial), "error", err)
+		}
+	}
 	var key string
-	err = r.grantUnderFenceIntegrity(ctx, "AuthorizeHost", id, func() error {
+	err = r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, networks: b.Networks, undo: drop, grant: func() error {
 		// A read-write MIGRATION_TARGET's user may only read until its
 		// handoff (handoff.go).
 		var err error
 		key, err = r.cluster.ensureEntity(a.entity(att), id, imageID, b.Networks, a.readOnlyCaps(), r.cfg.AttachmentKeyType)
 		return err
-	})
+	}})
 	switch {
 	case errors.Is(err, errCapsConflict):
 		return nil, eristatus.Conflict("attachment %s has a credential elsewhere: %v", att, err)
@@ -374,13 +382,9 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	}
 	b.State = bindingIssued
 	if err := save("issued"); err != nil {
-		// Nobody has the key, and no other call issues this serial: had
-		// one taken the lock over, it went on to the next. The user goes,
-		// best effort; else the next revocation finds it (revokeUsers).
-		batch := r.newFenceBatch(ctx, rec, id, reasonRebind, a.Epoch)
-		if _, rerr := r.cluster.revokeUser(att, a.Serial, id, batch.addHolder(attachmentHolder(att))); rerr != nil {
-			r.log.Warn("deleting a user that was not recorded as issued", "volume", id, "attachment", att, "user", rbdconn.User(att, a.Serial), "error", rerr)
-		}
+		// No other call issues this serial: had one taken the lock over, it
+		// went on to the next.
+		drop()
 		return nil, err
 	}
 	r.sessionCache.forget()
@@ -432,9 +436,19 @@ func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, 
 		return u.key, nil
 	}
 	// New caps are new access.
-	return u.key, r.grantUnderFenceIntegrity(ctx, "AuthorizeHost", id, func() error {
-		return r.cluster.setCaps(entity, id, imageID, networks, a.readOnlyCaps())
+	return u.key, r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, networks: networks,
+		grant: func() error { return r.cluster.setCaps(entity, id, imageID, networks, a.readOnlyCaps()) },
+		undo:  func() { r.restoreCaps(entity, u.caps) },
 	})
+}
+
+// restoreCaps puts the caps of entity back to those it had before a grant that
+// was refused, best effort: a ticket issued meanwhile keeps the wider ones until
+// it expires, and the caller has no answer to act on.
+func (r *Runtime) restoreCaps(entity string, caps map[string]string) {
+	if _, err := r.cluster.mon(map[string]any{"prefix": "auth caps", "entity": entity, "caps": []string{"mon", caps["mon"], "osd", caps["osd"]}}); err != nil {
+		r.log.Warn("putting a user's caps back after a refused grant", "user", entity, "error", err)
+	}
 }
 
 // noteClients records the client instances that have a monitor session as

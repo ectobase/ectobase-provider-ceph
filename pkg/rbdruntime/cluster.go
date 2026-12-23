@@ -315,21 +315,21 @@ func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error)
 		if err != nil {
 			return err
 		}
+		var addrs []string
 		for _, s := range ss {
 			if s.Entity != entity {
 				continue
 			}
 			for _, a := range s.Addrs {
-				if done[a] {
-					continue
+				if !done[a] {
+					done[a] = true
+					addrs = append(addrs, a)
 				}
-				if err := block(a); err != nil {
-					return err
-				}
-				done[a] = true
 			}
 		}
-		return nil
+		// All at once: the monitors commit them together. A failure fails
+		// the call, so done counts only when all are blocklisted.
+		return errors.Join(inParallel(len(addrs), func(i int) error { return block(addrs[i]) })...)
 	}
 	if err := blocklistSessions(); err != nil {
 		return nil, err

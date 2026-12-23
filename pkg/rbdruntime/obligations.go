@@ -19,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
@@ -457,30 +456,6 @@ func readObligations(ioctx *rados.IOContext, h fenceHome) (*obligations, uint64,
 	return o, ver, nil
 }
 
-// unchanged checks that the record object is still the version this
-// transaction read or last wrote: nobody wrote it since, even had the
-// lock been lost (a renewal that failed, a broken lock). An incident is
-// recorded only by a write of the record.
-func (tx *obligationTx) unchanged() error {
-	l := tx.l
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	op := rados.CreateReadOp()
-	defer op.Release()
-	op.AssertVersion(l.ver)
-	if err := op.Operate(l.sys, l.oid, rados.OperationNoFlag); err != nil {
-		if e := errno(err); e == int(syscall.ERANGE) || e == int(syscall.EOVERFLOW) {
-			return errFenceRecordChanged
-		}
-		return fmt.Errorf("checking the fence record's version: %w", err)
-	}
-	return nil
-}
-
-// errFenceRecordChanged: the fence record changed while a call held its
-// lock (the lock was lost). The caller retries.
-var errFenceRecordChanged = errors.New("the fence record changed while this call held its lock (the lock was lost); retry")
-
 // fenceBatch collects the entries one call obliged, to establish them
 // (establish) before the call answers.
 type fenceBatch struct {
@@ -489,7 +464,9 @@ type fenceBatch struct {
 	volume string
 	reason string
 	upTo   int64
-	keys   map[string]bool
+	// mu guards keys: adds may run at once.
+	mu   sync.Mutex
+	keys map[string]bool
 	// rec is the volume's record, which names the cells (record.cellOf).
 	rec *record
 }
@@ -530,43 +507,14 @@ func (b *fenceBatch) add(holder string, isRange bool, addr string) error {
 	if err != nil {
 		return err
 	}
-	ref := b.ref(holder)
-	err = b.r.store.withObligations(b.ctx, func(tx *obligationTx) error {
-		if tx.o.Entries == nil {
-			tx.o.Entries = map[string]*fenceEntry{}
-		}
-		e := tx.o.Entries[key]
-		if e == nil {
-			e = &fenceEntry{Range: isRange, Addr: addr}
-			tx.o.Entries[key] = e
-		}
-		if len(e.Refs) == 0 {
-			// New, or being released: not installed until seen listed.
-			e.Installed = false
-		}
-		added := tx.owe(e, ref)
-		if added != "" {
-			if err := tx.save(); err != nil {
-				return err
-			}
-		}
-		err := b.r.cluster.addEntry(isRange, addr, b.r.cluster.fenceExpire)
-		if errno(err) == int(syscall.EINVAL) && added != "" {
-			// The monitors refuse the entry itself: no retry adds it, so
-			// it is no obligation either.
-			delete(e.Refs, added)
-			if len(e.Refs) == 0 {
-				delete(tx.o.Entries, key)
-			}
-			if serr := tx.save(); serr != nil {
-				return errors.Join(err, serr)
-			}
-		}
-		return err
-	})
-	if err != nil {
+	o := &owing{key: key, isRange: isRange, addr: addr, ref: b.ref(holder)}
+	p := &pass{owed: []*owing{o}}
+	b.r.settle(p)
+	if err := errors.Join(o.err, p.err); err != nil {
 		return fmt.Errorf("%w: recording or adding %s: %w", errFenceNotKept, key, err)
 	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	b.keys[key] = true
 	return nil
 }
@@ -584,7 +532,7 @@ func (b *fenceBatch) establish() error {
 	if len(b.keys) == 0 {
 		return nil
 	}
-	return b.r.establish(b.ctx, slices.Sorted(maps.Keys(b.keys)))
+	return b.r.establish(slices.Sorted(maps.Keys(b.keys)))
 }
 
 // errFenceNotKept: a call could not record a fence obligation, add its
@@ -593,149 +541,29 @@ func (b *fenceBatch) establish() error {
 // not stay so, and core reports a Fence that fails so as Failed.
 // errNotEstablished is the last case: the entry is missing even after it
 // was added, or listed to lapse before 2106 (which the provider does not
-// replace while it is in force: see reconcileEntries).
+// replace while it is in force: see reconcile).
 var (
 	errFenceNotKept   = errors.New("cannot keep the fence")
 	errNotEstablished = fmt.Errorf("%w: the OSD blocklist does not list the entry until 2106", errFenceNotKept)
 )
 
-func (r *Runtime) establish(ctx context.Context, keys []string) error {
-	var res reconcileResult
-	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
-		var err error
-		res, err = r.reconcileEntries(tx, keys)
-		return err
-	})
-	r.report(res.incidents)
+func (r *Runtime) establish(keys []string) error {
+	ok, err := r.established(keys)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errFenceNotKept, err)
 	}
-	if len(res.failed) > 0 {
-		return fmt.Errorf("%w: %s", errNotEstablished, strings.Join(res.failed, ", "))
+	if ok {
+		return nil
+	}
+	p := &pass{keys: keys}
+	r.settle(p)
+	if p.err != nil {
+		return fmt.Errorf("%w: %w", errFenceNotKept, p.err)
+	}
+	if len(p.failed) > 0 {
+		return fmt.Errorf("%w: %s", errNotEstablished, strings.Join(p.failed, ", "))
 	}
 	return nil
-}
-
-// reconcileResult is what one reconcileEntries pass found.
-type reconcileResult struct {
-	// incidents are the incidents it opened.
-	incidents []FenceIncident
-	// failed are the entries still not listed until cephLatest.
-	failed []string
-	// lapse is the earliest expiry of an owed entry listed shorter: when
-	// the auditor looks again, to add it once it has lapsed.
-	lapse time.Time
-}
-
-// reconcileEntries brings the entries of keys (every entry, when nil) to
-// what their obligations need, under the obligations' lock:
-//   - an entry without an obligation is being released: it is removed
-//     from the blocklist and from the record;
-//   - one listed until cephLatest is installed;
-//   - one missing is added, and verified listed until cephLatest;
-//   - one listed shorter stays as it is: it is in force until it lapses,
-//     Ceph keeps its expiry on a second add, and removing it to add it
-//     anew would unfence its client meanwhile. It is added once it has
-//     lapsed (reconcileResult.lapse), and fails establish until then.
-//
-// An installed entry found missing or shorter is an incident: someone
-// removed or replaced it out of band, and while it was missing the fenced
-// client may have written; that a reinstall cannot undo. The incident
-// stays open until an operator acknowledges it (AcknowledgeIncident).
-//
-// It returns the incidents it opened, and the entries it could not
-// establish.
-func (r *Runtime) reconcileEntries(tx *obligationTx, keys []string) (reconcileResult, error) {
-	var res reconcileResult
-	if keys == nil {
-		keys = slices.Sorted(maps.Keys(tx.o.Entries))
-	}
-	listed, err := r.cluster.blocklistEntries()
-	if err != nil {
-		return res, err
-	}
-	now := time.Now().UTC()
-	changed, waits := false, 0
-	var touched []string
-	var addErr error
-	for _, key := range keys {
-		e := tx.o.Entries[key]
-		if e == nil {
-			continue
-		}
-		until, ok := listed[key]
-		if len(e.Refs) == 0 {
-			if ok {
-				if err := r.cluster.removeEntry(e.Range, e.Addr); err != nil {
-					return res, err
-				}
-				waits++
-			}
-			delete(tx.o.Entries, key)
-			changed = true
-			continue
-		}
-		if ok && untilCephLatest(until) {
-			if !e.Installed {
-				e.Installed, changed = true, true
-				tx.o.reinstalled(key, now)
-			}
-			continue
-		}
-		if e.Installed {
-			kind, u := IncidentMissing, (*time.Time)(nil)
-			if ok {
-				uu := until.UTC()
-				kind, u = IncidentShortened, &uu
-			}
-			res.incidents = append(res.incidents, tx.o.open(key, e, kind, u, now))
-			e.Installed, changed = false, true
-		}
-		if ok {
-			// Shorter: left in force until it lapses.
-			r.log.Warn("a fence entry is listed to lapse before 2106; it stays in force, and is added until 2106 once it has lapsed: Ceph keeps a listed entry's expiry, and removing it first would unfence its client",
-				"entry", key, "until", until)
-			res.failed = append(res.failed, key)
-			if res.lapse.IsZero() || until.Before(res.lapse) {
-				res.lapse = until
-			}
-			continue
-		}
-		if err := r.cluster.addEntry(e.Range, e.Addr, r.cluster.fenceExpire); err != nil {
-			// The others are still reconciled, and what was found saved.
-			addErr = errors.Join(addErr, fmt.Errorf("adding %s: %w", key, err))
-			res.failed = append(res.failed, key)
-			continue
-		}
-		touched = append(touched, key)
-		waits++
-	}
-	if len(touched) > 0 {
-		if listed, err = r.cluster.blocklistEntries(); err != nil {
-			return res, err
-		}
-		for _, key := range touched {
-			e := tx.o.Entries[key]
-			if until, ok := listed[key]; ok && untilCephLatest(until) {
-				e.Installed, changed = true, true
-				tx.o.reinstalled(key, now)
-			} else {
-				res.failed = append(res.failed, key)
-			}
-		}
-	}
-	for i := range res.incidents {
-		res.incidents[i].Reinstalled = tx.o.Entries[res.incidents[i].Entry].Installed
-	}
-	if changed {
-		if err := tx.save(); err != nil {
-			return res, err
-		}
-	}
-	if err := r.cluster.blocklisted(waits); err != nil {
-		return res, err
-	}
-	return res, addErr
 }
 
 // open records a new incident on entry key, and returns it.
@@ -985,17 +813,18 @@ func (fi FenceIntegrity) restricted() bool { return !fi.Healthy || len(fi.Unreso
 // audit is AuditFences, with the pass's result and the pool's integrity:
 // lostIntegrity, with errRecordLost, when the record is lost.
 func (r *Runtime) audit(ctx context.Context) (reconcileResult, FenceIntegrity, error) {
-	var res reconcileResult
 	var fi FenceIntegrity
-	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
-		var err error
-		res, err = r.reconcileEntries(tx, nil)
-		if eerr := r.enumerate(tx); err == nil {
-			err = eerr
-		}
+	res, err := r.reconcile(ctx, nil, nil)
+	if err == nil {
+		err = errors.Join(res.addErr, r.remove(res.released))
+	}
+	if terr := r.store.withObligations(ctx, func(tx *obligationTx) error {
+		eerr := r.enumerate(tx)
 		fi = integrityOf(tx.o, r.cfg.Pool)
-		return err
-	})
+		return eerr
+	}); err == nil {
+		err = terr
+	}
 	r.report(res.incidents)
 	if errors.Is(err, errRecordLost) {
 		fi = lostIntegrity(err)

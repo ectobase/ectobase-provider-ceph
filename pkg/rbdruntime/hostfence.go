@@ -48,10 +48,12 @@ func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string) ([]string, []refusal
 	for _, ref := range refused {
 		r.log.Error("not blocklisting a lost host's address", "volume", id, "addr", ref.addr, "why", ref.why)
 	}
-	done, skipped, err := blocklistHostRanges(ranges, func(cidr string) error {
-		r.log.Info("blocklisting a lost host's address", "volume", id, "range", cidr)
-		return b.add(hostHolder(netip.MustParsePrefix(cidr).Addr()), true, cidr)
+	// All at once, so that they share a pass (entries.go).
+	errs := inParallel(len(ranges), func(i int) error {
+		r.log.Info("blocklisting a lost host's address", "volume", id, "range", ranges[i])
+		return b.add(hostHolder(netip.MustParsePrefix(ranges[i]).Addr()), true, ranges[i])
 	})
+	done, skipped, err := blocklistHostRanges(ranges, func(cidr string) error { return errs[slices.Index(ranges, cidr)] })
 	for _, s := range skipped {
 		r.log.Error("not blocklisting a lost host's address: Ceph refused it", "volume", id, "range", s.addr, "why", s.why)
 	}

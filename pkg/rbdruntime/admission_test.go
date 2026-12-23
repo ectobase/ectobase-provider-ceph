@@ -137,13 +137,12 @@ func TestPublishRefusedWhenAnIncidentOpensBeforeTheGrant(t *testing.T) {
 	}
 }
 
-// TestAnIncidentWaitsForAGrantInFlight (G1): the check and the grant hold
-// the fence record's lock together. An audit that finds an owed entry
-// removed while a Publish is between its check and its grant waits for
-// the grant: its incident is recorded after the access was given (like a
-// running workload's), never between the check and the grant. The next
-// Publish is refused.
-func TestAnIncidentWaitsForAGrantInFlight(t *testing.T) {
+// TestAnIncidentDuringAGrantRefusesIt (G1): an audit that finds an owed entry
+// removed while a Publish is between its check and its grant does not wait for
+// the grant. The Publish finds the incident before it answers: it is refused,
+// and the user it made is gone. So an incident is either recorded after the
+// access was given (like a running workload's), or the access is not given.
+func TestAnIncidentDuringAGrantRefusesIt(t *testing.T) {
 	rt, other := newRuntime(t), newRuntime(t)
 	ackOpenLater(t, rt)
 	id := newReadyVolume(t, rt)
@@ -152,46 +151,79 @@ func TestAnIncidentWaitsForAGrantInFlight(t *testing.T) {
 	key := "range " + host + "/32"
 	fence(t, rt, id, "HostLost", host)
 
-	audited := make(chan []FenceIncident, 1)
-	waited := false
+	var ins []FenceIncident
 	rt.granting = func() {
-		monCmd(t, map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": host + "/32"})
-		go func() {
-			ins, err := other.AuditFences(context.Background())
-			if err != nil {
-				t.Errorf("the concurrent audit: %v", err)
-			}
-			audited <- ins
-		}()
-		select {
-		case <-audited:
-			t.Error("the audit recorded its incident between the integrity check and the grant")
-		case <-time.After(3 * time.Second):
-			waited = true
+		blocklistRm(t, host)
+		// Not AuditFences: its sweep would wait for the volume's lock, which
+		// this call holds.
+		res, _, err := other.audit(t.Context())
+		if err != nil {
+			t.Errorf("the audit during the grant: %v", err)
 		}
+		ins = res.incidents
 	}
 	att := newAttachmentID()
-	if _, err := publish(t, rt, publishReq(att, id, 2, active)); err != nil {
-		t.Fatalf("the Publish whose check preceded the removal: %v", err)
-	}
+	resp, err := publish(t, rt, publishReq(att, id, 2, active))
 	rt.granting = nil
-	if !waited {
-		t.FailNow()
-	}
-	var ins []FenceIncident
-	select {
-	case ins = <-audited:
-	case <-time.After(time.Minute):
-		t.Fatal("the audit did not finish after the grant")
-	}
 	if !slices.ContainsFunc(ins, func(i FenceIncident) bool { return i.Entry == key }) {
-		t.Fatalf("the audit after the grant opened %+v, want an incident of %s", ins, key)
+		t.Fatalf("the audit during the grant opened %+v, want an incident of %s", ins, key)
+	}
+	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish during whose grant the incident was recorded")
+	if resp.GetConnection() != nil {
+		t.Fatal("refused with a connection")
+	}
+	if users := usersOf(t, att); len(users) != 0 {
+		t.Fatalf("the refused Publish left %v", users)
 	}
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatal(err)
 	}
-	_, err := publish(t, rt, publishReq(newAttachmentID(), id, 3, active))
+	_, err = publish(t, rt, publishReq(newAttachmentID(), id, 3, active))
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish after the incident")
+}
+
+// TestAnIncidentDuringAPromoteRefusesIt: the same for a Promote, whose target
+// has its credential already. It is refused, the target's user may only read
+// again, and the Promote after the incident is settled succeeds.
+func TestAnIncidentDuringAPromoteRefusesIt(t *testing.T) {
+	rt, other := newRuntime(t), newRuntime(t)
+	ackOpenLater(t, rt)
+	id, src, tgt, fenced := newReadyVolume(t, rt), newAttachmentID(), newAttachmentID(), newReadyVolume(t, rt)
+	releaseLater(t, rt, id)
+	releaseLater(t, rt, fenced)
+	if _, err := publish(t, rt, publishReq(src, id, 1, active)); err != nil {
+		t.Fatal(err)
+	}
+	inUseTarget(t, rt, tgt, id, 2)
+	const host = "192.0.2.140"
+	fence(t, rt, fenced, "HostLost", host)
+	caps := func() string {
+		u, err := rt.cluster.user("client." + rbdconn.User(tgt, 1))
+		if err != nil || u == nil {
+			t.Fatalf("the target's user: %v", err)
+		}
+		return u.caps["osd"]
+	}
+	readOnly := caps()
+	rt.granting = func() {
+		blocklistRm(t, host)
+		if _, _, err := other.audit(t.Context()); err != nil {
+			t.Errorf("the audit during the Promote: %v", err)
+		}
+	}
+	_, err := rt.Promote(t.Context(), promoteReq(tgt, id, 2))
+	rt.granting = nil
+	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Promote during whose grant the incident was recorded")
+	if got := caps(); got != readOnly {
+		t.Fatalf("the refused Promote left the target's caps %q, want %q", got, readOnly)
+	}
+	acknowledge(t, rt, openIncidentOf(t, rt, "range "+host+"/32").ID)
+	if _, err := rt.Promote(t.Context(), promoteReq(tgt, id, 2)); err != nil {
+		t.Fatalf("the Promote once the incident is acknowledged: %v", err)
+	}
+	if caps() == readOnly {
+		t.Fatal("the promoted target may only read")
+	}
 }
 
 // TestPromoteRefusedWhileFenceIntegrityIsNotHealthy (G1): while an
@@ -590,8 +622,7 @@ func TestFenceAcknowledgementLeavesVolumesRestricted(t *testing.T) {
 // Promote) that has decided to grant is refused when, before its grant,
 // an incident implicating the volume is opened and its fence acknowledged
 // at once: the pool's integrity holds again at the grant, the volume's
-// does not, and the grant reads it under the record's lock. No user is
-// made.
+// does not, and the grant reads it from the record. No user is made.
 func TestVolumeRestrictionRaisedBeforeTheGrant(t *testing.T) {
 	rt, other := newRuntime(t), newRuntime(t)
 	ackOpenLater(t, rt)

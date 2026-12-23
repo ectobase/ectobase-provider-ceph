@@ -61,7 +61,7 @@ func (r *Runtime) ReestablishRecord(ctx context.Context, note string) (Reestabli
 	if strings.TrimSpace(note) == "" {
 		return out, fmt.Errorf("%w: say what was verified, and by whom (the note)", errReestablish)
 	}
-	err := r.store.withFenceRecord(ctx, func(l *locked, h fenceHome) error {
+	reestablish := func(l *locked, h fenceHome) error {
 		l.mu.Lock()
 		_, _, lost := readObligations(l.sys, h)
 		raw, ver, err := readRaw(l.sys, h.oid)
@@ -114,7 +114,10 @@ func (r *Runtime) ReestablishRecord(ctx context.Context, note string) (Reestabli
 		}
 		out.Incident = in.public()
 		return nil
-	})
+	}
+	// With the entries' lock: an entry someone still adds would be listed
+	// after the adoption, and owned by nobody.
+	err := r.store.withEntries(ctx, false, func(func() error) error { return r.store.withFenceRecord(ctx, reestablish) })
 	if err != nil {
 		return Reestablished{}, err
 	}

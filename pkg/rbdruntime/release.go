@@ -231,15 +231,13 @@ func (r *Runtime) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceRele
 		// The entries without an obligation are saved first: a crash
 		// before they are removed leaves them to the auditor, never an
 		// entry whose obligation stands unlisted.
-		if err := tx.save(); err != nil {
-			return err
-		}
-		if _, err := r.reconcileEntries(tx, drop); err != nil {
-			return err
-		}
-		out.Removed = drop
-		return nil
+		return tx.save()
 	})
+	if err == nil {
+		var kept []string
+		out.Removed, kept, err = r.finishRelease(drop)
+		out.Kept = append(out.Kept, kept...)
+	}
 	if err != nil {
 		return FenceReleased{}, err
 	}
@@ -329,22 +327,31 @@ func (r *Runtime) AcknowledgeIncident(ctx context.Context, ids []string, note st
 	if strings.TrimSpace(note) == "" {
 		return nil, fmt.Errorf("%w: say what was checked, and by whom (the note)", errAcknowledge)
 	}
+	// What is missing is added first, before the record's lock is taken.
+	o, err := r.readFenceRecord()
+	if err != nil {
+		return nil, err
+	}
+	p := &pass{}
+	for _, in := range o.Incidents {
+		if slices.Contains(ids, in.ID) && in.Acknowledged == nil {
+			p.keys = append(p.keys, in.Entry)
+		}
+	}
+	if len(p.keys) > 0 {
+		if r.settle(p); p.err != nil {
+			return nil, p.err
+		}
+	}
 	var out []FenceIncident
-	var res reconcileResult
-	err := r.store.withObligations(ctx, func(tx *obligationTx) error {
+	err = r.store.withObligations(ctx, func(tx *obligationTx) error {
 		var ins []*incidentRecord
-		keys := map[string]bool{}
 		for _, id := range ids {
 			i := slices.IndexFunc(tx.o.Incidents, func(in *incidentRecord) bool { return in.ID == id })
 			if i < 0 || tx.o.Incidents[i].Acknowledged != nil {
 				return fmt.Errorf("%w: incident %s is not open", errAcknowledge, id)
 			}
 			ins = append(ins, tx.o.Incidents[i])
-			keys[tx.o.Incidents[i].Entry] = true
-		}
-		var err error
-		if res, err = r.reconcileEntries(tx, slices.Sorted(maps.Keys(keys))); err != nil {
-			return err
 		}
 		listed, err := r.cluster.blocklistEntries()
 		if err != nil {
@@ -376,7 +383,6 @@ func (r *Runtime) AcknowledgeIncident(ctx context.Context, ids []string, note st
 		}
 		return nil
 	})
-	r.report(res.incidents)
 	if err != nil {
 		return nil, err
 	}
@@ -526,15 +532,13 @@ func (r *Runtime) releaseHolder(ctx context.Context, volume, att string) (FenceR
 		// As ReleaseFence: the entries without an obligation are saved
 		// first, so a crash before their removal leaves them to the
 		// auditor, never an owed entry unlisted.
-		if err := tx.save(); err != nil {
-			return err
-		}
-		if _, err := r.reconcileEntries(tx, drop); err != nil {
-			return err
-		}
-		out.Removed = drop
-		return nil
+		return tx.save()
 	})
+	if err == nil {
+		var kept []string
+		out.Removed, kept, err = r.finishRelease(drop)
+		out.Kept = append(out.Kept, kept...)
+	}
 	if err != nil {
 		return FenceReleased{}, err
 	}

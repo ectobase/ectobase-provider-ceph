@@ -179,6 +179,14 @@ func (o *obligations) enumerateVolumes(pool string, list func() ([]string, error
 	return changed, nil
 }
 
+// toEnumerate reports whether enumerateVolumes has something to record.
+func (o *obligations) toEnumerate(pool string) bool {
+	return slices.ContainsFunc(o.Incidents, func(in *incidentRecord) bool {
+		_, ok := in.Enumerated[pool]
+		return in.allVolumes() && !ok
+	})
+}
+
 // enumerate is enumerateVolumes for the provider's pool, saved.
 func (r *Runtime) enumerate(tx *obligationTx) error {
 	changed, err := tx.o.enumerateVolumes(r.cfg.Pool, r.volumeIDs)

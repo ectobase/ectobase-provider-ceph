@@ -880,7 +880,14 @@ cluster, so the obligations are recorded in one record per cluster, shared
 by every VolumePool's provider on it: the object
 `fence-obligations.<fsid>` in the namespace `_ectobase-system` of one pool,
 under one lock. No provider can then remove an entry another pool's
-provider still owes. Which pool holds it is claimed once per cluster in the
+provider still owes. The record is locked for milliseconds at a time: an
+obligation is recorded first, then its entry is added without the lock, and
+confirmed in the record once `osd blocklist ls` shows it. Only then does the
+call answer OK. A provider that dies in between leaves the obligation in the
+record, and the next audit of any provider finishes it; a release cut short is
+finished the same way. The object `fence-obligations.<fsid>.entries` beside the
+record holds only a lock, which keeps a release's removal and an add apart.
+Which pool holds it is claimed once per cluster in the
 monitors: the cephx entity `client.ectobase-fence-record`, whose only cap
 (`mon 'allow command "ectobase-fence-record fsid=<fsid> pool-id=<id>"'`,
 a command that does not exist) names the cluster's FSID and the pool's id.
@@ -1032,15 +1039,18 @@ first obligation (a Fence a crash cut short) is added without an incident.
 `AuthorizeHost` and `Promote` are refused with `INTEGRITY_INCIDENT` ("new
 access refused") while an incident
 touching the pool is open, while an entry an obligation of the pool owes
-is not listed until 2106 (missing and not reinstallable, or listed
-shorter), and while the record is lost (below), whatever central decided.
-`AuthorizeHost` and `Promote` check this at the moment they grant, under the record's
-lock, against `osd blocklist ls` (it reinstalls a missing entry and opens
-its incident, like the audit), and holds the lock until the grant is
-made: an incident is recorded either before the check, and the call is
-refused, or after the access was given. The scope is the pool: every
+was lost and could not be reinstalled, or is listed shorter, and while the
+record is lost (below), whatever central decided. The entry of another volume's
+Fence that is still under way refuses nothing: that Fence has not answered yet.
+`AuthorizeHost` and `Promote` check this right before they grant, against
+`osd blocklist ls` (they reinstall a missing entry and open its incident, like
+the audit), and read the record again before they answer. An incident, or a
+host-wide fence on the address, that was recorded by then refuses the call, and
+the user it made or the caps it widened are taken back; one recorded later is
+after the grant. They hold no lock of the record meanwhile, so no cell's grant
+waits for another's fences. The scope is the pool: every
 volume of the pool is refused, not only those the incident names. The
-same check, under the same lock, refuses new access to a volume an
+same check refuses new access to a volume an
 incident restricts (`VolumeIntegrityUnresolved`, above), independently:
 after the fence acknowledgement the pool's scope is lifted, the volume's
 is not. The two compose as an AND: new access needs the pool's
@@ -1095,13 +1105,24 @@ obligations in the record:
 | 3,000 | 1.1 MB | 13 ms | 15 ms |
 | 10,000 | 3.7 MB | 45 ms | 49 ms |
 
-**The limit bounds the number, not the rate.** Each new obligation, also one more
-on an entry that is listed already, took 1 s at every size: the monitors commit
-the entry while the record's lock is held, so the whole Ceph cluster records
-about one per second. The Fences of a lost host with 100 volumes and two addresses
-thus take minutes, and meanwhile a new grant of any cell waits for its turn (14 s
-behind 25 new obligations), or fails after `--lock-timeout` and is tried again.
-Fences and grants stay correct; they are slow.
+**Many at once cost about as much as one.** The monitors take about a second to
+commit an entry, and commit what arrives together as one. The provider records
+what waits in one change, adds the entries together, and holds no lock of the
+record meanwhile. Measured on the same cluster, the slower of two runs, with
+another provider process checking for a grant all the time:
+
+| New obligations at once | All confirmed after | Longest grant check of the other process |
+|---|---|---|
+| 1 | 0.8 s | 0.13 s |
+| 25 | 2.0 s | 0.04 s |
+| 100 | 2.4 s | 0.12 s |
+| 300 | 3.6 s | 0.27 s |
+
+One more obligation on an entry that is listed already takes up to 50 ms. The
+Fences of a lost host with 100 volumes and two addresses, sent at once, were done
+after 3 s. A whole `AuthorizeHost` of the other process, which moved a binding to
+a new user, mostly took 30 ms meanwhile, and 1.5 s once: it waits for no lock, but
+for its own commits in the monitors, which commit the fences too.
 
 Watch `ectobase_ceph_fence_obligations{cell="<UID>"}` against
 `ectobase_ceph_fence_obligation_limit`. The count covers the whole Ceph cluster,
