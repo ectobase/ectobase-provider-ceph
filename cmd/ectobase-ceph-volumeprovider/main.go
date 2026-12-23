@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/client-go/rest"
@@ -48,7 +49,7 @@ func run(args []string) int {
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false] [--cells-config=FILE [--enable-delegation]]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider register --pool=POOL --service-account=NAME [--kubeconfig=PATH]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)")
@@ -63,6 +64,9 @@ func run(args []string) int {
 	return start(ctrl.SetupSignalHandler(), c)
 }
 
+// registrationRetry is how often the pool's registration is checked again.
+const registrationRetry = 30 * time.Second
+
 // start runs the volumeprovider with c until ctx ends, and returns the exit
 // status.
 func start(ctx context.Context, c *config) int {
@@ -73,10 +77,27 @@ func start(ctx context.Context, c *config) int {
 		log.Error(err, "loading central's kubeconfig")
 		return 1
 	}
-	if _, err := registeredPool(ctx, opts.Config, opts.Pool); err != nil {
+	registered := func() error {
+		_, err := registeredPool(ctx, opts.Config, opts.Pool)
+		return err
+	}
+	if len(opts.Cells) > 0 {
+		// The cells are served whatever central says, or while it says nothing:
+		// it refuses what a provider without a registration writes there.
+		go func() {
+			for err := registered(); err != nil && ctx.Err() == nil; err = registered() {
+				log.Error(err, "checking the pool's registration in central; the cells are served all the same", "retryAfter", registrationRetry)
+				select {
+				case <-ctx.Done():
+				case <-time.After(registrationRetry):
+				}
+			}
+		}()
+	} else if err := registered(); err != nil {
 		log.Error(err, "checking the pool's registration")
 		return 1
 	}
+	fenceObligationLimit.Set(float64(c.ceph.FenceObligationLimit))
 	c.ceph.Log = slog.New(logr.ToSlogHandler(ctrl.Log.WithName("rbdruntime")))
 	if c.ceph.FenceIncident, c.ceph.FenceIntegrity, err = incidentReporter(ctx, opts.Config, c.options.Pool); err != nil {
 		log.Error(err, "recording events in central")

@@ -4,12 +4,14 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
@@ -63,5 +65,66 @@ func TestServeRuntime(t *testing.T) {
 	}
 	if got := volumeprovider.PoolCapabilities(info.Sources); !slices.Equal(got, []string{storagev1alpha1.VolumePoolCapabilityOCIDisk}) {
 		t.Fatalf("pool capabilities %v", got)
+	}
+}
+
+// TestStartWithoutCentral: a provider with cells serves while central cannot be
+// reached; one without cells ends, as it has nothing to do.
+func TestStartWithoutCentral(t *testing.T) {
+	c := cephtest.Shared(t)
+	dir, err := os.MkdirTemp("/tmp", "vpl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	file := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// Nothing listens on port 1.
+	kubeconfig := file("kubeconfig", `{apiVersion: v1, kind: Config, current-context: a, clusters: [{name: a, cluster: {server: "https://127.0.0.1:1"}}], contexts: [{name: a, context: {cluster: a, user: a}}], users: [{name: a, user: {}}]}`)
+	cells := file("cells.yaml", `cells: [{name: cell-a, uid: cell-a-uid, kubeconfig: "`+kubeconfig+`", hostRanges: ["198.18.0.0/24"]}]`)
+	endpoint := "unix://" + filepath.Join(dir, "rt.sock")
+	args := []string{"--kubeconfig=" + kubeconfig, "--pool=vpool-a", "--provisioner=p", "--capacity=1Ti", "--ceph-conf=" + c.ConfPath, "--ceph-keyring=" + c.KeyringPath,
+		"--ceph-pool=" + c.Pool, "--state-dir=" + t.TempDir(), "--runtime-endpoint=" + endpoint}
+
+	alone, err := parseFlags(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := start(t.Context(), alone); code != 1 {
+		t.Fatalf("without cells: exit %d, want 1", code)
+	}
+
+	with, err := parseFlags(append(args, "--cells-config="+cells, "--enable-delegation"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	ended := make(chan int, 1)
+	go func() { ended <- start(ctx, with) }()
+	for run([]string{"probe", "--endpoint=" + endpoint}) != 0 {
+		select {
+		case code := <-ended:
+			t.Fatalf("with cells: exit %d while central is unreachable", code)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	// It goes on: the check of central failed once by now, or fails now.
+	if _, err := registeredPool(t.Context(), with.options.Config, "vpool-a"); err == nil {
+		t.Fatal("central answered")
+	}
+	select {
+	case code := <-ended:
+		t.Fatalf("with cells: exit %d while central is unreachable", code)
+	default:
+	}
+	stop()
+	if code := <-ended; code != 0 {
+		t.Fatalf("with cells: exit %d at its end, want 0", code)
 	}
 }

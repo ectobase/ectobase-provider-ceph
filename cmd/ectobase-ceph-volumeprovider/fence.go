@@ -4,6 +4,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -315,13 +316,13 @@ func runAdmin(c *fenceCommand, err error, usage string, out, errOut io.Writer) i
 func printObligations(out io.Writer, obs []rbdruntime.FenceObligation, seq uint64) {
 	_, _ = fmt.Fprintf(out, "as of %d\n", seq)
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "ID\tPOOL\tVOLUME\tHOLDER\tREASON\tUPTO\tSINCE\tENTRY\tLISTED UNTIL\tINSTALLED\tSHARED WITH\tOPEN INCIDENTS")
+	_, _ = fmt.Fprintln(w, "ID\tPOOL\tVOLUME\tCELL\tHOLDER\tREASON\tUPTO\tSINCE\tENTRY\tLISTED UNTIL\tINSTALLED\tSHARED WITH\tOPEN INCIDENTS")
 	for _, o := range obs {
 		until := "not listed"
 		if o.Until != nil {
 			until = o.Until.Format(time.RFC3339)
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%v\t%s\t%s\n", o.ID, o.Pool, o.Volume, o.Holder, o.Reason, o.UpTo,
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%v\t%s\t%s\n", o.ID, o.Pool, o.Volume, cmp.Or(o.Cell, "unknown"), o.Holder, o.Reason, o.UpTo,
 			o.Since.Format(time.RFC3339), o.Entry, until, o.Installed, orNone(o.SharedWith), orNone(o.OpenIncidents))
 	}
 	_ = w.Flush()

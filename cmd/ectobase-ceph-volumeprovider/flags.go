@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
+	"github.com/ectobase/ectobase/pkg/providercell"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
@@ -48,7 +49,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs := flag.NewFlagSet("ectobase-ceph-volumeprovider", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
-	var capacity, poolLabels, reachableFrom string
+	var capacity, poolLabels, reachableFrom, cells string
 	var leaderElect bool
 
 	// Core's volumeprovider flags, as cmd/ectobase-volumeprovider names them.
@@ -64,6 +65,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs.StringVar(&c.options.LeaderElectionNamespace, "leader-election-namespace", runtimev1alpha1.ProviderNamespace, "Namespace of the leader-election Lease in central: the providers' namespace, which the provider runs in.")
 	fs.StringVar(&c.options.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Namespace of the provider Lease in central (volume-pool.<pool>), which the provider renews while it assesses the hosts.")
 	fs.StringVar(&c.options.MetricsBindAddress, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
+	fs.StringVar(&cells, "cells-config", "", "File with the cells this volumeprovider serves directly (YAML: cells: [{name, uid, kubeconfig, hostRanges}]); empty serves central alone. With cells the provider also starts, and goes on, while central is unreachable.")
 
 	// The Ceph backend.
 	fs.StringVar(&c.ceph.ConfPath, "ceph-conf", "/etc/ceph/ceph.conf", "ceph.conf of the cluster.")
@@ -109,6 +111,8 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	})
 	fs.StringVar(&c.ceph.AttachmentKeyType, "attachment-key-type", "", "cephx key type of the attachments' users (client.ecto-*): aes or aes256k; empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must allow it (auth_allowed_ciphers).")
 	fs.BoolVar(&c.ceph.ExperimentalWriterHandoff, "experimental-volume-writer-handoff", false, "Advertise the writer handoff of a live migration (eri.ectobase.dev/volume-writer-handoff), experimental: only on a Ceph release it was qualified on (20.2), with the hosts' kernels docs/operations.md lists. Off: core migrates no volume of the pool live.")
+	fs.BoolVar(&c.ceph.EnableDelegation, "enable-delegation", false, "Advertise delegation (eri.ectobase.dev/delegation): central may give a cell a range of a volume's epochs. Off: every call is central's. Before it is turned off, or the provider goes back to a version without it, every delegation must have ended (docs/operations.md).")
+	fs.IntVar(&c.ceph.FenceObligationLimit, "fence-obligation-limit", rbdruntime.DefaultFenceObligationLimit, "How many fence obligations may be outstanding for one cell, over every pool of the Ceph cluster, before the cell gets no new authority (docs/operations.md).")
 	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumeprovider dials it.")
 	c.zap.BindFlags(fs)
 	return fs, func() (*config, error) {
@@ -120,6 +124,15 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		}
 		if !strings.HasPrefix(c.runtimeEndpoint, "unix:///") {
 			return nil, fmt.Errorf("--runtime-endpoint %q: must be a unix socket, unix:///abs/path", c.runtimeEndpoint)
+		}
+		if c.ceph.FenceObligationLimit < 1 {
+			return nil, fmt.Errorf("--fence-obligation-limit %d: must be at least 1", c.ceph.FenceObligationLimit)
+		}
+		if cells != "" {
+			var err error
+			if c.options.Cells, err = providercell.Load(cells); err != nil {
+				return nil, fmt.Errorf("--cells-config: %w", err)
+			}
 		}
 		q, err := resource.ParseQuantity(capacity)
 		if err != nil {

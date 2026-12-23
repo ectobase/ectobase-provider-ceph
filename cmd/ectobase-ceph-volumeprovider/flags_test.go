@@ -6,11 +6,14 @@ package main
 import (
 	"errors"
 	"flag"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
@@ -67,6 +70,8 @@ func TestParseFlagsRejects(t *testing.T) {
 		"bad pool label":     "--pool-labels=zone",
 		"bad reachable-from": "--reachable-from=zone in a",
 		"unknown flag":       "--bogus",
+		"no obligations":     "--fence-obligation-limit=0",
+		"no cells file":      "--cells-config=/does/not/exist",
 	}
 	for name, arg := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -91,7 +96,8 @@ func TestParseFlagsCoreDefaults(t *testing.T) {
 		o.MetricsBindAddress != "0" || o.ReachableFrom != nil || o.Labels != nil {
 		t.Fatalf("defaults %+v", o)
 	}
-	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout {
+	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout || c.ceph.EnableDelegation ||
+		c.ceph.FenceObligationLimit != rbdruntime.DefaultFenceObligationLimit || len(o.Cells) != 0 {
 		t.Fatalf("ceph defaults %+v", c.ceph)
 	}
 }
@@ -261,5 +267,33 @@ func TestEventNote(t *testing.T) {
 	}
 	if eventNote("short") != "short" {
 		t.Fatal("a short note changed")
+	}
+}
+
+// TestObligationGauges: a cell's count goes with its last obligation, and stays
+// what it was while the record is lost.
+func TestObligationGauges(t *testing.T) {
+	defer setIntegrity(rbdruntime.FenceIntegrity{Healthy: true, Obligations: map[string]int{}})
+	series := func() map[string]float64 {
+		t.Helper()
+		families, err := ctrlmetrics.Registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]float64{}
+		for _, f := range families {
+			if f.GetName() == "ectobase_ceph_fence_obligations" {
+				for _, m := range f.GetMetric() {
+					got[m.GetLabel()[0].GetValue()] = m.GetGauge().GetValue()
+				}
+			}
+		}
+		return got
+	}
+	setIntegrity(rbdruntime.FenceIntegrity{Healthy: true, Obligations: map[string]int{"a": 2, "b": 1}})
+	setIntegrity(rbdruntime.FenceIntegrity{Healthy: true, Obligations: map[string]int{"a": 3}})
+	setIntegrity(rbdruntime.FenceIntegrity{Reason: rbdruntime.ReasonFenceRecordLost})
+	if got := series(); !maps.Equal(got, map[string]float64{"a": 3}) {
+		t.Fatalf("the gauges are %v, want a: 3", got)
 	}
 }
