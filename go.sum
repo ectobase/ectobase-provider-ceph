@@ -29,10 +29,10 @@ github.com/distribution/reference v0.6.0 h1:0IXCQ5g4/QMHHkarYzh5l+u8T3t73zM5Qvfr
 github.com/distribution/reference v0.6.0/go.mod h1:BbU0aIcezP1/5jX/8MP0YiH4SdvB5Y4f/wlDRiLyi3E=
 github.com/dustin/go-humanize v1.0.1 h1:GzkhY7T5VNhEkwH0PVJgjz+fX1rhBrR7pRT3mDkpeCY=
 github.com/dustin/go-humanize v1.0.1/go.mod h1:Mu1zIs6XwVuF/gI1OepvI0qD18qycQx+mFykh5fBlto=
-github.com/ectobase/ectobase v0.0.0-20261223035948-24e69daca517 h1:A6VgxqXKI7QXphiVKu9gV33DyMNFr8y2Um20UZs8m7Y=
-github.com/ectobase/ectobase v0.0.0-20261223035948-24e69daca517/go.mod h1:XbR7tzuh8voge4x7RrP0j1mBbm/T72cF3ZE52SHyZCA=
-github.com/ectobase/ectobase/eri v0.0.0-20261223035948-24e69daca517 h1:z/src9kDS4g9/M+I/E4tyW35XhOv/ybGWTs5eARZLOE=
-github.com/ectobase/ectobase/eri v0.0.0-20261223035948-24e69daca517/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
+github.com/ectobase/ectobase v0.0.0-20261223231204-3ab93be36966 h1:Z28BVNJf+I4Pc5E52vYCuGk1wn/j5TO1K6k94AhYSf4=
+github.com/ectobase/ectobase v0.0.0-20261223231204-3ab93be36966/go.mod h1:6varixCbgtbMWMwlAiY/XS9ZtZku3t3TVLbkYcrzVzA=
+github.com/ectobase/ectobase/eri v0.0.0-20261223231204-3ab93be36966 h1:i1ThhCG0c3xzDCBg99reU0V0ZlxPyI2JCrDS9pMvcP4=
+github.com/ectobase/ectobase/eri v0.0.0-20261223231204-3ab93be36966/go.mod h1:6oCETIgQvMn/8egurDtzNMvQJ04F5eRSn+SuhRA1G0c=
 github.com/emicklei/go-restful/v3 v3.13.0 h1:C4Bl2xDndpU6nJ4bc1jXd+uTmYPVUwkD6bFY/oTyCes=
 github.com/emicklei/go-restful/v3 v3.13.0/go.mod h1:6n3XBCmQQb25CM2LCACGz8ukIrRry+4bhvbpWn3mrbc=
 github.com/evanphx/json-patch v5.6.0+incompatible h1:jBYDEEiFBPxA0v50tFdvOzQQTCvpL6mnFh5mB2/l16U=
@@ -180,8 +180,8 @@ github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWD
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/tmc/grpc-websocket-proxy v0.0.0-20220101234140-673ab2c3ae75 h1:6fotK7otjonDflCTK0BCfls4SPy3NcCVb5dqqmbRknE=
 github.com/tmc/grpc-websocket-proxy v0.0.0-20220101234140-673ab2c3ae75/go.mod h1:KO6IkyS8Y3j8OdNO85qEYBsRPuteD+YciPomcXdrMnk=
-github.com/trevex/apiserver-kit v0.0.0-20261219010715-385d2031a3ac h1:BX6Q1Sb5isNAQOUy3IPkSngYysr6iBZWdTICnc4lQkk=
-github.com/trevex/apiserver-kit v0.0.0-20261219010715-385d2031a3ac/go.mod h1:cNqoiT18rHaXDPBeY55Y4Dcevmk8RSCNQEgIyo9MwjE=
+github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91 h1:BGdNYgd95F2djcMNOcM4ekJKTZxsALmNfdkzBRQ0F6U=
+github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91/go.mod h1:cNqoiT18rHaXDPBeY55Y4Dcevmk8RSCNQEgIyo9MwjE=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 github.com/xiang90/probing v0.0.0-20221125231312-a49e3df8f510 h1:S2dVYn90KE98chqDkyE9Z4N61UnQd+KOfgp5Iu53llk=

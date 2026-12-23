@@ -366,7 +366,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	// host, and the grant's binding to it.
 	host := runtimev1alpha1.HostReference{Name: "h1", UID: "h1-uid"}
 	report := &runtimev1alpha1.HostProviderStatus{
-		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(host.UID, runtimev1alpha1.ProviderVolumePool, vp.UID),
+		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(cellA.UID, host.UID, runtimev1alpha1.ProviderVolumePool, vp.UID),
 			Labels: map[string]string{storagev1alpha1.LabelVolumePool: pool, runtimev1alpha1.LabelCell: cellA.Name}},
 		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: host, Addresses: []string{"192.0.2.1"},
 			ProviderRef: runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderVolumePool, Name: pool, UID: vp.UID}},
