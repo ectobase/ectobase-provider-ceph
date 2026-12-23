@@ -278,8 +278,8 @@ a provider that dies anywhere goes on at the next call:
    recorded as issued, and only then answered.
 
 A host incarnation (UID) that a newer binding replaced by another of the
-same name is refused for every attachment of the volume from then on
-(`STALE_HOST_INCARNATION`).
+same name in the same cell is refused for every attachment of the volume from
+then on (`STALE_HOST_INCARNATION`).
 
 | Refusal | Meaning, and what to do |
 |---|---|
@@ -362,6 +362,9 @@ instance).
 | `--experimental-volume-writer-handoff` | off | advertise the writer handoff of a live migration (`eri.ectobase.dev/volume-writer-handoff`) on Ceph 20.2: experimental (*Live migration: the writer handoff*) |
 | `--runtime-endpoint` | `unix:///run/ectobase/ceph-volume-runtime.sock` | the in-process VolumeRuntime's socket, mode 0600 |
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |
+| `--cells-config` | none | file with the cells the provider serves directly (*Cells and delegation*) |
+| `--enable-delegation` | off | advertise delegation (`eri.ectobase.dev/delegation`): central may give a cell a range of a volume's epochs (*Cells and delegation*) |
+| `--fence-obligation-limit` | `1000` | how many fence obligations may be outstanding for one cell before it gets no new authority (*A cell's limit*) |
 
 The other core flags (`--kubeconfig`, `--pool-labels`, `--reachable-from`,
 `--resync-interval`, `--call-timeout`, `--leader-elect`,
@@ -372,6 +375,41 @@ the namespace the provider runs in. `--kubeconfig` (or the in-cluster
 config) must authenticate as the identity the VolumePool registers
 (*Provider identity*). Every VolumeClass whose provisioner equals `--provisioner` is
 served; class parameters are ignored.
+
+### Cells and delegation
+
+With `--cells-config` the provider serves the grants and Fences of the listed
+cells from each cell's own API, besides central's. It then starts, and goes on,
+while central is unreachable; it checks its registration there again every 30 s
+and logs what is wrong. Without cells it still ends when that check fails. Ceph
+must be reachable at the start in both cases.
+
+`--enable-delegation` is the one switch for delegation. Off, `Delegate` is
+`Unimplemented` and core delegates no volume of the pool. The rules of a
+delegation, whose call it is and up to which epoch, are judged on the volume's
+record in Ceph, under its lock, before the call has any effect.
+
+**Turning it off, or going back.** End every delegation first: central releases
+each base grant, or fences its whole range. A provider with the switch off
+still keeps the delegations on record, but core sends it no cell's call any
+more, so the cells can neither recover nor release. A version of the provider
+without delegation refuses every call for a volume that was ever delegated: its
+record has a format that version does not read. Never roll back while a
+delegation exists.
+
+**What a cell is told.** A cell's call gets the reason of a refusal, but not the
+text of a Ceph error or of an incident, which may name other cells' volumes and
+clients. That text is in the provider's log (`a cell's call failed`).
+
+**Several providers for one pool,** one per cell for instance, may run at once:
+they share the volumes' records and the cluster's fence record, and every
+decision is a conditional write there. All of them run as the pool's one
+registered identity (*Provider identity*; the chart's `serviceAccount` of a
+`volumePools` entry), as central accepts no other. Which process a call comes
+from therefore decides nothing: a cell's rights are its delegation, on the
+volume's record. Give each its own `--state-dir` (a start
+removes what it finds of interrupted imports in it), the same
+`--fence-record-pool`, `--storage-cidr` and `--fence-obligation-limit`.
 
 Requirements:
 - **qemu-img with rbd**, and util-linux **`prlimit`**: every `qemu-img` runs
@@ -709,7 +747,8 @@ the time (a partitioned client, which can come back with tickets that still
 work), and every other volume's kernel clients on that host. The provider
 defends itself against a wrong address list (a compromised or misconfigured
 computelet writes its own Host's addresses); it skips, with an error in its
-log (`not blocklisting a lost host's address`), and fences the rest:
+log (`not blocklisting a lost host's address`), and fences the rest (with
+`host_exclusion_required`, below, the Fence then fails):
 - a range wider than one address (`127.0.0.4/30` would cut off a healthy
   client at `127.0.0.6`): only a plain IP, or a `/32` or `/128`, is fenced;
 - an address outside every `--storage-cidr`, when set;
@@ -731,6 +770,34 @@ its obligations are released: the volumes staged there fail to map. Core's
 `--lost-host-quarantine` does not know this, and no longer needs to exceed
 any blocklist duration: before a lost host takes work again, verify it
 (*Releasing a fence*) and release its obligations.
+
+**A lost host whose exclusion nobody vouched for** (`host_exclusion_required`,
+which core sets for a lost host until an operator confirms its exclusion) needs
+more than the addresses that happen to be known. Fence answers
+`HOST_ADDRESSES_REQUIRED`, and core shows the Fence as `Failed`, unless every
+address that a credential of a fenced holder was ever good from is blocklisted
+until 2106 for this Fence. Everything else is done and durable by then: the
+epochs are fenced, a delegation it ends has ended, the known clients and the
+given addresses are blocklisted. Only the volume's next epoch waits. The message
+names what is missing:
+- an address that a credential was good from, and that the Fence did not name.
+  The provider does not blocklist it by itself, as a healthy host may have it by
+  now. An entry another fence already keeps on that address counts, and is then
+  owed for this one too;
+- an address of the Fence that the provider refused (the list above).
+
+Not asked for are holders that could never write (never authorized, read-only, or
+a migration target before its upgrade), the old writer of a finished writer
+handoff, which excluded it, and holders released before the Fence.
+
+The way out is one of these:
+- have core name the address, if the lost host still has it;
+- verify that the host cannot write (powered off, rebooted, disconnected), and
+  put the annotation `runtime.ectobase.dev/host-exclusion-confirmed` on the
+  Fence, with the evidence as its value. Core then repeats the Fence without the
+  requirement. An attachment that was bound to several addresses, one after the
+  other, is asked for all of them, also one that a healthy host has by now: do
+  not have that one fenced, use the annotation.
 
 **In production**, give every computelet core's `--storage-address` for each
 of its host's storage-network addresses: without it the computelet reports the
@@ -994,6 +1061,55 @@ the configuration database at most once a minute and logged at startup
 and when it changes (`blocklist expiry`, with `expire`,
 `ms_connection_idle_timeout`, `auth_service_ticket_ttl` and `floor`).
 
+### A cell's limit
+
+Every obligation of every cell is in the cluster's one fence record, and an
+entry on the OSD blocklist. Each change rewrites the record, each grant reads it,
+and every OSD map carries the entries, so a cell with very many slows down all.
+Each obligation therefore counts for a cell: the one whose attachment it
+excludes (`fence list`, column `CELL`).
+
+At `--fence-obligation-limit` outstanding obligations a cell gets no new
+authority and adds none itself. Refused, with `PROVIDER_NOT_READY` and a message
+that names the limit, are its new `Publish`, a `Delegate` for it, a newer host
+binding of a credential in use, and its own `Fence`; a `Fence` whose addresses
+would pass the limit is refused before it reaches it. What it has goes on, and
+so do repeated calls. Its hosts are not Ready, with reason
+`FenceObligationLimit`, in the reports the provider writes in the cell. Central's
+own assessment of a host names no cell, so it cannot show that.
+
+Whatever takes authority away never waits for the limit: every `Unpublish`, and
+central's `Fence`, `Unfence` and release of a base grant. A cell can pass its
+limit through these. Other cells are not affected, nor are Machines that are not
+delegated.
+
+The default is room for about three lost hosts with 100 volumes and two storage
+addresses each. Measured on the test cluster (one OSD, local), by the number of
+obligations in the record:
+
+| Obligations | Record | One change of it, under its lock | The check of a grant |
+|---|---|---|---|
+| 0 | 67 B | 3 ms | 3 ms |
+| 100 | 38 kB | 3 ms | 2 ms |
+| 1,000 | 366 kB | 22 ms | 7 ms |
+| 3,000 | 1.1 MB | 13 ms | 15 ms |
+| 10,000 | 3.7 MB | 45 ms | 49 ms |
+
+**The limit bounds the number, not the rate.** Each new obligation, also one more
+on an entry that is listed already, took 1 s at every size: the monitors commit
+the entry while the record's lock is held, so the whole Ceph cluster records
+about one per second. The Fences of a lost host with 100 volumes and two addresses
+thus take minutes, and meanwhile a new grant of any cell waits for its turn (14 s
+behind 25 new obligations), or fails after `--lock-timeout` and is tried again.
+Fences and grants stay correct; they are slow.
+
+Watch `ectobase_ceph_fence_obligations{cell="<UID>"}` against
+`ectobase_ceph_fence_obligation_limit`. The count covers the whole Ceph cluster,
+and every provider of it reports the same one. A Ready host's message has the
+number, too: the cell's own, or the cluster's in central. The way out is to
+release obligations on evidence (*Releasing a fence*), or to raise the limit
+once it is clear why there are so many.
+
 ### A lost fence record
 
 The provider writes the record before it claims its pool
@@ -1091,7 +1207,7 @@ ectobase-ceph-volumeprovider fence reestablish-record --ceph-keyring=... --ceph-
 ```
 
 `fence list` prints the record's seq (`as of N`), then every obligation of
-the cluster: id, pool, volume, holder, reason, `up_to`, since, its entry,
+the cluster: id, pool, volume, the UID of the cell it counts for, holder, reason, `up_to`, since, its entry,
 the entry's expiry as Ceph lists it, whether it is installed, the other
 obligations on the same entry, and its open incidents. `fence release`
 names obligations by id, and the seq it listed them at. **It is

@@ -132,7 +132,10 @@ plain IP, or a `/32` or `/128`; a wider range, an address outside
 interface) and any address of a monitor, mgr or OSD (`mon dump`, `mgr
 dump`, `osd dump`) are refused with a logged error, as is an address Ceph
 itself refuses (`EINVAL`), and the rest is fenced. In production, set
-core's `--storage-address` on every computelet.
+core's `--storage-address` on every computelet. A Fence that core marks
+`host_exclusion_required` (a lost host nobody vouched for) is refused with
+`HOST_ADDRESSES_REQUIRED` until every address a fenced credential was ever good
+from is blocklisted.
 **A Fence without addresses** (`Migration`, `Terminated`, `BindingChanged`,
 and `Manual` of a host not known to be lost) cuts off the
 fenced holders' sessions, watches and locks only: a client with none of
@@ -324,6 +327,8 @@ provider's cephx caps, host requirements, Fencing and egress.
 
 - No encryption, no QoS (QoS design: spec §7, client-side librbd
   `rbd_qos_*` settings), no snapshots or clones, no image cache across volumes.
+- Delegation to cells is off (`--enable-delegation`): when an attachment that
+  was released or fenced counts as retired is not settled yet.
 - The VolumePlugin needs root and the `rbd` module: krbd, unlike the earlier
   qemu-storage-daemon node, cannot run unprivileged.
 - A mapping that meets a dead owner's lock fails until the provider's
