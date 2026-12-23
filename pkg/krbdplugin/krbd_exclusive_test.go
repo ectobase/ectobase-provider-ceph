@@ -220,7 +220,7 @@ func TestKrbdExpandWhileMapped(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
 	})
-	pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active})
+	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestKrbdExpandWhileMapped(t *testing.T) {
 		t.Fatalf("ExpandVolume once unstaged: %v", err)
 	}
 	att2 := newID("att")
-	pub, err = vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active})
+	pub, err = eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}

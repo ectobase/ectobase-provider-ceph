@@ -109,7 +109,7 @@ func New(opts Options) (*Plugin, error) {
 		return nil, fmt.Errorf("listing the rbd mappings: %w", err)
 	}
 	for att, s := range n.stagings {
-		spec, err := specOf(s.req, att)
+		spec, err := specOf(s.req)
 		if err != nil {
 			return nil, fmt.Errorf("restoring staging %s: %w", att, err)
 		}
@@ -136,7 +136,7 @@ func New(opts Options) (*Plugin, error) {
 		}
 	}
 	for _, m := range ms {
-		if att, ok := strings.CutPrefix(m.User, "ecto-"); ok && n.stagings[att] == nil {
+		if att, ok := rbdconn.AttachmentOfUser(m.User); ok && n.stagings[att] == nil {
 			n.log.Warn("a mapping without a staging is left alone until its Unstage", "device", n.k.Device(m.ID), "user", m.User)
 		}
 	}
@@ -147,18 +147,17 @@ func New(opts Options) (*Plugin, error) {
 		return nil, fmt.Errorf("listing the held keys: %w", err)
 	}
 	for _, desc := range held {
-		user, ok := strings.CutPrefix(desc, n.heldKey(""))
+		att, ok := strings.CutPrefix(desc, n.heldKey(""))
 		if !ok {
 			continue // another agent's (another state directory)
 		}
-		att, _ := strings.CutPrefix(user, "ecto-")
 		if s := n.stagings[att]; s != nil && s.target != nil && !s.target.Promoted {
 			continue
 		}
 		if err := n.k.DropKey(desc); err != nil {
 			return nil, err
 		}
-		n.log.Info("dropped a held key without a target staging", "user", user)
+		n.log.Info("dropped a held key without a target staging", "attachment", att)
 	}
 	return n, nil
 }
@@ -179,12 +178,12 @@ func (n *Plugin) identity() *identity.Server {
 
 // specOf is the mapping a stored staging request (without its key) asks
 // for: the key is not needed to find a mapping.
-func specOf(req *volumepluginv1alpha1.StageRequest, att string) (mapSpec, error) {
+func specOf(req *volumepluginv1alpha1.StageRequest) (mapSpec, error) {
 	conn, err := rbdconn.ParseWithoutKey(req.GetConnection())
 	if err != nil {
 		return mapSpec{}, err
 	}
-	return mapSpec{Conn: conn, User: rbdconn.User(att), ReadOnly: req.GetReadOnly()}, nil
+	return mapSpec{Conn: conn, User: conn.User, ReadOnly: req.GetReadOnly()}, nil
 }
 
 // find returns the mapping of spec's image by spec's user.
@@ -197,14 +196,21 @@ func find(ms []mapping, spec mapSpec) (mapping, bool) {
 	return mapping{}, false
 }
 
-// findUser returns attachment att's mapping, of whatever image.
+// ofAttachment reports whether m is by a user of attachment att: every
+// credential the attachment got has its own (rbdconn.User).
+func (m mapping) ofAttachment(att string) bool {
+	a, ok := rbdconn.AttachmentOfUser(m.User)
+	return ok && a == att
+}
+
+// findUser returns attachment att's mapping, of whatever image and user.
 func (n *Plugin) findUser(att string) (mapping, bool, error) {
 	ms, err := n.k.Mappings()
 	if err != nil {
 		return mapping{}, false, err
 	}
 	for _, m := range ms {
-		if m.User == rbdconn.User(att) {
+		if m.ofAttachment(att) {
 			return m, true, nil
 		}
 	}
@@ -323,10 +329,13 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "staging %s: %v", att, err)
 	}
+	if a, ok := rbdconn.AttachmentOfUser(conn.User); !ok || a != att {
+		return nil, status.Errorf(codes.InvalidArgument, "staging %s: the connection's credential is not the attachment's", att)
+	}
 	if _, err := monAddrs(conn.MonHost); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "staging %s: %v", att, err)
 	}
-	spec := mapSpec{Conn: conn, User: rbdconn.User(att), ReadOnly: req.GetReadOnly()}
+	spec := mapSpec{Conn: conn, User: conn.User, ReadOnly: req.GetReadOnly()}
 
 	defer n.lockAttachment(att, vol)()
 	n.mu.Lock()
@@ -360,7 +369,7 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 			}
 		})
 	}
-	if stored != nil && !grant.Same(stored.req, bare) {
+	if stored != nil && !sameStaging(stored.req, bare) {
 		return nil, eristatus.Conflict("attachment %s is already staged with different content", att)
 	}
 	// A read-write migration target, staged or promoted, whatever the mode
@@ -371,10 +380,11 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 
 	if stored != nil {
 		if digest != stored.keySHA256 {
-			// The same staging with another key: the backend re-issued it
-			// (a re-Publish after Fence and Unfence makes a new user). A
-			// kernel client's key cannot change: a mapping not in use is
-			// made again with the new key; one in use keeps its key.
+			// The same staging with another credential: the backend revoked
+			// the one it had and issued a new one (a newer host binding, or
+			// the same after a Fence and Unfence or an incident). A kernel
+			// client's user and key cannot change: a mapping not in use is
+			// made again with the new ones; one in use keeps its own.
 			if m, ok, err := n.findUser(att); err != nil {
 				return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 			} else if ok {
@@ -384,7 +394,7 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 					return nil, status.Errorf(codes.Unavailable, "staging %s: unmapping for the re-issued key: %v", att, err)
 				}
 			}
-			if err := n.update(func() { stored.keySHA256, stored.pending = digest, true }); err != nil {
+			if err := n.update(func() { stored.req, stored.keySHA256, stored.pending = bare, digest, true }); err != nil {
 				return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 			}
 			n.log.Info("mapping again with a re-issued key", "attachment", att)
@@ -594,23 +604,35 @@ func (n *Plugin) persist() error {
 	return saveState(n.opts.StateDir, st)
 }
 
-// withoutKey returns a copy of req without the connection's credential,
-// and the credential's hex SHA-256.
+// sameStaging reports whether two stagings of an attachment ask for the
+// same, whatever credential they carry: the backend may issue another.
+func sameStaging(a, b *volumepluginv1alpha1.StageRequest) bool {
+	a, b = proto.CloneOf(a), proto.CloneOf(b)
+	for _, r := range []*volumepluginv1alpha1.StageRequest{a, b} {
+		if r.GetConnection() != nil {
+			r.Connection.Credential = nil
+		}
+	}
+	return grant.Same(a, b)
+}
+
+// withoutKey returns a copy of req whose connection's credential has only
+// its user's name, and the whole credential's hex SHA-256.
 func withoutKey(req *volumepluginv1alpha1.StageRequest) (*volumepluginv1alpha1.StageRequest, string) {
 	bare := proto.CloneOf(req)
 	sum := sha256.Sum256(bare.GetConnection().GetCredential())
 	if bare.GetConnection() != nil {
-		bare.Connection.Credential = nil
+		bare.Connection.Credential = rbdconn.WithoutKey(bare.GetConnection().GetCredential())
 	}
 	return bare, hex.EncodeToString(sum[:])
 }
 
-// heldKey is the description of user's held key (keyring.go): scoped by
-// the state directory, so agents of separate state directories on one
-// kernel (the tests' hosts) keep apart.
-func (n *Plugin) heldKey(user string) string {
+// heldKey is the description of attachment att's held key (keyring.go):
+// scoped by the state directory, so agents of separate state directories on
+// one kernel (the tests' hosts) keep apart.
+func (n *Plugin) heldKey(att string) string {
 	sum := sha256.Sum256([]byte(n.opts.StateDir))
-	return heldKeyPrefix + hex.EncodeToString(sum[:4]) + ":" + user
+	return heldKeyPrefix + hex.EncodeToString(sum[:4]) + ":" + att
 }
 
 // Retirement is the evidence an Unstage recorded of a staging's

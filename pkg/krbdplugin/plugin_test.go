@@ -59,7 +59,7 @@ func fakeKey() string {
 
 // fakeReq is a Stage request on a fake cluster.
 func fakeReq(vol, att string, epoch int64, mode corev1alpha1.GrantMode) *volumepluginv1alpha1.StageRequest {
-	conn := rbdconn.Connection{Pool: "rbd", Namespace: vol, Image: "disk", MonHost: "[v2:192.0.2.1:3300,v1:192.0.2.1:6789]", FSID: "f5c7a5d6-1a7e-4b52-9a4e-2f1d7a9b0c11", Key: fakeKey()}
+	conn := rbdconn.Connection{Pool: "rbd", Namespace: vol, Image: "disk", MonHost: "[v2:192.0.2.1:3300,v1:192.0.2.1:6789]", FSID: "f5c7a5d6-1a7e-4b52-9a4e-2f1d7a9b0c11", User: rbdconn.User(att, 1), Key: fakeKey()}
 	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto()}
 }
 
@@ -88,7 +88,7 @@ func TestStageMapsOnceAndAgain(t *testing.T) {
 		t.Fatalf("a repeated Stage: %s then %s, %d maps", device(t, first), device(t, again), k.mapCalls)
 	}
 	s, _ := k.spec(0)
-	if s.User != "ecto-"+req.GetAttachmentId() || s.ReadOnly || s.Conn.Namespace != req.GetVolumeId() {
+	if s.User != rbdconn.User(req.GetAttachmentId(), 1) || s.ReadOnly || s.Conn.Namespace != req.GetVolumeId() {
 		t.Fatalf("mapped %s as %s, read-only %v", s.Conn.Handle(), s.User, s.ReadOnly)
 	}
 	if fi, err := os.Stat(device(t, first)); err != nil || fi.Mode().Perm() != 0o600 {
@@ -196,7 +196,7 @@ func TestCrashBetweenMapAndRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
-	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId())}); err != nil {
+	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId(), 1)}); err != nil {
 		t.Fatal(err)
 	}
 	n2 := fakePlugin(t, dir, k)
@@ -219,7 +219,7 @@ func TestReissuedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
-	conn.Key = fakeKey()
+	conn.User, conn.Key = rbdconn.User(req.GetAttachmentId(), 2), fakeKey()
 	reissued := fakeReq(req.GetVolumeId(), req.GetAttachmentId(), 1, active)
 	reissued.Connection = conn.Proto()
 
@@ -240,8 +240,23 @@ func TestReissuedKey(t *testing.T) {
 	if _, ok := k.spec(0); ok || k.count() != 1 {
 		t.Fatal("the old mapping stayed")
 	}
-	if s, _ := k.spec(1); s.Conn.Key != conn.Key || device(t, resp) != k.Device(1) {
+	if s, _ := k.spec(1); s.User != conn.User || s.Conn.Key != conn.Key || device(t, resp) != k.Device(1) {
 		t.Fatalf("the new mapping: %s, the new key %v, %s", s.Conn.Handle(), s.Conn.Key == conn.Key, device(t, resp))
+	}
+}
+
+// TestStageChecksTheCredentialsUser: a credential of another attachment's
+// user is refused: the mapping would never be found as the attachment's.
+func TestStageChecksTheCredentialsUser(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakePlugin(t, t.TempDir(), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	req.Connection = fakeReq(req.GetVolumeId(), newID("att"), 1, active).GetConnection()
+	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("Stage with another attachment's credential: %v, want InvalidArgument", err)
+	}
+	if k.count() != 0 {
+		t.Fatal("it mapped")
 	}
 }
 
@@ -271,7 +286,7 @@ func TestUnstage(t *testing.T) {
 	}
 	// A mapping of a lost state's attachment is unmapped all the same.
 	lost := newID("att")
-	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1"}, User: rbdconn.User(lost)}); err != nil {
+	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1"}, User: rbdconn.User(lost, 1)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: lost, VolumeId: "v", Epoch: 1}); err != nil || k.count() != 0 {
@@ -309,7 +324,7 @@ func pendingWithMapping(t *testing.T, n *Plugin, k *fakeKernel, req *volumeplugi
 		t.Fatal(err)
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
-	id, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId()), ReadOnly: readOnly})
+	id, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId(), 1), ReadOnly: readOnly})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +382,7 @@ func TestMappingWithoutRecordIsRemapped(t *testing.T) {
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	conn, _ := rbdconn.Parse(req.GetConnection())
 	conn.Key = fakeKey()
-	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId())}); err != nil {
+	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId(), 1)}); err != nil {
 		t.Fatal(err)
 	}
 	k.setOpen(0, true)
@@ -401,7 +416,7 @@ func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	conn, _ := rbdconn.Parse(req.GetConnection())
 	conn.Key = fakeKey()
-	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId())}); err != nil {
+	if _, err := k.Map(t.Context(), mapSpec{Conn: conn, User: rbdconn.User(req.GetAttachmentId(), 1)}); err != nil {
 		t.Fatal(err)
 	}
 	k.unmapCrash = true

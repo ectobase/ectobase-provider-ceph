@@ -87,11 +87,11 @@ func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.Gran
 	c := cephtest.Shared(t)
 	var key string
 	if readOnly {
-		key = c.NewReadOnlyUser(t, rbdconn.User(att), vol)
+		key = c.NewReadOnlyUser(t, rbdconn.User(att, 1), vol)
 	} else {
-		key = c.NewUser(t, rbdconn.User(att), vol)
+		key = c.NewUser(t, rbdconn.User(att, 1), vol)
 	}
-	conn := rbdconn.Connection{Pool: c.Pool, Namespace: vol, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, Key: key}
+	conn := rbdconn.Connection{Pool: c.Pool, Namespace: vol, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(att, 1), Key: key}
 	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto(), ReadOnly: readOnly}
 }
 
@@ -262,7 +262,7 @@ func TestKrbdReadOnly(t *testing.T) {
 	rw := stageReq(t, newVolume(t, nil), newID("att"), 1, active, false)
 	c := cephtest.Shared(t)
 	conn, _ := rbdconn.Parse(rw.GetConnection())
-	conn.Key = c.NewReadOnlyUser(t, rbdconn.User(rw.GetAttachmentId())+"x", rw.GetVolumeId())
+	conn.Key = c.NewReadOnlyUser(t, rbdconn.User(rw.GetAttachmentId(), 1)+"x", rw.GetVolumeId())
 	rw.Connection = conn.Proto()
 	if _, err := n.Stage(t.Context(), rw); status.Code(err) != codes.Unavailable {
 		t.Fatalf("a read-write staging with a wrong key: %v, want Unavailable", err)
@@ -318,7 +318,7 @@ func TestKrbdRestartReadopts(t *testing.T) {
 	ms, _ := n2.k.Mappings()
 	count := 0
 	for _, m := range ms {
-		if m.User == rbdconn.User(req.GetAttachmentId()) {
+		if m.User == rbdconn.User(req.GetAttachmentId(), 1) {
 			count++
 		}
 	}
@@ -406,7 +406,7 @@ func TestKrbdFenceCutsOffTheClient(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
 	})
-	pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active})
+	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,8 +443,8 @@ func TestConformance(t *testing.T) {
 			if _, loaded := made.LoadOrStore(volumeID, true); !loaded {
 				c.NewVolume(t, volumeID, 16<<20)
 			}
-			key := c.NewUser(t, rbdconn.User(attachmentID), volumeID)
-			return rbdconn.Connection{Pool: c.Pool, Namespace: volumeID, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, Key: key}.Proto()
+			key := c.NewUser(t, rbdconn.User(attachmentID, 1), volumeID)
+			return rbdconn.Connection{Pool: c.Pool, Namespace: volumeID, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(attachmentID, 1), Key: key}.Proto()
 		},
 	})
 }
@@ -489,7 +489,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	if _, err := vr.CreateVolume(ctx, &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: vol, SizeBytes: 16 << 20}); err != nil {
 		t.Fatal(err)
 	}
-	pub, err := vr.Publish(ctx, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active})
+	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -567,6 +567,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 		t.Fatal(err)
 	}
 	defer rt2.Close()
+	vr2 := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt2.Register))
 	if until, ok := listed(t)[addr]; !ok || until.Unix() != math.MaxUint32 {
 		t.Fatalf("the client's entry %s after the restart: until %v (%v), want 2106-02-07T06:28:15Z", addr, until, ok)
 	}
@@ -579,14 +580,14 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	werr, returned := tryWrite(pattern(5), 4<<20)
 	t.Logf("the kernel client's write while its entry was removed: returned %v, %v (landed: %v)", returned, werr, bytes.Equal(readImage(t, vol, 4<<20), pattern(5)))
 	// A new writer is refused (non-transient) while the fenced client's
-	// entry is not listed until 2106: the Publish checks the blocklist
+	// entry is not listed until 2106: its AuthorizeHost checks the blocklist
 	// itself, and finds the incident before the audit does. It stays
 	// refused while the incident is open.
 	next := newID("att")
 	nextReq := &volumeruntimev1alpha1.PublishRequest{AttachmentId: next, VolumeId: vol, Epoch: 2, Mode: active}
 	for _, when := range []string{"while the entry is removed", "while the incident is open"} {
-		if _, err := rt2.Publish(ctx, nextReq); eristatus.Reason(err) != eristatus.ReasonUnsupported {
-			t.Fatalf("a new writer's Publish %s: %v, want it refused (UNSUPPORTED)", when, err)
+		if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); eristatus.Reason(err) != eristatus.ReasonIntegrityIncident {
+			t.Fatalf("a new writer's authorization %s: %v, want it refused (INTEGRITY_INCIDENT)", when, err)
 		}
 	}
 	select {
@@ -620,8 +621,8 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	}
 	// The fence acknowledgement restores the exclusion, not the volume's
 	// data: the volume stays refused new access until it is resolved.
-	if _, err := rt2.Publish(ctx, nextReq); eristatus.Reason(err) != eristatus.ReasonUnsupported || !strings.Contains(err.Error(), rbdruntime.ReasonVolumeIntegrityUnresolved) {
-		t.Fatalf("a new writer's Publish after the fence acknowledgement: %v, want it refused (%s)", err, rbdruntime.ReasonVolumeIntegrityUnresolved)
+	if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); eristatus.Reason(err) != eristatus.ReasonIntegrityIncident || !strings.Contains(err.Error(), rbdruntime.ReasonVolumeIntegrityUnresolved) {
+		t.Fatalf("a new writer's authorization after the fence acknowledgement: %v, want it refused (%s)", err, rbdruntime.ReasonVolumeIntegrityUnresolved)
 	}
 	vi, err := rt2.VolumeIntegrity(ctx, vol)
 	if err != nil || vi.Healthy || len(vi.Incidents) == 0 {
@@ -632,8 +633,8 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := rt2.Publish(ctx, nextReq); err != nil {
-		t.Fatalf("the new writer's Publish after the acknowledgement and the volume's resolution: %v", err)
+	if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); err != nil {
+		t.Fatalf("the new writer's authorization after the acknowledgement and the volume's resolution: %v", err)
 	}
 	if _, err := rt2.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: next, VolumeId: vol}); err != nil {
 		t.Fatal(err)

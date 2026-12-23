@@ -54,6 +54,9 @@ type targetState struct {
 	// attachment.
 	Name string `json:"name"`
 	UUID string `json:"uuid"`
+	// ReadUser is the cephx user of the read-only mapping: a credential
+	// issued since is only held, for the Promote.
+	ReadUser string `json:"readUser,omitempty"`
 	// Sectors is the table's length.
 	Sectors uint64 `json:"sectors"`
 	// Promoted: the table is over the read-write mapping, and the
@@ -127,8 +130,6 @@ func (n *Plugin) targetResponse(t *targetState) *volumepluginv1alpha1.StageRespo
 // recorded pending first; a failure removes what it made and forgets the
 // staging (forget).
 func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Connection, stored *staging, bare *volumepluginv1alpha1.StageRequest, digest string, forget func() error) (*volumepluginv1alpha1.StageResponse, error) {
-	user := rbdconn.User(att)
-	ro := mapSpec{Conn: conn, User: user, ReadOnly: true}
 	if stored != nil {
 		t := stored.target
 		if t == nil {
@@ -141,15 +142,15 @@ func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Conne
 			return n.targetResponse(t), nil
 		}
 		if digest != stored.keySHA256 {
-			// A re-issued key: the read-only mapping keeps the key it has;
-			// the Promote maps with the new one.
+			// A re-issued credential: the read-only mapping keeps the user
+			// and key it has; the Promote maps with the new ones.
 			n.log.Info("holding a re-issued key for the target's Promote", "attachment", att)
 		}
-		if err := n.ensureTarget(ctx, stored, ro, conn.Key); err != nil {
+		if err := n.ensureTarget(ctx, stored, conn); err != nil {
 			return nil, targetErr(att, err)
 		}
 		if digest != stored.keySHA256 {
-			if err := n.update(func() { stored.keySHA256 = digest }); err != nil {
+			if err := n.update(func() { stored.req, stored.keySHA256 = bare, digest }); err != nil {
 				return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 			}
 		}
@@ -169,7 +170,7 @@ func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Conne
 		_ = forget()
 		return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 	}
-	if err := n.ensureTarget(ctx, s, ro, conn.Key); err != nil {
+	if err := n.ensureTarget(ctx, s, conn); err != nil {
 		if _, rerr := n.retire(att, &conn, t); rerr != nil {
 			n.log.Warn("removing a failed target staging; the staging stays pending", "attachment", att, "error", rerr)
 			return nil, targetErr(att, err)
@@ -183,19 +184,28 @@ func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Conne
 	return n.targetResponse(t), nil
 }
 
-// ensureTarget makes what a target staging s needs and is missing: the key
-// held, the read-only mapping ro, the dm device with a live linear table
-// over it, its node. What exists is checked, never replaced.
-func (n *Plugin) ensureTarget(ctx context.Context, s *staging, ro mapSpec, key string) error {
+// ensureTarget makes what a target staging s needs and is missing: conn's
+// key held, the read-only mapping, the dm device with a live linear table
+// over it, its node. What exists is checked, never replaced: the read-only
+// mapping may be by an earlier user of the attachment.
+func (n *Plugin) ensureTarget(ctx context.Context, s *staging, conn rbdconn.Connection) error {
 	t := s.target
-	if err := n.k.HoldKey(n.heldKey(ro.User), key); err != nil {
+	if err := n.k.HoldKey(n.heldKey(s.req.GetAttachmentId()), conn.Key); err != nil {
 		return err
 	}
 	ms, err := n.k.Mappings()
 	if err != nil {
 		return err
 	}
+	ro, err := n.spec(s, true)
+	if err != nil {
+		return err
+	}
 	m, ok := find(ms, ro)
+	if !ok {
+		ro = mapSpec{Conn: conn, User: conn.User, ReadOnly: true}
+		m, ok = find(ms, ro)
+	}
 	if !ok {
 		id, err := n.k.Map(ctx, ro)
 		if err != nil {
@@ -243,10 +253,10 @@ func (n *Plugin) ensureTarget(ctx context.Context, s *staging, ro mapSpec, key s
 	if err := n.share(n.dm.Path(t.Name)); err != nil {
 		return err
 	}
-	if !s.pending && t.Sectors == want.Length && s.device == m.ID {
+	if !s.pending && t.Sectors == want.Length && s.device == m.ID && t.ReadUser == ro.User {
 		return nil
 	}
-	return n.update(func() { s.pending, s.device, t.Sectors = false, m.ID, want.Length })
+	return n.update(func() { s.pending, s.device, t.Sectors, t.ReadUser = false, m.ID, want.Length, ro.User })
 }
 
 // checkPromoted verifies a promoted target staging: its dm device's live
@@ -273,16 +283,18 @@ func (n *Plugin) checkPromoted(s *staging) error {
 	return nil
 }
 
-// spec is the mapping of staging s, read-only or read-write, without its
-// key; read-write uses the held key.
+// spec is the mapping of target staging s, read-only or read-write, without
+// its key; read-write uses the newest credential's user and the held key.
 func (n *Plugin) spec(s *staging, readOnly bool) (mapSpec, error) {
 	conn, err := rbdconn.ParseWithoutKey(s.req.GetConnection())
 	if err != nil {
 		return mapSpec{}, err
 	}
-	spec := mapSpec{Conn: conn, User: rbdconn.User(s.req.GetAttachmentId()), ReadOnly: readOnly}
+	spec := mapSpec{Conn: conn, User: conn.User, ReadOnly: readOnly}
 	if !readOnly {
-		spec.HeldKey = n.heldKey(spec.User)
+		spec.HeldKey = n.heldKey(s.req.GetAttachmentId())
+	} else if s.target.ReadUser != "" {
+		spec.User = s.target.ReadUser
 	}
 	return spec, nil
 }
@@ -493,7 +505,7 @@ func (n *Plugin) verifyLive(t *targetState, want dmTarget) error {
 }
 
 // retire removes the dm device t (when t is set and it exists) and every
-// mapping of attachment att's user of conn's image (any image, conn nil:
+// mapping of attachment att's users of conn's image (any image, conn nil:
 // a lost state's), and drops its held
 // key: the dm device gets an error table first, so whatever has it open
 // gets errors and its mappings are let go; then the mappings are unmapped,
@@ -501,7 +513,6 @@ func (n *Plugin) verifyLive(t *targetState, want dmTarget) error {
 // client addresses of the mappings it unmapped: the evidence that those
 // clients write no more.
 func (n *Plugin) retire(att string, conn *rbdconn.Connection, t *targetState) ([]string, error) {
-	user := rbdconn.User(att)
 	var info dmInfo
 	if t != nil {
 		var err error
@@ -550,10 +561,10 @@ func (n *Plugin) retire(att string, conn *rbdconn.Connection, t *targetState) ([
 	}
 	var unmapped []string
 	for _, m := range ms {
-		if m.User != user {
+		if !m.ofAttachment(att) {
 			continue
 		}
-		// The attachment's user is the attachment's alone: its mapping of
+		// The attachment's users are the attachment's alone: its mapping of
 		// another image is a lost state's, and goes too.
 		if conn != nil && (m.Pool != conn.Pool || m.Namespace != conn.Namespace || m.Image != conn.Image) {
 			n.log.Warn("unmapping a mapping of the attachment's user of another image", "attachment", att, "device", n.k.Device(m.ID), "maps", m.Pool+"/"+m.Namespace+"/"+m.Image)
@@ -572,7 +583,7 @@ func (n *Plugin) retire(att string, conn *rbdconn.Connection, t *targetState) ([
 			return unmapped, err
 		}
 	}
-	if err := n.k.DropKey(n.heldKey(user)); err != nil {
+	if err := n.k.DropKey(n.heldKey(att)); err != nil {
 		return unmapped, err
 	}
 	return unmapped, nil

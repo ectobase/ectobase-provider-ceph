@@ -36,7 +36,7 @@ func newTargetFixture(t *testing.T) *targetFixture {
 	f := &targetFixture{k: k, dir: t.TempDir()}
 	f.n = fakePlugin(t, f.dir, k)
 	f.req = fakeReq(newID("vol"), newID("att"), 2, target)
-	k.readOnlyCaps[rbdconn.User(f.req.GetAttachmentId())] = true
+	k.readOnlyCaps[rbdconn.User(f.req.GetAttachmentId(), 1)] = true
 	return f
 }
 
@@ -66,7 +66,7 @@ func (f *targetFixture) promote(t *testing.T) error {
 
 // grant is the backend's Promote, as the kernel sees it: the user may
 // write.
-func (f *targetFixture) grant() { delete(f.k.readOnlyCaps, rbdconn.User(f.att())) }
+func (f *targetFixture) grant() { delete(f.k.readOnlyCaps, rbdconn.User(f.att(), 1)) }
 
 // mappings returns the user's mappings: read-only ones, read-write ones.
 func (f *targetFixture) mappings(t *testing.T) (ro, rw []mapping) {
@@ -76,7 +76,7 @@ func (f *targetFixture) mappings(t *testing.T) (ro, rw []mapping) {
 		t.Fatal(err)
 	}
 	for _, m := range ms {
-		if m.User != rbdconn.User(f.att()) {
+		if m.User != rbdconn.User(f.att(), 1) {
 			continue
 		}
 		if m.ReadOnly {
@@ -378,8 +378,8 @@ func TestUnstagePlainRecordsEvidence(t *testing.T) {
 func TestRestartDropsStrayHeldKeys(t *testing.T) {
 	f := newTargetFixture(t)
 	f.stage(t)
-	stray := f.n.heldKey("ecto-gone")
-	foreign := heldKeyPrefix + "00000000:ecto-other"
+	stray := f.n.heldKey("gone")
+	foreign := heldKeyPrefix + "00000000:other"
 	for _, d := range []string{stray, foreign} {
 		if err := f.k.HoldKey(d, fakeKey()); err != nil {
 			t.Fatal(err)
@@ -387,7 +387,7 @@ func TestRestartDropsStrayHeldKeys(t *testing.T) {
 	}
 	f.restart(t)
 	held, _ := f.k.HeldKeys()
-	if !slices.Equal(held, slices.Sorted(slices.Values([]string{foreign, f.n.heldKey(rbdconn.User(f.att()))}))) {
+	if !slices.Equal(held, slices.Sorted(slices.Values([]string{foreign, f.n.heldKey(f.att())}))) {
 		t.Fatalf("held keys after the restart: %v", held)
 	}
 }
@@ -408,5 +408,44 @@ func TestPromoteTargetStaleIsRefusedFirst(t *testing.T) {
 	}
 	if f.k.mapCalls != calls {
 		t.Fatal("the stale Promote mapped")
+	}
+}
+
+// TestPromoteTargetWithAReissuedCredential: a credential issued anew for a
+// staged target (another cephx user) leaves the read-only mapping and its
+// device as they are; the Promote maps read-write as the new user, also
+// from a restarted agent, and Unstage removes every mapping.
+func TestPromoteTargetWithAReissuedCredential(t *testing.T) {
+	f := newTargetFixture(t)
+	dev := f.stage(t)
+	conn, err := rbdconn.Parse(f.req.GetConnection())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.User, conn.Key = rbdconn.User(f.att(), 2), fakeKey()
+	f.k.readOnlyCaps[conn.User] = true
+	f.req.Connection = conn.Proto()
+	if again := f.stage(t); again != dev {
+		t.Fatalf("the device moved: %s, was %s", again, dev)
+	}
+	ms, _ := f.k.Mappings()
+	if len(ms) != 1 || ms[0].User != rbdconn.User(f.att(), 1) {
+		t.Fatalf("mappings %+v, want the first user's read-only one", ms)
+	}
+	f.restart(t)
+	delete(f.k.readOnlyCaps, conn.User)
+	if err := f.promote(t); err != nil {
+		t.Fatalf("Promote: %v", err)
+	}
+	ms, _ = f.k.Mappings()
+	if len(ms) != 1 || ms[0].User != conn.User || ms[0].ReadOnly {
+		t.Fatalf("mappings after the Promote %+v, want the new user's read-write one", ms)
+	}
+	f.liveOver(t, ms[0])
+	if _, err := f.n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if ms, _ = f.k.Mappings(); len(ms) != 0 {
+		t.Fatalf("mappings after the Unstage: %+v", ms)
 	}
 }

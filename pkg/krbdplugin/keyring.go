@@ -43,8 +43,8 @@ func keyRefused(err error, typ, secretLen int) error {
 	}
 	return fmt.Errorf("%w (key type %s, a %d-byte secret): the kernel's libceph is likely too old for aes256k keys, "+
 		"which it supports from Linux 7.0 and 6.18.66 on; for older kernels set the volumeprovider's --attachment-key-type=aes "+
-		"(the monitors must allow aes: auth_allowed_ciphers); an attachment published before the flag keeps its aes256k key "+
-		"until its user is recreated (ceph auth rm client.<user>; the next Publish makes it anew): %w",
+		"(the monitors must allow aes: auth_allowed_ciphers); an attachment authorized before the flag keeps its aes256k key "+
+		"until its user is deleted (ceph auth rm client.<user>; the next AuthorizeHost issues a new one): %w",
 		errKeyUnsupported, rbdconn.KeyTypeName(typ), secretLen, err)
 }
 
@@ -91,7 +91,7 @@ func withKey(log *slog.Logger, keyType, desc string, secret []byte, ttl time.Dur
 // credential, and the agent writes none to disk; so Stage holds the
 // target's key in the kernel, in root's user keyring (@u), until the
 // Promote, the Unstage or a reboot, under
-// heldKeyPrefix+<the plugin's scope>:<user> (Plugin.heldKey). A ceph
+// heldKeyPrefix+<the plugin's scope>:<attachment> (Plugin.heldKey). A ceph
 // key cannot be read back (its key type has no read), only used: by a
 // mapping that names it. @u outlives the agent, so a restarted agent
 // still promotes. A held key is reached as its possessor through @u (a
