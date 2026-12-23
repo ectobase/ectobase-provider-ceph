@@ -7,7 +7,7 @@
 # of a close after a write); this rule gives the same group and mode on
 # every add and change event of an ectobase mapping, should a rule of
 # the distribution reset them. It matches the mapping's config_info,
-# which names the attachment's cephx user (client.ecto-<attachment>) and
+# which names the attachment's cephx user (client.ecto-<attachment>.<serial>) and
 # never holds a key. Set GROUP to the --device-group; install it in
 # /etc/udev/rules.d and run `udevadm control --reload`. Only with
 # --device-group: without it the agent keeps the devices root's, 0600,

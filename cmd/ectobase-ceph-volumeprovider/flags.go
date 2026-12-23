@@ -62,6 +62,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs.DurationVar(&c.options.CallTimeout, "call-timeout", volumeprovider.DefaultCallTimeout, "How long one ERI call may take.")
 	fs.BoolVar(&leaderElect, "leader-elect", true, "Enable leader election in central, so one volumeprovider per pool is active.")
 	fs.StringVar(&c.options.LeaderElectionNamespace, "leader-election-namespace", runtimev1alpha1.ProviderNamespace, "Namespace of the leader-election Lease in central: the providers' namespace, which the provider runs in.")
+	fs.StringVar(&c.options.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Namespace of the provider Lease in central (volume-pool.<pool>), which the provider renews while it assesses the hosts.")
 	fs.StringVar(&c.options.MetricsBindAddress, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
 
 	// The Ceph backend.

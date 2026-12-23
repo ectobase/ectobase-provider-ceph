@@ -13,7 +13,7 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 )
 
-const defaultEndpoint = "unix:///run/ectobase/ceph-volume-plugin.sock"
+const defaultEndpoint = "unix:///run/ectobase/plugins/ceph-volume-plugin.sock"
 
 type config struct {
 	endpoint string

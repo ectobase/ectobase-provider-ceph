@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -15,11 +16,12 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/klog/v2"
@@ -65,10 +67,14 @@ func (h refusals) WithGroup(name string) slog.Handler {
 	return refusals{Handler: h.Handler.WithGroup(name), n: h.n}
 }
 
-// applyChartRBAC creates the chart's volumeprovider ServiceAccount (in the
-// providers' namespace) and the roles and bindings it renders for it, and
-// returns the ServiceAccount: its user and its identity.
-func applyChartRBAC(t *testing.T, c client.Client) (string, storagev1alpha1.ProviderIdentityReference) {
+// rbacPool is the VolumePool of TestRunWithTheChartsRBAC.
+const rbacPool = "pool-rbac"
+
+// applyChartRBAC creates every ServiceAccount, role and binding the chart
+// renders for a pool, and core's ClusterRole for volume providers, which it
+// binds. It returns the ServiceAccounts: the provider's (its identity) and
+// the registering Job's.
+func applyChartRBAC(t *testing.T, c client.Client) (provider, register *corev1.ServiceAccount) {
 	t.Helper()
 	ctx := t.Context()
 	for _, name := range []string{charttest.Namespace, runtimev1alpha1.ProviderNamespace} {
@@ -77,36 +83,40 @@ func applyChartRBAC(t *testing.T, c client.Client) (string, storagev1alpha1.Prov
 			t.Fatal(err)
 		}
 	}
-	objs := charttest.Render(t, chart, "--set-json",
-		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p","provisioner":"x","capacity":"1Gi","ceph-pool":"rbd"}}]`)
-	var sa string
-	var id storagev1alpha1.ProviderIdentityReference
+	core, err := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{.Dir}}", "github.com/ectobase/ectobase").Output()
+	if err != nil {
+		t.Fatalf("finding core's module: %v", err)
+	}
+	coreChart := filepath.Join(strings.TrimSpace(string(core)), "deploy", "helm", "ectobase")
+	objs := append(charttest.Render(t, chart, "--set-json",
+		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"`+rbacPool+`","provisioner":"x","capacity":"1Gi","ceph-pool":"rbd"}}]`),
+		charttest.Find(t, charttest.Render(t, coreChart, "--set", "mode=central"), "ClusterRole", "ectobase-volume-provider"))
 	for _, o := range objs {
 		switch o.GetKind() {
 		case "ServiceAccount", "ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding":
 		default:
 			continue
 		}
-		if !strings.Contains(o.GetName(), "volumeprovider") {
-			continue
-		}
 		if err := c.Create(ctx, o); err != nil {
 			t.Fatalf("creating %s %s: %v", o.GetKind(), o.GetName(), err)
 		}
-		if o.GetKind() == "ServiceAccount" {
-			sa = "system:serviceaccount:" + o.GetNamespace() + ":" + o.GetName()
-			id = storagev1alpha1.ProviderIdentityReference{Name: o.GetName(), UID: o.GetUID()}
+	}
+	provider, register = &corev1.ServiceAccount{}, &corev1.ServiceAccount{}
+	for key, sa := range map[client.ObjectKey]*corev1.ServiceAccount{
+		{Namespace: runtimev1alpha1.ProviderNamespace, Name: charttest.Release + "-volumeprovider-a"}: provider,
+		{Namespace: charttest.Namespace, Name: charttest.Release + "-register"}:                       register,
+	} {
+		if err := c.Get(ctx, key, sa); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if sa == "" {
-		t.Fatal("the chart renders no volumeprovider ServiceAccount")
-	}
-	return sa, id
+	return provider, register
 }
 
-// impersonating writes a kubeconfig of central that acts as user, of uid.
-func impersonating(t *testing.T, cen *centraltest.Central, user string, uid types.UID) string {
+// impersonating writes a kubeconfig of central that acts as sa.
+func impersonating(t *testing.T, cen *centraltest.Central, sa *corev1.ServiceAccount) string {
 	t.Helper()
+	user, uid := "system:serviceaccount:"+sa.Namespace+":"+sa.Name, sa.UID
 	cfg := cen.Config
 	kc := clientcmdapi.NewConfig()
 	kc.Clusters["central"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
@@ -146,10 +156,12 @@ func gone(err error) bool {
 
 // TestRunWithTheChartsRBAC runs the volumeprovider as the binary does
 // (leader election on), with --kubeconfig acting as the chart's
-// ServiceAccount (its UID too) and only the chart's roles, against central
-// and the Ceph test cluster. It refuses to start until its VolumePool
-// exists and registers that identity; then it reports its pool, creates a
-// Volume and publishes a grant, unpublishes and deletes them, and no
+// ServiceAccount (its UID too) and only the rights the chart binds, against
+// central and the Ceph test cluster. It refuses to start until its
+// VolumePool exists and registers that identity, as the chart's Job does,
+// keeping the pool's UID; then it reports its pool, renews its provider
+// Lease, reports a host's readiness, creates a Volume, publishes a grant
+// and authorizes its bound host, unpublishes and deletes them, and no
 // request of it is refused.
 // The finalizer apply its reconciles make to an object deleted since the
 // cache read it (setFinalizer: UID and resourceVersion guarded) answers
@@ -168,8 +180,8 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		}
 	})
 	c, ctx := cen.Client, t.Context()
-	user, identity := applyChartRBAC(t, c)
-	kubeconfig := impersonating(t, cen, user, identity.UID)
+	provider, register := applyChartRBAC(t, c)
+	kubeconfig, registering := impersonating(t, cen, provider), impersonating(t, cen, register)
 
 	forbidden := refusals{Handler: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), n: new(atomic.Int32)}
 	log := logr.FromSlogHandler(forbidden)
@@ -187,9 +199,9 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	const pool, provisioner = "pool-rbac", "ceph-rbac"
+	const pool, provisioner = rbacPool, "ceph-rbac"
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig, "--pool=" + pool, "--provisioner=" + provisioner,
-		"--capacity=10Gi", "--resync-interval=1s", "--leader-election-namespace=" + charttest.Namespace,
+		"--capacity=10Gi", "--resync-interval=1s",
 		"--ceph-conf=" + ceph.ConfPath, "--ceph-keyring=" + ceph.KeyringPath, "--ceph-pool=" + ceph.Pool,
 		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock")})
 	if err != nil {
@@ -209,22 +221,47 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	if code := start(ctx, &unregistered); code != 1 {
 		t.Fatalf("start with no identity registered: exit %d, want 1", code)
 	}
-	// An operator registers the identity as it creates the pool: an update
-	// of a pool created bare would not be tracked in its managed fields
-	// (no field manager owns a bare object's fields until its first apply),
-	// and the provider's first apply of its labels would then take
-	// spec.identityRef along, which central refuses.
-	vp := &storagev1alpha1.VolumePool{ObjectMeta: metav1.ObjectMeta{Name: pool},
-		Spec: storagev1alpha1.VolumePoolSpec{IdentityRef: &storagev1alpha1.ProviderIdentityReference{Name: identity.Name, UID: "another-uid"}}}
-	if err := c.Create(ctx, vp); err != nil {
+	// The chart's Job registers the identity: it creates the pool, and
+	// registers a changed identity on the same one. It registers no other
+	// pool, and the provider registers none.
+	run := func(kubeconfig, pool string) error {
+		cfg, err := restConfig(kubeconfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return registerPool(ctx, cfg, pool, provider.Name)
+	}
+	if err := run(registering, pool); err != nil {
+		t.Fatal(err)
+	}
+	vp := &storagev1alpha1.VolumePool{}
+	if err := c.Get(ctx, client.ObjectKey{Name: pool}, vp); err != nil {
+		t.Fatal(err)
+	}
+	installation := vp.UID
+	vp.Spec.IdentityRef.UID = "another-uid"
+	if err := c.Update(ctx, vp); err != nil {
 		t.Fatal(err)
 	}
 	if code := start(ctx, cfg); code != 1 {
 		t.Fatalf("start with another identity registered: exit %d, want 1", code)
 	}
-	vp.Spec.IdentityRef = &identity
-	if err := c.Update(ctx, vp); err != nil {
+	for range 2 { // an upgrade, and one that changes nothing
+		if err := run(registering, pool); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Get(ctx, client.ObjectKey{Name: pool}, vp); err != nil {
 		t.Fatal(err)
+	}
+	if want := (storagev1alpha1.ProviderIdentityReference{Name: provider.Name, UID: provider.UID}); vp.UID != installation || *vp.Spec.IdentityRef != want {
+		t.Fatalf("after an upgrade: VolumePool %s registers %+v, want the same pool (%s) and %+v", vp.UID, *vp.Spec.IdentityRef, installation, want)
+	}
+	if err := run(registering, "pool-other"); !apierrors.IsForbidden(err) {
+		t.Fatalf("registering another VolumePool: %v, want Forbidden", err)
+	}
+	if err := run(kubeconfig, pool); !apierrors.IsForbidden(err) {
+		t.Fatalf("the provider registering itself: %v, want Forbidden", err)
 	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
@@ -318,6 +355,45 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		running()
 		return c.Get(ctx, client.ObjectKeyFromObject(va), va) == nil && va.Status.Phase == runtimev1alpha1.GrantPhaseReady
 	})
+	// Prepared, not permitted: no credential before the cell binds a host.
+	if va.Status.Authorization != nil {
+		t.Fatal("the grant has an authorization before a host binding")
+	}
+	if err := c.Get(ctx, client.ObjectKey{Name: pool}, vp); err != nil {
+		t.Fatal(err)
+	}
+	// What central and the cell's broker write: the pool's report of the
+	// host, and the grant's binding to it.
+	host := runtimev1alpha1.HostReference{Name: "h1", UID: "h1-uid"}
+	report := &runtimev1alpha1.HostProviderStatus{
+		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(host.UID, runtimev1alpha1.ProviderVolumePool, vp.UID),
+			Labels: map[string]string{storagev1alpha1.LabelVolumePool: pool, runtimev1alpha1.LabelCell: cellA.Name}},
+		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: host, Addresses: []string{"192.0.2.1"},
+			ProviderRef: runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderVolumePool, Name: pool, UID: vp.UID}},
+	}
+	if err := c.Create(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the host's readiness report", func() bool {
+		running()
+		return c.Get(ctx, client.ObjectKeyFromObject(report), report) == nil && meta.IsStatusConditionTrue(report.Status.Conditions, runtimev1alpha1.ConditionReady)
+	})
+	if err := c.Status().Apply(ctx, runtimeac.VolumeAttachment(va.Name, ns).WithUID(va.UID).WithStatus(
+		runtimeac.VolumeAttachmentStatus().WithHostBinding(runtimeac.HostBinding().WithRevision(1).
+			WithHostRef(runtimeac.HostReference().WithName(host.Name).WithUID(host.UID)).
+			WithInstanceUID(va.Spec.InstanceUID).WithMachineEpoch(5))),
+		client.FieldOwner("test-broker"), client.ForceOwnership); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the host's authorization", func() bool {
+		running()
+		a := va.Status.Authorization
+		return c.Get(ctx, client.ObjectKeyFromObject(va), va) == nil && a != nil && a.BindingRevision == 1 && a.HostRef == host && len(a.Credential) > 0
+	})
+	lease := &coordinationv1.Lease{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.DefaultProviderLeaseNamespace, Name: runtimev1alpha1.VolumeProviderLeaseName(pool)}, lease); err != nil {
+		t.Fatalf("the provider Lease: %v", err)
+	}
 	if err := c.Delete(ctx, va); err != nil {
 		t.Fatal(err)
 	}

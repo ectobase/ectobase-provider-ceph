@@ -66,5 +66,5 @@ func TestVolumepluginPod(t *testing.T) {
 	c := charttest.Container(t, ds, "volumeplugin")
 	requireResources(t, c)
 	requireResources(t, charttest.Container(t, ds, "modules"))
-	requireProbes(t, c, "ectobase-ceph-volumeplugin", "unix:///run/ectobase/ceph-volume-plugin.sock")
+	requireProbes(t, c, "ectobase-ceph-volumeplugin", "unix:///run/ectobase/plugins/ceph-volume-plugin.sock")
 }

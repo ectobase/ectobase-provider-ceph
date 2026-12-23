@@ -1,8 +1,8 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Example unit of the Ceph VolumePlugin, one per host next to core's computelet
-# (its --volume-plugin-endpoint is this --endpoint).
+# Example unit of the Ceph VolumePlugin, one per host next to core's
+# computelet, which finds its socket (--endpoint) in its --plugin-dir.
 #
 # It maps each staged volume with kernel RBD (krbd) and runs as root
 # (CAP_SYS_ADMIN maps and unmaps). The mappings are the kernel's: they

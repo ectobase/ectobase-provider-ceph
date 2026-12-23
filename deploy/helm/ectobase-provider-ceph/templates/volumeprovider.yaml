@@ -7,8 +7,7 @@
 ---
 # The pool's provider identity: central admits the pool's facts only from
 # the ServiceAccount its VolumePool registers (spec.identityRef, by name and
-# UID), one of the namespace ectobase-providers. An operator creates the
-# VolumePool with it before the volumeprovider starts.
+# UID), one of the namespace ectobase-providers (register.yaml).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -19,50 +18,8 @@ metadata:
     ectobase.dev/volume-pool: {{ .name }}
 {{- end }}
 ---
-# What core's volumeprovider (pkg/volumeprovider) does in central: it caches
-# the pool's Volumes, VolumeAttachments and HostProviderStatus reports, the
-# VolumeClasses, VolumePools and Fences; adds and drops its finalizers
-# (patch) and applies their status; applies its VolumePool's labels (it
-# never creates the pool) and updates its status; holds the leader-election
-# Lease; and records events.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: {{ .Release.Name }}-volumeprovider
-  labels:
-    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
-rules:
-  - apiGroups: ["storage.ectobase.dev"]
-    resources: ["volumes"]
-    verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["storage.ectobase.dev"]
-    resources: ["volumes/status"]
-    verbs: ["patch"]
-  - apiGroups: ["storage.ectobase.dev"]
-    resources: ["volumeclasses"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["storage.ectobase.dev"]
-    resources: ["volumepools"]
-    verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["storage.ectobase.dev"]
-    resources: ["volumepools/status"]
-    verbs: ["update"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["volumeattachments"]
-    verbs: ["get", "list", "watch", "patch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["volumeattachments/status", "fences/status"]
-    verbs: ["patch"]
-  - apiGroups: ["runtime.ectobase.dev"]
-    resources: ["fences", "hostproviderstatuses"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "create", "update"]
-  - apiGroups: ["", "events.k8s.io"]
-    resources: ["events"]
-    verbs: ["create", "patch"]
----
+# What a volumeprovider does in central: core's ClusterRole for them (its
+# central chart's).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
@@ -72,9 +29,53 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ .Release.Name }}-volumeprovider
+  name: ectobase-volume-provider
 subjects:
   {{- include "ectobase-ceph.serviceAccountSubjects" . | trim | nindent 2 }}
+{{- range .Values.volumePools }}
+{{- $flags := mergeOverwrite (deepCopy $.Values.volumeprovider.flags) (deepCopy (.flags | default dict)) }}
+{{- $pool := required "volumePools[].flags.pool is required" (get $flags "pool") }}
+{{- $leases := list
+  (dict "suffix" "provider-lease" "namespace" (get $flags "provider-lease-namespace") "lease" (printf "volume-pool.%s" $pool))
+  (dict "suffix" "leader-election" "namespace" (get $flags "leader-election-namespace") "lease" (printf "volumeprovider-%s.storage.ectobase.dev" $pool)) }}
+{{- $sa := include "ectobase-ceph.serviceAccount" (list $ .name) }}
+{{- range $leases }}
+---
+# The pool's {{ .suffix }}: RBAC cannot name what is created; core's
+# admission policy lets a provider create the provider Lease it may update.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $sa }}-{{ .suffix }}
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: [{{ .lease | quote }}]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $sa }}-{{ .suffix }}
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $sa }}-{{ .suffix }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $sa }}
+    namespace: {{ include "ectobase-ceph.providerNamespace" $ }}
+{{- end }}
+{{- end }}
 {{- if or (eq $access "cluster") (and (eq $access "namespaces") .Values.volumeprovider.secretNamespaces) }}
 ---
 # The pull Secrets of sourced Volumes (spec.source.image.pullSecretRef),

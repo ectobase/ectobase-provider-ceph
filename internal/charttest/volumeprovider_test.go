@@ -50,9 +50,12 @@ func grants(rules []map[string]any, group, resource, verb string) bool {
 	return false
 }
 
-// bound returns the roles bound to the volumeprovider's ServiceAccount: the
-// ClusterRoles of ClusterRoleBindings by name, and of RoleBindings by
-// "<namespace>/<name>".
+// coreRole is core's ClusterRole for volume providers, which its own chart
+// renders.
+const coreRole = "ectobase-volume-provider"
+
+// bound returns the roles bound to the volumeprovider's ServiceAccount: of
+// ClusterRoleBindings by name, of RoleBindings by "<namespace>/<kind>/<name>".
 func bound(t *testing.T, objs []*unstructured.Unstructured) (cluster []string, namespaced []string) {
 	t.Helper()
 	for _, o := range objs {
@@ -68,13 +71,10 @@ func bound(t *testing.T, objs []*unstructured.Unstructured) (cluster []string, n
 		}
 		kind, _, _ := unstructured.NestedString(o.Object, "roleRef", "kind")
 		name, _, _ := unstructured.NestedString(o.Object, "roleRef", "name")
-		if kind != "ClusterRole" {
-			t.Fatalf("%s %s binds a %s", o.GetKind(), o.GetName(), kind)
-		}
 		if o.GetKind() == "ClusterRoleBinding" {
 			cluster = append(cluster, name)
 		} else {
-			namespaced = append(namespaced, o.GetNamespace()+"/"+name)
+			namespaced = append(namespaced, o.GetNamespace()+"/"+kind+"/"+name)
 		}
 	}
 	return cluster, namespaced
@@ -87,13 +87,14 @@ func secretScopes(t *testing.T, objs []*unstructured.Unstructured) []string {
 	cluster, namespaced := bound(t, objs)
 	var out []string
 	for _, name := range cluster {
-		if grants(rules(t, charttest.Find(t, objs, "ClusterRole", name)), "", "secrets", "get") {
+		if name != coreRole && grants(rules(t, charttest.Find(t, objs, "ClusterRole", name)), "", "secrets", "get") {
 			out = append(out, "*")
 		}
 	}
 	for _, b := range namespaced {
-		ns, name, _ := strings.Cut(b, "/")
-		if grants(rules(t, charttest.Find(t, objs, "ClusterRole", name)), "", "secrets", "get") {
+		ns, role, _ := strings.Cut(b, "/")
+		kind, name, _ := strings.Cut(role, "/")
+		if grants(rules(t, charttest.Find(t, objs, kind, name)), "", "secrets", "get") {
 			out = append(out, ns)
 		}
 	}
@@ -140,53 +141,66 @@ func TestVolumeproviderSecretAccessInvalid(t *testing.T) {
 	}
 }
 
-// The volumeprovider's role grants what core's pkg/volumeprovider does, and
-// no more: no wildcard, no delete, no other group.
-func TestVolumeproviderRole(t *testing.T) {
+// The volumeprovider has the rights core's chart gives a volume provider,
+// and its two Leases by name.
+func TestVolumeproviderRights(t *testing.T) {
 	objs := pool(t)
-	cluster, _ := bound(t, objs)
-	var all []map[string]any
-	for _, name := range cluster {
-		all = append(all, rules(t, charttest.Find(t, objs, "ClusterRole", name))...)
+	want := []string{"ectobase-system/Role/" + serviceAccount + "-provider-lease", providerNamespace + "/Role/" + serviceAccount + "-leader-election"}
+	if cluster, namespaced := bound(t, objs); !slices.Equal(cluster, []string{coreRole}) || !slices.Equal(namespaced, want) {
+		t.Fatalf("the volumeprovider's roles: %v and %v, want %s and %v", cluster, namespaced, coreRole, want)
 	}
-	for _, r := range all {
-		for _, f := range []string{"apiGroups", "resources", "verbs"} {
-			if slices.Contains(strs(r[f]), "*") {
-				t.Errorf("a rule has a wildcard %s: %v", f, r)
-			}
-		}
-		if slices.Contains(strs(r["verbs"]), "delete") || slices.Contains(strs(r["verbs"]), "deletecollection") {
-			t.Errorf("a rule grants delete: %v", r)
-		}
-		if slices.Contains(strs(r["apiGroups"]), "compute.ectobase.dev") {
-			t.Errorf("a rule grants the compute group: %v", r)
-		}
-	}
-	const storage, runtime = "storage.ectobase.dev", "runtime.ectobase.dev"
-	for _, g := range []struct{ group, resource, verbs string }{
-		// The cache and the reads past it.
-		{storage, "volumes", "get list watch patch"},
-		{storage, "volumes/status", "patch"},
-		{storage, "volumeclasses", "get list watch"},
-		// The pool's labels' apply (it never creates the pool) and its status update.
-		{storage, "volumepools", "get list watch patch"},
-		{storage, "volumepools/status", "update"},
-		{runtime, "volumeattachments", "get list watch patch"},
-		{runtime, "volumeattachments/status", "patch"},
-		{runtime, "fences", "get list watch"},
-		{runtime, "fences/status", "patch"},
-		{runtime, "hostproviderstatuses", "get list watch"},
-		{"coordination.k8s.io", "leases", "get create update"},
-		{"", "events", "create patch"},
+	for _, l := range []struct{ role, namespace, lease string }{
+		{serviceAccount + "-provider-lease", "ectobase-system", "volume-pool.p"},
+		{serviceAccount + "-leader-election", providerNamespace, "volumeprovider-p.storage.ectobase.dev"},
 	} {
-		for _, v := range strings.Fields(g.verbs) {
-			if !grants(all, g.group, g.resource, v) {
-				t.Errorf("no rule grants %s on %s/%s", v, g.group, g.resource)
+		role := charttest.Find(t, objs, "Role", l.role)
+		if role.GetNamespace() != l.namespace {
+			t.Errorf("Role %s is in %s, want %s", l.role, role.GetNamespace(), l.namespace)
+		}
+		for _, r := range rules(t, role) {
+			named := slices.Equal(strs(r["resourceNames"]), []string{l.lease})
+			if !slices.Equal(strs(r["resources"]), []string{"leases"}) || (!named && !slices.Equal(strs(r["verbs"]), []string{"create"})) ||
+				(named && !slices.Equal(strs(r["verbs"]), []string{"get", "update", "patch"})) {
+				t.Errorf("Role %s grants %v", l.role, r)
 			}
 		}
 	}
-	if grants(all, storage, "volumes", "update") || grants(all, storage, "volumeclasses", "patch") || grants(all, runtime, "fences", "patch") ||
-		grants(all, storage, "volumepools", "create") || grants(all, runtime, "hostproviderstatuses", "create") {
-		t.Errorf("the role grants more than core's volumeprovider uses: %v", all)
+}
+
+// The chart registers each pool's provider by a Job after every install
+// and upgrade, as an identity outside the providers' namespace that may
+// write only these VolumePools and delete none. A VolumePool is no object
+// of the release, so no upgrade or uninstall replaces it.
+func TestTheChartRegistersThePools(t *testing.T) {
+	objs := pool(t)
+	name := charttest.Release + "-register"
+	for _, o := range objs {
+		if o.GetKind() == "VolumePool" {
+			t.Errorf("the release owns VolumePool %s: an uninstall deletes it", o.GetName())
+		}
+	}
+	job := charttest.Find(t, objs, "Job", name+"-a")
+	if job.GetNamespace() != charttest.Namespace || charttest.Find(t, objs, "ServiceAccount", name).GetNamespace() != charttest.Namespace {
+		t.Error("the Job or its ServiceAccount is not in the release's namespace")
+	}
+	if h := job.GetAnnotations()["helm.sh/hook"]; h != "post-install,post-upgrade" {
+		t.Errorf("hook %q", h)
+	}
+	if sa, _, _ := unstructured.NestedString(job.Object, "spec", "template", "spec", "serviceAccountName"); sa != name {
+		t.Errorf("the Job runs as %q, want %s", sa, name)
+	}
+	if args := charttest.ContainerArgs(t, job, "register"); !slices.Equal(args, []string{"register", "--pool=p", "--service-account=" + serviceAccount}) {
+		t.Errorf("args %v", args)
+	}
+	for _, r := range rules(t, charttest.Find(t, objs, "ClusterRole", name)) {
+		verbs := strs(r["verbs"])
+		if named := slices.Equal(strs(r["resourceNames"]), []string{"p"}); !slices.Equal(strs(r["resources"]), []string{"volumepools"}) ||
+			(named && !slices.Equal(verbs, []string{"get", "update"})) || (!named && !slices.Equal(verbs, []string{"create"})) {
+			t.Errorf("the Job's rule %v", r)
+		}
+	}
+	out := charttest.RenderError(t, chart, "--namespace", providerNamespace, "--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p"}}]`)
+	if !strings.Contains(out, "another namespace than ectobase-providers") {
+		t.Errorf("a release in the providers' namespace: %s", out)
 	}
 }

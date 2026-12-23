@@ -14,7 +14,7 @@ func TestParseFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.endpoint != "unix:///run/ectobase/ceph-volume-plugin.sock" || c.node.StateDir != "/run/ectobase/ceph-volumeplugin" ||
+	if c.endpoint != "unix:///run/ectobase/plugins/ceph-volume-plugin.sock" || c.node.StateDir != "/run/ectobase/ceph-volumeplugin" ||
 		c.node.DeviceGroup != "" || c.node.MapTimeout != 30*time.Second || c.level != slog.LevelInfo {
 		t.Fatalf("defaults %+v", c)
 	}

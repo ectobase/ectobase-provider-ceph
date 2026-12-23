@@ -20,7 +20,6 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
-	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/probe"
@@ -33,6 +32,10 @@ func run(args []string) int {
 	// probe [--endpoint=...] [--live]: the chart's exec probes.
 	if len(args) > 0 && args[0] == "probe" {
 		return probe.Run(args[1:], defaultRuntimeEndpoint, os.Stderr)
+	}
+	// register: the provider's identity on its VolumePool.
+	if len(args) > 0 && args[0] == "register" {
+		return runRegister(args[1:], os.Stdout, os.Stderr)
 	}
 	// fence list|audit|release: an operator's fence obligations.
 	if len(args) > 0 && args[0] == "fence" {
@@ -47,6 +50,7 @@ func run(args []string) int {
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider register --pool=POOL --service-account=NAME [--kubeconfig=PATH]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider volume integrity|resolve-integrity ... (volume --help)")
 		return 0
@@ -69,15 +73,9 @@ func start(ctx context.Context, c *config) int {
 		log.Error(err, "loading central's kubeconfig")
 		return 1
 	}
-	pool, err := registeredPool(ctx, opts.Config, opts.Pool)
-	if err != nil {
+	if _, err := registeredPool(ctx, opts.Config, opts.Pool); err != nil {
 		log.Error(err, "checking the pool's registration")
 		return 1
-	}
-	if pool.Spec.HostReadiness == storagev1alpha1.HostReadinessRequired {
-		// It does not implement AssessHosts: its hosts' reports stay
-		// unassessed, and every placement needing the pool is blocked.
-		log.Error(nil, "the VolumePool requires per-host readiness (spec.hostReadiness: Required), which this provider does not report: no placement needing the pool succeeds", "pool", opts.Pool)
 	}
 	c.ceph.Log = slog.New(logr.ToSlogHandler(ctrl.Log.WithName("rbdruntime")))
 	if c.ceph.FenceIncident, c.ceph.FenceIntegrity, err = incidentReporter(ctx, opts.Config, c.options.Pool); err != nil {

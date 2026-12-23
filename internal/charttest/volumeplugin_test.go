@@ -105,7 +105,8 @@ func TestVolumepluginNixOSModules(t *testing.T) {
 
 func strs(v any) []string {
 	var s []string
-	for _, x := range v.([]any) {
+	list, _ := v.([]any)
+	for _, x := range list {
 		s = append(s, x.(string))
 	}
 	return s

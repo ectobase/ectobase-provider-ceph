@@ -1,0 +1,126 @@
+{{- if .Values.volumePools }}
+{{- $name := printf "%s-register" .Release.Name }}
+{{- $providers := include "ectobase-ceph.providerNamespace" . }}
+{{- if eq .Release.Namespace $providers }}{{ fail "install the release in another namespace than ectobase-providers: central lets no identity of that one register a provider" }}{{ end }}
+{{- $pools := list }}
+{{- $accounts := list }}
+{{- range .Values.volumePools }}
+{{- $flags := mergeOverwrite (deepCopy $.Values.volumeprovider.flags) (deepCopy (.flags | default dict)) }}
+{{- $pools = append $pools (required "volumePools[].flags.pool is required" (get $flags "pool")) }}
+{{- $accounts = append $accounts (include "ectobase-ceph.serviceAccount" (list $ .name)) }}
+{{- end }}
+# After each install and upgrade, a Job per pool registers the
+# volumeprovider's ServiceAccount, by name and UID, on its VolumePool. The
+# VolumePool is not a resource of the release: its UID is the installation,
+# so it stays through upgrades and an uninstall. This identity writes these
+# VolumePools only, and deletes none.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list . "register") | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ectobase.labels" (list . "register") | nindent 4 }}
+rules:
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumepools"]
+    resourceNames: {{ $pools | toJson }}
+    verbs: ["get", "update"]
+  - apiGroups: ["storage.ectobase.dev"]
+    resources: ["volumepools"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "ectobase.labels" (list . "register") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $providers }}
+  labels:
+    {{- include "ectobase.labels" (list . "register") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    resourceNames: {{ $accounts | toJson }}
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $providers }}
+  labels:
+    {{- include "ectobase.labels" (list . "register") | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+{{- range $i, $entry := .Values.volumePools }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-{{ $entry.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "ectobase.labels" (list $ "register") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 6
+  template:
+    metadata:
+      labels:
+        {{- include "ectobase.labels" (list $ "register") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: register
+          image: {{ include "ectobase.image" (list $ $.Values.volumeprovider.image) }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args:
+            - register
+            - {{ printf "--pool=%s" (index $pools $i) | quote }}
+            - {{ printf "--service-account=%s" (index $accounts $i) | quote }}
+          resources:
+            {{- toYaml $.Values.volumeprovider.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+{{- end }}
+{{- end }}

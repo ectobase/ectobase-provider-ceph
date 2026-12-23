@@ -6,12 +6,13 @@ image:
 
 # One volumeprovider Deployment per VolumePool, in central, in the namespace
 # ectobase-providers (which must exist), whatever the release's namespace:
-# each runs as its own ServiceAccount <release>-volumeprovider-<name> there,
-# the provider identity its VolumePool registers. Before the provider
-# starts, an operator creates the VolumePool (named flags.pool) with
-# spec.identityRef: {name: <release>-volumeprovider-<name>, uid: <its
-# UID>}; the provider never creates it, and exits while it is missing or
-# names another identity. Each entry's flags are merged over
+# each runs as its own ServiceAccount <release>-volumeprovider-<name> there.
+# A Job after every install and upgrade registers that identity on the
+# VolumePool (named flags.pool), which it creates if there is none and never
+# deletes; the provider exits until it has, so do not install with helm's
+# --wait, which holds the Job back. Install the release in another namespace
+# than ectobase-providers: central lets no identity of that one register a
+# provider. Each entry's flags are merged over
 # volumeprovider.flags; its ceph.conf and keyring come from Secrets of
 # ectobase-providers (keys "ceph.conf" and "keyring").
 #   - name: ceph-a
@@ -76,6 +77,8 @@ volumeprovider:
     pool: ""
     pool-labels: ""
     prlimit: prlimit
+    # Core's controller manager's flag of the same name.
+    provider-lease-namespace: ectobase-system
     provisioner: ""
     purge-budget: 20s
     qemu-img: qemu-img
@@ -111,7 +114,7 @@ volumeplugin:
   # The flags of ectobase-ceph-volumeplugin, by name, with its defaults.
   flags:
     device-group: ""
-    endpoint: unix:///run/ectobase/ceph-volume-plugin.sock
+    endpoint: unix:///run/ectobase/plugins/ceph-volume-plugin.sock
     log-level: info
     map-timeout: 30s
     state-dir: /run/ectobase/ceph-volumeplugin
