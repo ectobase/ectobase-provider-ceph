@@ -18,20 +18,16 @@ Both are supported, for each part.
     `ectobase-providers`. It runs as uid 65532 with a
     read-only root; `--state-dir` (the imports' scratch space) is an
     emptyDir unless `volumeprovider.stateVolume` names a larger volume.
-  - The volumeprovider's RBAC in central is what core's volumeprovider
-    does: it watches the pool's Volumes, VolumeAttachments and
-    HostProviderStatus reports, the VolumeClasses, VolumePools and Fences;
-    patches its finalizers and the status of Volumes, VolumeAttachments
-    and Fences; applies its VolumePool's labels (`patch`; it never creates
-    the pool) and updates its status; holds its leader-election Lease
-    (`get`, `create`, `update`); and records events. It deletes nothing
-    and has no access to the compute group. Volumes and VolumeAttachments
-    need no `create`: a finalizer apply to one deleted since the cache
-    read it is guarded by its UID, and the apiserver answers it with a
-    "uid mismatch" conflict, not a create. `TestRunWithTheChartsRBAC`
-    shows the rules suffice: it runs the volumeprovider as the chart's
-    ServiceAccount (impersonated, with its UID) against envtest and core's
-    apiserver.
+  - The volumeprovider's RBAC in central is core's ClusterRole
+    `ectobase-volume-provider` (core's central chart makes it: install that
+    first), and two Leases by name: its provider Lease,
+    `volume-pool.<pool>` in `provider-lease-namespace`, which tells central
+    that the provider lives and assesses its hosts, and its leader
+    election's. `TestRunWithTheChartsRBAC` shows they suffice: it runs the
+    volumeprovider as the chart's ServiceAccount (impersonated, with its
+    UID) against envtest and core's apiserver.
+  - A Job registers each provider on its VolumePool after every install and
+    upgrade (*Provider identity*).
   - Secrets: the volumeprovider reads one kind, the pull Secret a sourced
     Volume names (`spec.source.image.pullSecretRef`), in the Volume's
     namespace when its import starts. `volumeprovider.secretAccess` says
@@ -47,10 +43,9 @@ Both are supported, for each part.
     privileged (mapping needs `CAP_SYS_ADMIN` and a writable
     `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
     the host's routes), the host's `/dev`, `/sys` and `/run/ectobase` (the
-    socket and the state, shared with the computelet). Point core's computelet
-    at its socket: in core's chart, `computelet.flags.volume-plugin-endpoint:
-    unix:///run/ectobase/ceph-volume-plugin.sock` (this chart's
-    `volumeplugin.flags.endpoint`).
+    socket and the state). Core's computelet finds its socket
+    (`volumeplugin.flags.endpoint`) in its `--plugin-dir`,
+    `/run/ectobase/plugins`; nothing else belongs in that directory.
   - Loading `rbd`: an init container (`files/load-modules.sh`) runs
     `modprobe rbd` with the host's module tree (`volumeplugin.modulesPath`,
     default `/lib/modules`, read-only), unless `/sys/module/rbd` exists.
@@ -82,33 +77,35 @@ Fence, its HostProviderStatus reports, its Volumes' `FenceIntegrity`
 condition) only from the identity the pool registers: a ServiceAccount of
 the namespace `ectobase-providers`, by name and UID, in the pool's
 `spec.identityRef` (core's `docs/deployment.md`, *Provider identities*).
-The provider never creates its VolumePool. An operator, in this order:
+The provider never registers itself: whoever does runs outside
+`ectobase-providers`, where central takes every ServiceAccount for a
+provider's.
 
-1. creates the namespace `ectobase-providers`, and in it the Secrets of
-   the pool's `ceph.conf` and keyring;
-2. creates the ServiceAccount (the chart's
-   `<release>-volumeprovider-<volumePools[].name>`, one per pool; with
-   systemd, any ServiceAccount of `ectobase-providers` whose token the
-   provider's `--kubeconfig` holds) and binds it the volumeprovider's
-   roles (the chart's ClusterRole `<release>-volumeprovider`);
-3. creates the VolumePool, named the provider's `--pool`, registering the
-   ServiceAccount as it creates it:
-   `spec: {identityRef: {name: <ServiceAccount>, uid: <its UID>}}`;
-4. starts the provider.
+**With the chart** (its release in any other namespace): create the Secrets
+of the pool's `ceph.conf` and keyring in `ectobase-providers` (core's
+central chart makes the namespace), and install. After each install and
+upgrade a Job per pool, `<release>-register-<volumePools[].name>`, runs
+`ectobase-ceph-volumeprovider register`, which creates the VolumePool
+(`flags.pool`) with the ServiceAccount
+`<release>-volumeprovider-<volumePools[].name>` as its identity, or updates
+the identity of the one there. It may write these VolumePools only and
+never deletes one: the VolumePool is no resource of the release, so its UID,
+which is the installation, stays through upgrades and an uninstall. Do not
+use helm's `--wait` for the first install: helm runs the Job only once the
+Deployments are ready, and the provider starts only once it is registered.
 
-With the chart, step 2 is the install, and the Deployment's pods exit
-until step 3 is done: at startup the provider reads its VolumePool and
-asks central who it is (a SelfSubjectReview), and exits with an error
-naming the cause while the pool is missing, registers no identity, or
-registers another than the one it runs as. Register the identity in the
-VolumePool's create, not in a later update of a pool created without it:
-central tracks no field owner of a pool created with no fields until its
-first server-side apply, so the provider's first apply of its labels
-would take over `spec.identityRef`, which central refuses (the pool's
-status then stays unreported). A recreated ServiceAccount is another
-identity: register its new UID. Leave `spec.hostReadiness` unset: the
-provider does not assess hosts (ERI `AssessHosts`), so with `Required`
-no placement needing the pool succeeds (it logs an error at startup).
+**Without it**, as an operator: create the ServiceAccount in
+`ectobase-providers` (its token goes into the provider's `--kubeconfig`),
+bind it core's ClusterRole `ectobase-volume-provider` and Roles on its two
+Leases as the chart does, run `ectobase-ceph-volumeprovider register
+--pool=<pool> --service-account=<name>`, and start the provider.
+
+At startup the provider reads its VolumePool and asks central who it is (a
+SelfSubjectReview), and exits with an error naming the cause while the pool
+is missing, registers no identity, or registers another than the one it
+runs as; its pod restarts until the Job is done. A recreated ServiceAccount
+is another identity: register it again. Never delete and create a VolumePool
+that has volumes: the new one is another installation.
 
 kube-apiserver must forward the user's UID to central
 (`--requestheader-uid-headers=X-Remote-Uid`), as core requires.
@@ -186,7 +183,7 @@ The keys it hands out:
 
 | User | Caps |
 |---|---|
-| `client.ecto-<attachment>` | `mon 'allow r'`; OSD: its image's objects only (README, *Security*); `rx` for a read-only publish |
+| `client.ecto-<attachment>.<serial>` | `mon 'allow r'`; OSD: its image's objects only, from the authorized host's addresses only (README, *Security*); `rx` for a read-only publish, and for a migration target until its Promote |
 | `client.ectoimport.<volume>.<attempt>` | the same, read-write, for one qcow2 import's `qemu-img`; revoked when the import attempt ends |
 
 ### Key types and the hosts' kernel
@@ -227,19 +224,108 @@ the tickets the services' `aes256k` secrets seal are opaque to it. Linux
 6.12 maps with an `aes` key against monitors that prefer `aes256k`
 (`make test-vm-6.12`).
 
-Until the monitors allow `aes`, Publish is `FAILED_PRECONDITION` with
+Until the monitors allow `aes`, AuthorizeHost is `PROVIDER_NOT_READY` with
 Ceph's answer (`creating key with insecure key type ("aes") not allowed`,
 or `... cannot be used for auth (auth_allowed_ciphers)`); core retries it.
-The monitors check the type at every Publish, of an existing user too, so
-removing `aes` from the allowed ciphers later fails those Publishes, and the
-`aes` keys no longer authenticate. A user that exists keeps its key
-(get-or-create returns it, whatever its type): the flag applies to the
-users made after it is set (a new attachment, or a re-Publish after
-Unpublish or Fence). An attachment published before the flag keeps its
-`aes256k` key, and its Stage keeps failing, until its user is recreated:
-remove it, `ceph auth rm client.ecto-<attachment>`, and the next Publish
-(core's resync) makes it anew with the configured type. The provider never
-replaces a key on its own.
+Removing `aes` from the allowed ciphers later stops the `aes` keys from
+authenticating. A credential that was issued keeps its key, whatever its
+type: the flag applies to the users made after it is set (a new attachment
+or binding). An attachment authorized before the flag keeps its `aes256k`
+key, and its Stage keeps failing, until its user is deleted: `ceph auth rm
+client.ecto-<attachment>.<serial>` (Stage's error names it), and the next
+AuthorizeHost (core's resync) issues another credential with the configured
+type, after it cut off whatever client the deleted user still had. The
+provider never replaces a key on its own.
+
+## Host bindings
+
+`Publish` prepares an attachment: it checks the epoch, the volume and the
+fence integrity, and answers a connection **without a credential**. No
+cephx user of the attachment exists. Once the attachment's cell bound it to
+a host, core calls `AuthorizeHost` with that binding (the host's name and
+UID, its cell, the instance and its machine epoch, the `binding_revision`)
+and the host's storage addresses, and the provider makes the user and
+answers its name and key. Core repeats both calls at every resync; the same
+binding gets the same credential, also from a restarted provider.
+
+**One user per credential.** Users are numbered,
+`client.ecto-<attachment>.<serial>`, and a name is never used twice: the
+monitors give a client that renews its tickets the caps of the user of its
+name, so a user made anew under an old name would let the old key's clients
+live on.
+
+**The addresses.** Each grant of the caps names `network <ip>/32` (or `/128`),
+once per address, so the key works from the host's addresses only. Addresses
+outside `--storage-cidr` (when set) are left out, and a host that reports
+none is `PROVIDER_NOT_READY`: set core's `--storage-address` on every
+computelet. When a host's addresses change, the next AuthorizeHost rescopes
+the caps and the credential stays; its clients at an address that is gone
+lose access. The provider must see the addresses the hosts connect from: a
+NAT between the hosts and the OSDs breaks this.
+
+**A newer binding** (`binding_revision`) takes the place of the earlier one
+in this order, each step recorded in the volume's record before the next, so
+a provider that dies anywhere goes on at the next call:
+1. the newer binding is recorded: from here on a request for the earlier one
+   is `STALE_BINDING_REVISION`, however late it arrives, also when the newer
+   one is itself refused for now (an incident, a fence of its host, no
+   address). A refusal cuts nothing off;
+2. the earlier user is deleted, and its clients are blocklisted, verified on
+   the OSD blocklist, and lose the image's lock. Each is a fence obligation
+   (reason `Rebind`). Until that is done AuthorizeHost answers
+   `PREVIOUS_BINDING_NOT_REVOKED`, and core repeats it;
+3. the next serial is recorded, then its user made, then the credential
+   recorded as issued, and only then answered.
+
+A host incarnation (UID) that a newer binding replaced by another of the
+same name is refused for every attachment of the volume from then on
+(`STALE_HOST_INCARNATION`).
+
+| Refusal | Meaning, and what to do |
+|---|---|
+| `STALE_BINDING_REVISION`, `BINDING_REVISION_CONFLICT`, `STALE_HOST_INCARNATION` | another binding is recorded; core goes on with its current one |
+| `PREVIOUS_BINDING_NOT_REVOKED` | the earlier credential is not proven useless; the message says why (a monitor in quorum that does not answer; a client of the image without a session while another attachment has a credential). It is tried again |
+| `HOST_NOT_AUTHORIZED` | an address of the host is under a host-wide fence: release it once the host is verified (*Releasing a fence*) |
+| `PROVIDER_NOT_READY` | the user could not be made, or the host reports no storage address |
+| `INTEGRITY_INCIDENT` | new access is refused (*Fence obligations*) |
+
+While Ceph does not answer, a repeated AuthorizeHost is `Unavailable`:
+core then keeps the authorization the host has. An outage of the provider or
+of Ceph takes no authorization away.
+
+**What the provider remembers of a credential's clients.** Each repeat
+records the client instances (`ip:port/nonce`) that have a monitor session
+as the user. A revocation blocklists them all, also one that shows no sign
+of life by then: its host may be cut off, with tickets that still work.
+When the cell confirmed the teardown (`holder_released`), such a client is
+blocklisted for the derived expiry (2 h 45 min by default) and leaves no
+obligation; else until 2106.
+
+**The limit.** A client that had no session at any repeat, and has no
+session, watch or lock at the revocation, is not seen. A kernel client
+mapping a volume is: it keeps a session as long as it reaches the monitors.
+A hand-written one with the key on the authorized host, that drops its
+session between two repeats, keeps its tickets, from that host's addresses,
+until they expire (at most the derived expiry). A lost host's Fence covers
+it, as it fences the host's addresses.
+
+**An incident revokes what is not used yet.** While new access to a volume
+is refused, every audit (at most a minute apart, and at once when an
+incident opens) revokes each credential for it that no client uses: a host
+that was authorized and has not staged the volume yet has nothing to stage
+with. A client in use runs on, for cutting it off would only add an outage;
+the incident's resolution judges its writes. Once new access is allowed
+again, the same binding gets another credential.
+
+**Host readiness.** `AssessHosts` answers for every host within 10 s, from
+one look at the cluster: `Ready` when a monitor quorum and the fence record
+answer (`ProviderUnavailable` if not), unless one of the host's addresses is
+under a host-wide fence (`OutstandingHostFence`). It checks the backend from
+the provider, not the host's own path to it. Every host has the exclusion
+guarantee, as a Fence can always cut a client off; the fence integrity is
+the pool's, the same for every host, and open incidents of the pool are
+listed with scope `Provider`. While the cluster is unreachable the last
+known integrity is reported.
 
 ## ectobase-ceph-volumeprovider
 
@@ -279,8 +365,9 @@ instance).
 
 The other core flags (`--kubeconfig`, `--pool-labels`, `--reachable-from`,
 `--resync-interval`, `--call-timeout`, `--leader-elect`,
-`--leader-election-namespace`, `--metrics-bind-address`) keep core's
-meaning; `--leader-election-namespace` defaults to `ectobase-providers`,
+`--leader-election-namespace`, `--provider-lease-namespace`,
+`--metrics-bind-address`) keep core's meaning; `--provider-lease-namespace`
+is core's controller manager's; `--leader-election-namespace` defaults to `ectobase-providers`,
 the namespace the provider runs in. `--kubeconfig` (or the in-cluster
 config) must authenticate as the identity the VolumePool registers
 (*Provider identity*). Every VolumeClass whose provisioner equals `--provisioner` is
@@ -333,17 +420,16 @@ own import's.
 
 ## ectobase-ceph-volumeplugin
 
-One per host, next to core's computelet (`--volume-plugin-endpoint` = this
-`--endpoint`; with core's chart, `computelet.flags.volume-plugin-endpoint:
-unix:///run/ectobase/ceph-volume-plugin.sock`). It maps each staged volume
-with kernel RBD (krbd), as the attachment's own cephx user, and hands the
+One per host, next to core's computelet, which finds its `--endpoint` in
+its `--plugin-dir`. It maps each staged volume with kernel RBD (krbd), as
+the cephx user of the credential the host was given, and hands the
 hypervisor the block device (`VolumeDevice.block_path`, `/dev/rbd<N>`; a
 live migration's target gets `/dev/mapper/ectobase-<attachment>`, *Live
 migration: the writer handoff*).
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--endpoint` | `unix:///run/ectobase/ceph-volume-plugin.sock` | the VolumePlugin socket, mode 0600 |
+| `--endpoint` | `unix:///run/ectobase/plugins/ceph-volume-plugin.sock` | the VolumePlugin socket, mode 0600 |
 | `--state-dir` | `/run/ectobase/ceph-volumeplugin` | node state (`node.json`) |
 | `--device-group` | none | group that may open the staged devices (mode 0660); none: root's, 0600 |
 | `--map-timeout` | `30s` | how long a mapping may take: the kernel client's `mount_timeout` (whole seconds; the add to `add_single_major` fails after it when no monitor answers) and the wait for `/dev/rbd<N>` |
@@ -398,7 +484,7 @@ Requirements:
 
 Restart: a restarted agent re-adopts each staging's mapping, found in
 sysfs by pool, namespace, image, the client name of its `config_info`
-(`ecto-<attachment>`) and its `ro` option. A staging persisted as pending
+(`ecto-<attachment>.<serial>`) and its `ro` option. A staging persisted as pending
 (with its key's digest, before the map), whose mapping may or may not
 exist, is completed by the next Stage (adopting the mapping) and removed
 by an Unstage. Only a mapping a staging records with the Stage's key is
@@ -408,9 +494,9 @@ key unknown: say, a Map that made it, then failed), of another image or
 read-write where the staging is read-only, is unmapped and made again by
 the next Stage, `CONFLICT` while it is open. A mapping without a staging is
 logged and left alone until a Stage or an Unstage for its attachment. A repeated Stage identical but
-for its key (a re-Publish after Fence and Unfence issues a new one) maps
-the volume again with the new key when the device is not open, and is
-`CONFLICT` while it is: a kernel client's key cannot change.
+for its credential (an incident revoked the first, say) maps the volume
+again as the new user when the device is not open, and is `CONFLICT` while
+it is: a kernel client's key cannot change.
 
 Unstage unmaps without force: a device still open (the hypervisor has not
 let go yet) is `Unavailable`, and the computelet retries. udev opens a new
@@ -443,7 +529,7 @@ moves the **writer authority** itself, at the storage `Promote` (design
 §4.24): at most one client may write the volume at any time, and the
 source never writes again once the target may.
 
-**Staged without writer authority.** `Publish` of a read-write
+**Staged without writer authority.** `AuthorizeHost` of a read-write
 `MIGRATION_TARGET` attachment makes its cephx user with **read-only
 caps**. The target host's `Stage` maps the image **read-only** (which takes
 no lock and registers no watch, so the source keeps its exclusive mapping)
@@ -600,14 +686,16 @@ obligations*, below): Fence answers OK only once each is recorded and
 listed until 2106-02-07T06:28:15Z, the latest expiry Ceph represents.
 
 **The guarantee:** when Fence returns, every client of a fenced user that
-has a monitor session, watches the image or owns its lock is cut off: its
-I/O fails with `-108`; each OSD refuses it once it has the new OSD map,
+has a monitor session, was seen with one (*Host bindings*), watches the
+image or owns its lock is cut off: its I/O fails with `-108`; each OSD refuses it once it has the new OSD map,
 which the next holder's operations carry. It stays cut off until an
 operator releases the obligation on evidence that it can no longer write:
 not until a time, a restart of the provider, Unfence, Unpublish or
 DeleteVolume. Unpublish revokes the same way, so a released key's open
 sessions end too; a session it still finds (a client not unmapped) is
-fenced until 2106 like a Fence's, and so is one DeleteVolume finds.
+fenced until 2106 like a Fence's, and so is one DeleteVolume finds. After a
+Fence or a writer handoff revoked the key, neither looks for its clients
+again: the obligations made then stand until they are released.
 
 **A lost host** (reasons `HostLost` and `CellLost`): core sends the host's
 storage-network addresses in `host_addresses`, and Fence first blocklists
@@ -654,7 +742,8 @@ sends no addresses for them: they cut off the fenced holders' sessions,
 watches and locks only, and the host's other volumes stay writable. **The
 limit** there: a client of a fenced user with no monitor session that
 neither watches nor locks the image (a hand-written client that dropped its
-monitor session) is invisible to Fence. It keeps its open OSD connections,
+monitor session), and that no repeated AuthorizeHost saw (*Host
+bindings*), is invisible to Fence. It keeps its open OSD connections,
 and can open new ones while its tickets last; it can renew none.
 `--fence-blocklists-hosts` blocklists the whole IP of every address Fence
 blocklists (never the provider host's or a Ceph daemon's), for every
@@ -804,9 +893,8 @@ its id:
 
 **A fence acknowledgement never resolves a volume.** Every volume an
 incident implicates stays **restricted** until it is resolved for that
-incident: a `Publish` that would make a new attachment's user, and a
-`Promote`, of the volume are refused with the non-transient
-`UNSUPPORTED` and the reason `VolumeIntegrityUnresolved` in the message, on
+incident: a `Publish`, an `AuthorizeHost` and a `Promote` of the volume are
+refused with `INTEGRITY_INCIDENT` and the reason `VolumeIntegrityUnresolved` in the message, on
 every host, whatever the pool's `FenceIntegrityHealthy` says. The pool's
 other volumes stay usable once the fence part is acknowledged; the
 volume's running workload, `Unpublish`, `DeleteVolume`, `Fence` and the
@@ -820,7 +908,7 @@ Which volumes an incident implicates:
 | Incident | Implicates |
 |---|---|
 | `missing`, `shortened` | the volumes of the entry's obligations when it was found (`fence incidents`, column `VOLUMES`): a client fenced for one of them may have written to it. A lost host's range shared by several volumes' obligations implicates each |
-| `record-lost`, and a `missing` or `shortened` entry of an adopted obligation (holder `recovered`, no volume) | every volume of every pool of the cluster: the record that said which had a fenced client is gone. Each pool's provider lists its pool's volumes (their records) the first time it looks after the incident opened (`fence reestablish-record` lists its own pool at once; another pool's provider at its next audit, a minute at most, or its next `Publish` or `Promote`, always before it grants anything). Until then every volume of that pool is restricted. A volume created after the record was lost was never published while it was lost, and is restricted only if it exists at that listing |
+| `record-lost`, and a `missing` or `shortened` entry of an adopted obligation (holder `recovered`, no volume) | every volume of every pool of the cluster: the record that said which had a fenced client is gone. Each pool's provider lists its pool's volumes (their records) the first time it looks after the incident opened (`fence reestablish-record` lists its own pool at once; another pool's provider at its next audit, a minute at most, or its next `AuthorizeHost` or `Promote`, always before it grants anything). Until then every volume of that pool is restricted. A volume created after the record was lost was never published while it was lost, and is restricted only if it exists at that listing |
 
 The procedure:
 
@@ -871,13 +959,13 @@ goes only with a release on evidence).
 Alert on both gauges. An entry found not yet listed until 2106 since its
 first obligation (a Fence a crash cut short) is added without an incident.
 
-**New access is refused while integrity does not hold.** A `Publish` that
-would make an attachment's user, and a `Promote`, are refused with the
-non-transient `UNSUPPORTED` ("new access refused") while an incident
+**New access is refused while integrity does not hold.** `Publish`,
+`AuthorizeHost` and `Promote` are refused with `INTEGRITY_INCIDENT` ("new
+access refused") while an incident
 touching the pool is open, while an entry an obligation of the pool owes
 is not listed until 2106 (missing and not reinstallable, or listed
 shorter), and while the record is lost (below), whatever central decided.
-Each such call checks this at the moment it grants, under the record's
+`AuthorizeHost` and `Promote` check this at the moment they grant, under the record's
 lock, against `osd blocklist ls` (it reinstalls a missing entry and opens
 its incident, like the audit), and holds the lock until the grant is
 made: an incident is recorded either before the check, and the call is
@@ -888,9 +976,10 @@ incident restricts (`VolumeIntegrityUnresolved`, above), independently:
 after the fence acknowledgement the pool's scope is lifted, the volume's
 is not. The two compose as an AND: new access needs the pool's
 `FenceIntegrityHealthy` True and the volume unrestricted. Running
-workloads are left alone: a `Publish` again of an attachment
-published already (core does so on every resync) is answered, since it
-gives nothing new. `Unpublish`, `DeleteVolume`, `Fence` and the `fence`
+workloads are left alone, while credentials nobody uses yet are revoked
+(*Host bindings*): a `Publish` or `AuthorizeHost` again (core does so on
+every resync) is refused too, which clears the grant's authorization in
+central and touches no mapping. `Unpublish`, `DeleteVolume`, `Fence` and the `fence`
 verbs stay available.
 (Central's VolumePool status carries no `FenceIntegrityHealthy` condition
 yet: core's pool reporter owns its conditions. The record, the gauge and
@@ -920,7 +1009,7 @@ never writes it anew, not even on a restart:
 - every `Fence` fails (`UNSUPPORTED`), and so does an `Unpublish` or
   `DeleteVolume` that must fence a client still connected: no obligation
   can be recorded;
-- every new access (`Publish`, `Promote`) is refused.
+- every new access (`Publish`, `AuthorizeHost`, `Promote`) is refused.
 
 The condition lasts as long as the claim and the broken object do: it is
 derived from them at every read, so it survives restarts. Re-establish the

@@ -5,15 +5,14 @@ Ceph RBD storage for [ectobase](../ectobase):
 - **`pkg/rbdruntime`**, an ERI **VolumeRuntime** backend: creates RBD volumes,
   imports them from an [OCI disk artifact](../ectobase/docs/oci-disk-artifact.md)
   (raw or qcow2, optionally gzip or zstd), expands, deletes, publishes a cephx
-  user per attachment, promotes and fences.
+  user per attachment and host binding, promotes and fences.
 - **`pkg/krbdplugin`**, an ERI **VolumePlugin**: stages a published volume on a host
   as a kernel RBD (krbd) block device, `/dev/rbd<N>`, mapped as the
   attachment's own cephx user, for cloud-hypervisor (`block_path`).
 - **`cmd/ectobase-ceph-volumeprovider`**: core's volumeprovider with the
   rbdruntime in-process. **`cmd/ectobase-ceph-volumeplugin`**: the host agent;
-  point core's computelet `--volume-plugin-endpoint` at it (core's chart:
-  `computelet.flags.volume-plugin-endpoint:
-  unix:///run/ectobase/ceph-volume-plugin.sock`).
+  core's computelet finds its socket in its `--plugin-dir`
+  (`/run/ectobase/plugins/ceph-volume-plugin.sock`).
 
 Both pass core's ERI conformance suites against a real Ceph cluster.
 
@@ -22,13 +21,14 @@ Both pass core's ERI conformance suites against a real Ceph cluster.
 - One RADOS pool per VolumePool (`--ceph-pool`), with the rbd application.
   Give it a quota (`ceph osd pool set-quota`): see *Security* below.
 - One RBD namespace per Volume, named by its id, holding the image `disk`.
-- The volume's record (first size, source, import state, attachments, ERI
-  epoch tracker) is the RADOS object `volume.<id>` in the provider's own
+- The volume's record (first size, source, import state, attachments, their
+  host bindings, ERI epoch tracker) is the RADOS object `volume.<id>` in the provider's own
   namespace `_ectobase-system` of the pool, as JSON, changed only under its
   `cls_lock`. No attachment's key reaches it; no volume id can name that
   namespace.
-- One cephx user per attachment, `client.ecto-<attachment>`, whose caps
-  cover the objects of its volume's image and nothing else (below), and,
+- One cephx user per attachment that is authorized on a host,
+  `client.ecto-<attachment>.<serial>`, whose caps cover the objects of its
+  volume's image and nothing else, from that host's addresses (below), and,
   during a qcow2 import, one per import attempt,
   `client.ectoimport.<volume>.<attempt>`, with the same caps, for
   `qemu-img`.
@@ -36,8 +36,14 @@ Both pass core's ERI conformance suites against a real Ceph cluster.
 ## Security
 
 A tenant's attachment key reaches a host's kernel: the staging's krbd
-client keeps it, so a compromised host has it. So the key is scoped to one
-image:
+client keeps it, so a compromised host has it. So there is no key until the
+attachment's cell bound it to a host: `Publish` prepares the attachment and
+gives no access, and `AuthorizeHost` issues the credential (the user's name
+and key) for exactly that host incarnation and binding. A newer binding gets
+another user, and only once the earlier one is deleted and its clients are
+cut off; an incident revokes every credential nobody uses yet
+([docs/operations.md](docs/operations.md), *Host bindings*). The key is
+scoped to one image, and to the host's storage addresses:
 
 ```
 mon 'allow r'
@@ -49,7 +55,11 @@ osd 'allow pool=<pool> namespace="" object_prefix rbd_info class rbd metadata_li
      allow rwx pool=<pool> namespace=<volume> object_prefix rbd_object_map.<image id>'
 ```
 
-(`rx` instead of `rwx` for a read-only publish.) It opens, reads, writes and
+(each grant once per address of the host, with `network <ip>/32` or `/128`; `rx` instead of `rwx` for a read-only publish and for a migration
+target until its Promote.) An address is no identity: a host made anew at
+the same address passes the check, so what stops it from using the earlier
+host's key is that the key was never given to it and is revoked by the
+binding that names the new incarnation. It opens, reads, writes and
 watches its image; it cannot create images, raw objects of other names,
 reach the record, another volume, or any monitor command that changes the
 cluster (no `osd blocklist`: `profile rbd` would let it blocklist any
@@ -95,7 +105,7 @@ snapshot, a second each). A call purges for at most `--purge-budget`
 next call goes on. A `DELETING` volume can be neither published nor
 created again until the delete succeeded.
 
-**Fence and Unpublish revoke a key**: they blocklist the address of every
+**Fence, Unpublish and a newer binding revoke a key**: they blocklist the address of every
 monitor session of the user, delete the user, and blocklist any session
 opened in between (deleting a user ends no session: a client keeps its
 connections and the service tickets it holds, which carry its caps). The
@@ -103,12 +113,13 @@ sessions are those of the monitors in quorum: a monitor down fails no
 revocation (a monitor still counted in quorum that does not answer is asked
 again until it answers or leaves the quorum, for at most a minute). Fence
 also blocklists every watcher of the image that is a fenced attachment's
-or has no monitor session left, and the image's lock owner under the same
-rule, whose lock it breaks. A watcher or lock owner without a session is
+or has no monitor session left, the image's lock owner under the same
+rule, whose lock it breaks, and every client that a repeated AuthorizeHost
+(core sends one at every resync) ever saw with a session of the user. A watcher or lock owner without a session is
 judged again after `--fence-session-grace` (10 s): a live holder between
 monitors (a failover) has one again by then, and is spared unless fenced. What this guarantees: every client of the
-fenced user that has a monitor session, watches the image or owns its
-lock is cut off when Fence returns (each OSD applies the blocklist with the
+fenced user that has a monitor session, was seen with one, watches the
+image or owns its lock is cut off when Fence returns (each OSD applies the blocklist with the
 OSD map the next holder's operations carry). **A lost host** (core's
 reasons `HostLost` and `CellLost`, which carry the host's storage addresses
 in `host_addresses`): Fence also blocklists each address (`ceph osd
@@ -124,8 +135,9 @@ itself refuses (`EINVAL`), and the rest is fenced. In production, set
 core's `--storage-address` on every computelet.
 **Manual and Migration fences** (a live host; no addresses) cut off the
 fenced holders' sessions, watches and locks only: a client with none of
-these (a hand-written client that dropped its monitor session and neither
-watches nor locks the image) is invisible to them, and keeps its open OSD
+these that no repeated AuthorizeHost saw either (a hand-written client that
+dropped its monitor session within seconds and neither watches nor locks
+the image) is invisible to them, and keeps its open OSD
 connections and its tickets; `--fence-blocklists-hosts` blocklists the
 whole IP of every fenced client (never the provider host's or a Ceph
 daemon's) for every reason, or fence at the network.
@@ -285,14 +297,17 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   qcow2+zstd disk, publishes, stages and reads it through krbd, and runs the
   writer handoff of a live migration across simulated hosts (A→B→C→A with
   a writing guest, crashes of the provider and of the agent mid-handoff,
-  an abort, the target dying after it), under `make test-vm`.
+  an abort, the target dying after it), and an incident between a host's
+  binding and its Stage, which leaves the host no backend access, under
+  `make test-vm`.
 - `cmd/ectobase-ceph-volumeprovider`'s `TestRunWithTheChartsRBAC` runs
   central (envtest's kube-apiserver and etcd, downloaded into `bin/k8s` by
   `make envtest-assets`, and core's `ectobase-apiserver`, a Go tool of
   `go.mod`) and the volumeprovider as the chart's ServiceAccount, with
-  only the chart's roles: it refuses to start until its VolumePool exists
-  and registers that identity, then a Volume and a grant are made and
-  removed, and no request is refused.
+  only the rights the chart binds: it refuses to start until its VolumePool
+  exists and registers that identity, as the chart's Job does, then a Volume
+  and a grant are made, its bound host is authorized, both are removed, and
+  no request is refused.
 - A whole `make test` takes a few minutes.
 - A Ceph version bump in nixpkgs changes the image tag: update
   `CEPH_TEST_IMAGE` in the Makefile and `cephtest.DefaultImage`, and the
