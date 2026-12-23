@@ -24,9 +24,40 @@ image:
 #       capacity: 1Ti
 #       ceph-pool: ectobase
 #       ceph-user: ectobase
+#     # The cells the volumeprovider serves directly, besides central (core's
+#     # docs/deployment.md, "A provider that serves cells directly"). A change
+#     # restarts it; a renewed certificate does not.
+#     cells:
+#       - name: cell-a            # its ComputeCell
+#         uid: 6e6a4a1c-...       # the ComputeCell's metadata.uid in central
+#         # The ranges of its hosts' storage addresses. They are written here
+#         # and in the ComputeCell's spec.hostRanges, both by an operator, and
+#         # must agree: the volumeprovider fences no other address for the cell.
+#         hostRanges: [10.1.0.0/24]
+#         # A Secret of ectobase-providers with the key "kubeconfig" and the
+#         # files it names, relative to it: ca.crt, tls.crt, tls.key (the
+#         # client certificate system:provider:volumepool/<flags.pool>).
+#         kubeconfigSecret: ceph-a-cell-a
+#         # Where its API is; read only with egressPolicy.enabled.
+#         api: {cidr: 172.18.0.2/32, port: 30443}
+#
+# serviceAccount makes the entry a further process for a pool that another
+# release registered, one for each cell for example: it runs as that release's
+# ServiceAccount (<release>-volumeprovider-<name>), and this release makes no
+# identity, no rights and no registration for it. The flags must equal the
+# other release's: all processes of a pool stand in one election in central,
+# and any of them may lead there. In a cell only those that list it elect. Set
+# volumeplugin.enabled: false in such a release. Supported only once the
+# provider's tests have shown that several processes on one Ceph pool keep
+# every rule of delegation (docs/deployment.md).
+#     serviceAccount: ceph-volumeprovider-ceph-a
 volumePools: []
 volumeprovider:
   image: ectobase-ceph-volumeprovider
+  # true: --enable-delegation. The provider then advertises delegation, and
+  # central lets its cells recover Machines on their own. Without it a cell's
+  # own executions get no volume, whatever cells lists. A bool.
+  enableDelegation: false
   # Where the volumeprovider may read Secrets: the pull Secret a sourced
   # Volume names (spec.source.image.pullSecretRef), read in the Volume's
   # namespace when its import starts. Nothing else reads Secrets.
@@ -59,6 +90,9 @@ volumeprovider:
     ceph-user: admin
     experimental-volume-writer-handoff: false
     fence-blocklists-hosts: false
+    # How many fence obligations of one cell may stand before it gets no new
+    # volume; "" is the binary's default.
+    fence-obligation-limit: ""
     fence-record-pool: ""
     fence-session-grace: 10s
     import-min-throughput: 1048576
@@ -90,6 +124,14 @@ volumeprovider:
     state-dir: /var/lib/ectobase-ceph
     storage-cidr: []
   extraArgs: []
+
+# A NetworkPolicy per volumeprovider that lets it connect to each cell's API
+# (cells[].api) and to others, a list of egress rules, and to nothing else. So
+# others must name the rest it needs: DNS, central's kube-apiserver, Ceph's
+# monitors and OSDs, the registries of image imports.
+egressPolicy:
+  enabled: false
+  others: []
 
 # The krbd VolumePlugin on every host (DaemonSet), next to core's computelet.
 volumeplugin:

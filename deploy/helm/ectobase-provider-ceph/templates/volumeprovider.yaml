@@ -1,9 +1,10 @@
-{{- if .Values.volumePools }}
+{{- $own := (include "ectobase-ceph.ownPools" . | fromJson).pools }}
+{{- if $own }}
 {{- $access := .Values.volumeprovider.secretAccess }}
 {{- if not (has $access (list "cluster" "namespaces" "none")) }}
 {{- fail (printf "volumeprovider.secretAccess must be cluster, namespaces or none, not %q" (toString $access)) }}
 {{- end }}
-{{- range .Values.volumePools }}
+{{- range $own }}
 ---
 # The pool's provider identity: central admits the pool's facts only from
 # the ServiceAccount its VolumePool registers (spec.identityRef, by name and
@@ -32,7 +33,7 @@ roleRef:
   name: ectobase-volume-provider
 subjects:
   {{- include "ectobase-ceph.serviceAccountSubjects" . | trim | nindent 2 }}
-{{- range .Values.volumePools }}
+{{- range $own }}
 {{- $flags := mergeOverwrite (deepCopy $.Values.volumeprovider.flags) (deepCopy (.flags | default dict)) }}
 {{- $pool := required "volumePools[].flags.pool is required" (get $flags "pool") }}
 {{- $leases := list
@@ -130,6 +131,48 @@ subjects:
 {{- $flags := mergeOverwrite (deepCopy $.Values.volumeprovider.flags) (deepCopy (.flags | default dict)) }}
 {{- $_ := set $flags "ceph-conf" "/etc/ceph/ceph.conf" }}
 {{- $_ := set $flags "ceph-keyring" "/etc/ceph/keyring" }}
+{{- $value := printf "volumePools (%s).cells" .name }}
+{{- $cells := .cells | default list }}
+{{- $config := "" }}
+{{- if $cells }}
+{{- $config = include "ectobase.cellsConfig" (list $cells $value) }}
+{{- $_ := set $flags "cells-config" "/etc/ectobase/cells-config/cells.yaml" }}
+---
+# The cells the volumeprovider serves directly (--cells-config).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-cells
+  namespace: {{ include "ectobase-ceph.providerNamespace" $ }}
+  labels:
+    {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
+    ectobase.dev/volume-pool: {{ .name }}
+data:
+  cells.yaml: |
+    {{- $config | nindent 4 }}
+{{- end }}
+{{- if include "ectobase.bool" (list $.Values.volumeprovider.enableDelegation "volumeprovider.enableDelegation") }}
+{{- $_ := set $flags "enable-delegation" true }}
+{{- end }}
+{{- if $.Values.egressPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ include "ectobase-ceph.providerNamespace" $ }}
+  labels:
+    {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 4 }}
+    ectobase.dev/volume-pool: {{ .name }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "ectobase.selectorLabels" (list $ "volumeprovider") | nindent 6 }}
+      ectobase.dev/volume-pool: {{ .name }}
+  policyTypes: [Egress]
+  egress:
+    {{- include "ectobase.cellEgress" (list $cells $value $.Values.egressPolicy.others) | trim | nindent 4 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -150,8 +193,13 @@ spec:
       labels:
         {{- include "ectobase.labels" (list $ "volumeprovider") | nindent 8 }}
         ectobase.dev/volume-pool: {{ .name }}
+      {{- with $config }}
+      annotations:
+        # The binary reads the file at its start only.
+        checksum/cells-config: {{ sha256sum . }}
+      {{- end }}
     spec:
-      serviceAccountName: {{ include "ectobase-ceph.serviceAccount" (list $ .name) }}
+      serviceAccountName: {{ .serviceAccount | default (include "ectobase-ceph.serviceAccount" (list $ .name)) }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -208,6 +256,9 @@ spec:
               mountPath: /run/ectobase
             - name: tmp
               mountPath: /tmp
+            {{- if $cells }}
+            {{- include "ectobase.cellMounts" $cells | nindent 12 }}
+            {{- end }}
       volumes:
         - name: ceph-conf
           secret:
@@ -222,4 +273,7 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        {{- if $cells }}
+        {{- include "ectobase.cellVolumes" (list $cells (printf "%s-cells" $name)) | nindent 8 }}
+        {{- end }}
 {{- end }}
