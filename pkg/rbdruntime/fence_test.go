@@ -112,7 +112,7 @@ func TestFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = rt.Publish(t.Context(), publishReq(newAttachmentID(), id, 1, active))
-	expectReason(t, err, eristatus.ReasonStaleEpoch, "Publish below the active epoch after Unfence")
+	expectReason(t, err, eristatus.ReasonFenced, "Publish at the fenced epoch after Unfence")
 }
 
 func TestFenceRefusals(t *testing.T) {
@@ -314,11 +314,10 @@ func TestHostEntry(t *testing.T) {
 	}
 }
 
-// TestRepublishAfterUnfenceIssuesANewKey: Fence deleted the holder's user,
-// so its credential cannot come back. After Unfence a repeated Publish and
-// AuthorizeHost of the same binding issue another, which works; the
-// host's Stage maps the volume again with it (krbdplugin).
-func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
+// TestUnfenceBringsNoHolderBack: Unfence lowers no watermark. The fenced
+// holder stays fenced, and its credential dead; the next epoch gets another
+// credential, which works.
+func TestUnfenceBringsNoHolderBack(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	att, old := publishKey(t, rt, id, 1)
@@ -328,9 +327,15 @@ func TestRepublishAfterUnfenceIssuesANewKey(t *testing.T) {
 	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
 		t.Fatal(err)
 	}
-	resp, err := publishBound(rt, publishReq(att, id, 1, active))
+	_, err := publishBound(rt, publishReq(att, id, 1, active))
+	expectReason(t, err, eristatus.ReasonFenced, "the fenced holder's repeated Publish after Unfence")
+	if img, err := openAs(t, old, id); err == nil {
+		_ = img.Close()
+		t.Fatal("the fenced credential opens the image after Unfence")
+	}
+	resp, err := publish(t, rt, publishReq(newAttachmentID(), id, 2, active))
 	if err != nil {
-		t.Fatalf("the repeated Publish after Unfence: %v", err)
+		t.Fatalf("the Publish of the next epoch: %v", err)
 	}
 	c, err := rbdconn.Parse(resp.GetConnection())
 	if err != nil {

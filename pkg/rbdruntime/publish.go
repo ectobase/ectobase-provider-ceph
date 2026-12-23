@@ -6,7 +6,6 @@ package rbdruntime
 import (
 	"context"
 	"errors"
-	"reflect"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -52,6 +51,13 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if rec == nil {
 			return errNoVolume
 		}
+		rc, err := rec.subject(id)
+		if err != nil {
+			return err
+		}
+		if err := rc.CheckDelegation(req); err != nil {
+			return err
+		}
 		if rec.Phase != phaseReady {
 			return status.Errorf(codes.FailedPrecondition, "volume %s is %s; only a READY volume can be published", id, rec.Phase)
 		}
@@ -59,11 +65,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 			// handoff.go: a Promote again finishes it.
 			return status.Errorf(codes.Unavailable, "a writer handoff of volume %s to attachment %s is in progress (%s): its Promote finishes it; attachment %s waits", id, h.Target, h.Step, att)
 		}
-		t, err := rec.tracker(id)
-		if err != nil {
-			return err
-		}
-		if err := t.Acquire(id, att, req.GetEpoch(), mode); err != nil {
+		if err := rc.Acquire(req); err != nil {
 			return err
 		}
 		stored := rec.Attachments[att]
@@ -78,11 +80,12 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 			return err
 		}
 		if stored == nil {
+
 			if rec.Attachments == nil {
 				rec.Attachments = map[string]*attachment{}
 			}
 			rec.Attachments[att] = &attachment{Epoch: req.GetEpoch(), Mode: mode, ReadOnly: req.GetReadOnly()}
-			rec.setTracker(t, id)
+			rec.setSubject(rc)
 			if err := l.save(rec); err != nil {
 				return err
 			}
@@ -94,7 +97,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
 	}
 	if err != nil {
-		return nil, r.grpcError(err)
+		return nil, r.answer("Publish", id, req.GetDelegation(), err)
 	}
 	return &volumeruntimev1alpha1.PublishResponse{Connection: r.connection(id).Proto()}, nil
 }
@@ -110,6 +113,9 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 // after its Unstage), the writer handoff obligations that made this
 // attachment an old writer are released too (releaseHolder); without it,
 // they stand for an operator, as every other obligation does.
+//
+// Of a base grant (ends_delegation) it ends the delegation, and every holder up
+// to its end is cut off as a Fence of the whole range does.
 func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -131,11 +137,20 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		if rec == nil {
 			return nil
 		}
-		t, err := rec.tracker(id)
+		rc, err := rec.subject(id)
 		if err != nil {
 			return err
 		}
-		t.Release(id, att)
+		released, err := rc.Release(req)
+		if err != nil {
+			return err
+		}
+		if len(released) == 0 {
+			return nil
+		}
+		if req.GetEndsDelegation() != nil {
+			return r.endDelegation(ctx, l, rec, rc, id, released)
+		}
 		// Only this volume's attachment owns the user: an attachment id
 		// unknown here may hold a user for another volume.
 		if a := rec.Attachments[att]; a != nil {
@@ -150,7 +165,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			}
 			a.revoked()
 		}
-		rec.setTracker(t, id)
+		rec.setSubject(rc)
 		if err := l.save(rec); err != nil {
 			return err
 		}
@@ -160,14 +175,14 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		return nil
 	})
 	if err != nil && !errors.Is(err, errNoVolume) {
-		return nil, r.grpcError(err)
+		return nil, r.answer("Unpublish", id, req.GetDelegation(), err)
 	}
-	if req.GetHolderReleased() {
+	if req.GetHolderReleased() && req.GetEndsDelegation() == nil {
 		// The cell confirmed the holder's teardown: a writer handoff's
 		// obligations for this attachment go (releaseHolder). Failing, the
 		// Unpublish fails and core repeats it.
 		if _, err := r.releaseHolder(ctx, id, att); err != nil {
-			return nil, r.grpcError(err)
+			return nil, r.answer("Unpublish", id, req.GetDelegation(), err)
 		}
 	}
 	return &volumeruntimev1alpha1.UnpublishResponse{}, nil
@@ -197,6 +212,13 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		if rec == nil {
 			return errNoVolume
 		}
+		rc, err := rec.subject(id)
+		if err != nil {
+			return err
+		}
+		if err := rc.CheckDelegation(req); err != nil {
+			return err
+		}
 		a := rec.Attachments[att]
 		if a == nil {
 			return status.Errorf(codes.NotFound, "attachment %s of volume %s not found", att, id)
@@ -204,28 +226,20 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		if a.Epoch != req.GetEpoch() {
 			return eristatus.Conflict("attachment %s is published for volume %s at epoch %d", att, id, a.Epoch)
 		}
-		t, err := rec.tracker(id)
-		if err != nil {
+		before := rec.Tracker
+		if err := rc.Promote(req); err != nil {
 			return err
 		}
 		// The epoch first, then the binding the caller promotes on. One
-		// released has neither: its Promote moves nothing (the tracker's
-		// answer).
+		// released has none: its Promote moves nothing (the record's answer).
 		if !a.Released {
-			if err := t.Use(id, att, req.GetEpoch()); err != nil {
-				return err
-			}
 			if err := a.checkBinding(att, req); err != nil {
 				return err
 			}
 		}
-		before := rec.Tracker
-		if err := t.Promote(id, req.GetEpoch()); err != nil {
-			return err
-		}
-		rec.setTracker(t, id)
+		changed := rec.setSubject(rc)
 		promoted := rec.Tracker
-		if reflect.DeepEqual(before, promoted) {
+		if !changed {
 			// Promoted already: nothing new is granted.
 			return nil
 		}
@@ -274,7 +288,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
 	}
 	if err != nil {
-		return nil, r.grpcError(err)
+		return nil, r.answer("Promote", id, req.GetDelegation(), err)
 	}
 	return &volumeruntimev1alpha1.PromoteResponse{}, nil
 }

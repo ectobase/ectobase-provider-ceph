@@ -174,16 +174,16 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		if rec == nil {
 			return errNoVolume
 		}
-		a := rec.Attachments[att]
-		if a == nil || a.Released {
-			return status.Errorf(codes.NotFound, "attachment %s of volume %s is not published", att, id)
-		}
-		t, err := rec.tracker(id)
+		rc, err := rec.subject(id)
 		if err != nil {
 			return err
 		}
-		if err := t.Use(id, att, req.GetEpoch()); err != nil {
+		if err := rc.Authorize(req); err != nil {
 			return err
+		}
+		a := rec.Attachments[att]
+		if a == nil || a.Released {
+			return status.Errorf(codes.NotFound, "attachment %s of volume %s is not published", att, id)
 		}
 		newer := a.Binding == nil || want.Revision > a.Binding.Revision
 		switch {
@@ -196,8 +196,8 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		if a.ReadOnly != want.ReadOnly {
 			return eristatus.Conflict("attachment %s is published with read_only=%v", att, a.ReadOnly)
 		}
-		if held, _ := t.Snapshot(id); held.Holders[att].Mode != mode {
-			return eristatus.ModeConflict("attachment %s is held as %v", att, held.Holders[att].Mode)
+		if held := rc.State().Holders[att].Mode; held != mode {
+			return eristatus.ModeConflict("attachment %s is held as %v", att, held)
 		}
 		issued := !newer && a.Binding.State == bindingIssued
 		if h := rec.Handoff; h.unfinished() && h.involves(att) && (h.Target != att || issued) {
@@ -208,9 +208,10 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 			// handoff names it.
 			return status.Errorf(codes.Unavailable, "a writer handoff of volume %s to attachment %s is in progress (%s): its Promote finishes it; attachment %s waits", id, h.Target, h.Step, att)
 		}
-		if slices.Contains(rec.StaleHosts, want.HostUID) {
+		if slices.Contains(rec.StaleHosts, staleHost(want.CellUID, want.HostUID)) {
 			return refuse(eristatus.ReasonStaleHostIncarnation, "host %s (%s) was replaced by a later incarnation", want.HostName, want.HostUID)
 		}
+
 		if newer {
 			// Before the checks below: a delayed request for an earlier
 			// binding is stale from here on, also if this one is refused.
@@ -223,9 +224,9 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		if len(want.Networks) == 0 {
 			if issued {
 				// Not decided against the authorization it has.
-				return status.Errorf(codes.Unavailable, "host %s reports no storage address (yet)", want.HostName)
+				return callerOwn{status.Errorf(codes.Unavailable, "host %s reports no storage address (yet)", want.HostName)}
 			}
-			return refuse(eristatus.ReasonProviderNotReady, "host %s reports no storage address a credential can be scoped to", want.HostName)
+			return callerOwn{refuse(eristatus.ReasonProviderNotReady, "host %s reports no storage address a credential can be scoped to", want.HostName)}
 		}
 		if err := r.checkAdmission("AuthorizeHost", id, want.Networks); err != nil {
 			return err
@@ -237,7 +238,7 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		return nil, status.Errorf(codes.NotFound, "attachment %s of volume %s is not published: no such volume", att, id)
 	}
 	if err != nil {
-		return nil, r.grpcError(err)
+		return nil, r.answer("AuthorizeHost", id, req.GetDelegation(), err)
 	}
 	return &volumeruntimev1alpha1.AuthorizeHostResponse{Credential: credential}, nil
 }
@@ -256,8 +257,8 @@ func (r *Runtime) recordBinding(l *locked, rec *record, a *attachment, want *bin
 		}
 	}
 	host := want.CellUID + "/" + want.HostName
-	if uid := a.Hosts[host]; uid != "" && uid != want.HostUID && !slices.Contains(rec.StaleHosts, uid) {
-		rec.StaleHosts = append(rec.StaleHosts, uid)
+	if uid := a.Hosts[host]; uid != "" && uid != want.HostUID && !slices.Contains(rec.StaleHosts, staleHost(want.CellUID, uid)) {
+		rec.StaleHosts = append(rec.StaleHosts, staleHost(want.CellUID, uid))
 	}
 	if a.Hosts == nil {
 		a.Hosts = map[string]string{}
@@ -269,6 +270,9 @@ func (r *Runtime) recordBinding(l *locked, rec *record, a *attachment, want *bin
 	}
 	return faults.Hit("rbdruntime.authorize.recorded")
 }
+
+// staleHost is a host incarnation of a cell in record.StaleHosts.
+func staleHost(cell, uid string) string { return cell + "/" + uid }
 
 // authorize brings the recorded binding of attachment att to issued (steps
 // 2 to 5) and returns its credential.
@@ -335,6 +339,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	}
 	a.Serial++
 	b.Networks = networks
+	a.grantNetworks(networks)
 	if err := save("numbered"); err != nil {
 		return nil, err
 	}
@@ -402,6 +407,7 @@ func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, 
 		// Recorded first: the caps follow the record, whatever dies.
 		r.log.Info("the authorized host's addresses changed", "volume", id, "attachment", att, "from", a.Binding.Networks, "to", networks)
 		a.Binding.Networks = networks
+		a.grantNetworks(networks)
 		if err := l.save(rec); err != nil {
 			return "", err
 		}

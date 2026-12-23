@@ -170,6 +170,11 @@ type Config struct {
 	// capability is not advertised, and core migrates no volume of the
 	// pool live.
 	ExperimentalWriterHandoff bool
+	// EnableDelegation implements Delegate and advertises the capability
+	// (eri.ectobase.dev/delegation; delegation.go). Off, Delegate is
+	// Unimplemented; a delegation on record stands all the same.
+	EnableDelegation bool
+
 	// FenceAuditInterval is how often every fence obligation's blocklist
 	// entry is checked, and added again if it is missing (a data-integrity
 	// incident when it was installed: FenceIncident); the first check runs
@@ -258,6 +263,7 @@ func (c *Config) complete() error {
 	if c.FenceAuditInterval == 0 {
 		c.FenceAuditInterval = DefaultFenceAuditInterval
 	}
+
 	if c.FenceRecordPool == "" {
 		c.FenceRecordPool = c.Pool
 	}

@@ -26,6 +26,9 @@ func (r *Runtime) identity() *identity.Server {
 		// Experimental (Config.ExperimentalWriterHandoff; handoff.go).
 		caps[capability.VolumeWriterHandoff] = "true"
 	}
+	if r.cfg.EnableDelegation {
+		caps[capability.Delegation] = "true"
+	}
 	return &identity.Server{
 		Services:     []string{volumeruntimev1alpha1.VolumeRuntime_ServiceDesc.ServiceName},
 		Capabilities: caps,

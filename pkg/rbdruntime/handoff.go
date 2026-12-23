@@ -228,6 +228,9 @@ func (r *Runtime) handOff(ctx context.Context, l *locked, rec *record, id, att s
 			}
 			r.log.Info("broke the old writer's exclusive lock", "volume", id, "owner", c.locker, "addr", c.addr)
 		}
+		// The caps upgrade comes next (Promote): in this write, so that a
+		// Fence knows of one that nobody recorded as done.
+		rec.Attachments[att].UpgradeBegun = true
 		if err := save(stepUnlocked); err != nil {
 			return nil, err
 		}

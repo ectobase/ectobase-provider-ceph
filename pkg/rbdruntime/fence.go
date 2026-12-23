@@ -39,6 +39,11 @@ import (
 // Unpublish, DeleteVolume or a restart do. A Fence that cannot record or
 // establish an entry fails: never does it answer OK for an exclusion
 // that may lapse.
+//
+// The volume's record judges the call first (subject.Record.Fence): one that it
+// refuses, or that changes nothing, cuts nothing off, host_addresses included.
+// With host_exclusion_required the answer waits for the proof that the lost host
+// is excluded (hostexclusion.go); everything else is durable by then.
 func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceRequest) (*volumeruntimev1alpha1.FenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -55,56 +60,79 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if rec == nil {
 			return errNoVolume
 		}
-		t, err := rec.tracker(id)
+		rc, err := rec.subject(id)
 		if err != nil {
 			return err
 		}
-		if err := t.Fence(id, upTo); err != nil {
+		if ok, err := rc.Fence(req); err != nil || !ok {
 			return err
 		}
+		before := rec.Tracker
+
 		b := r.newFenceBatch(ctx, id, req.GetReason(), upTo)
 		// A lost host first: every client at its addresses, whatever it
 		// holds (fenceHosts).
-		if ranges, err = r.fenceHosts(b, req.GetHostAddresses()); err != nil {
+		var refused []refusal
+		if ranges, refused, err = r.fenceHosts(b, req.GetHostAddresses()); err != nil {
 			return err
 		}
-		set := map[string]bool{}
-		if snap, ok := t.Snapshot(id); ok {
-			for att, h := range snap.Holders {
-				if h.Epoch <= upTo {
-					set[att] = true
-				}
-			}
-		}
-		if blocked, err = r.fence(b, l.ioctx, rec, set); err != nil {
+		set := holdersUpTo(rc.State(), upTo)
+		if blocked, err = r.cutOff(b, l, rec, set); err != nil {
 			return err
-		}
-		if err := b.establish(); err != nil {
-			return err
-		}
-		for att := range set {
-			if a := rec.Attachments[att]; a != nil {
-				a.revoked()
-			}
 		}
 		fenced = slices.Sorted(maps.Keys(set))
-		rec.setTracker(t, id)
+		// Pending until proved, in the same write: whatever happens next, the
+		// call repeated asks for the proof again.
+		var hosts []string
+		if req.GetHostExclusionRequired() {
+			hosts = hostCandidates(rec, before, set, upTo)
+		}
+		rec.settleHosts(upTo, hosts)
+		rec.setSubject(rc)
 		if err := l.save(rec); err != nil {
 			return err
 		}
 		if rec.Phase == phaseReady {
 			r.reapImage(ctx, id, func() (string, error) { return imageID(l.ioctx) })
 		}
-		return nil
+		if !req.GetHostExclusionRequired() {
+			return nil
+		}
+		if err := r.excludeHosts(b, rec, hosts, refused); err != nil {
+			return err
+		}
+		if len(hosts) == 0 {
+			return nil
+		}
+		rec.settleHosts(upTo, nil)
+		return l.save(rec)
 	})
 	if errors.Is(err, errNoVolume) {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
 	}
 	if err != nil {
-		return nil, r.grpcError(err)
+		return nil, r.answer("Fence", id, req.GetDelegation(), err)
 	}
 	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "blocklisted", blocked, "hostRanges", ranges, "reason", req.GetReason())
 	return &volumeruntimev1alpha1.FenceResponse{}, nil
+}
+
+// cutOff cuts the attachments in set off (fence), verifies every entry of b, and
+// marks their credentials revoked in rec, which the caller saves.
+func (r *Runtime) cutOff(b *fenceBatch, l *locked, rec *record, set map[string]bool) ([]string, error) {
+	blocked, err := r.fence(b, l.ioctx, rec, set)
+	if err != nil {
+		return nil, err
+	}
+	if err := b.establish(); err != nil {
+		return nil, err
+	}
+	for att := range set {
+		if a := rec.Attachments[att]; a != nil {
+			a.revoked()
+		}
+	}
+	return blocked, nil
 }
 
 // fence cuts the attachments in fenced of volume id off, and returns the
@@ -329,9 +357,9 @@ func hostEntry(addr string, protected []netip.Addr) (string, bool) {
 	return netip.AddrPortFrom(ip, 0).String() + "/0", true
 }
 
-// Unfence lifts the watermark. Deleted users stay deleted, and the fence
-// obligations stand: their entries go only on an operator's release on
-// evidence (ReleaseFence).
+// Unfence ends nothing here: a fence obligation stands until an operator
+// releases it on evidence (ReleaseFence), and the watermark is never lowered.
+// The volume's record still judges whose call it is.
 func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -343,20 +371,24 @@ func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.Unfenc
 		return nil, err
 	}
 	err := r.store.withLock(ctx, id, func(l *locked) error {
-		rec := l.rec
-		if rec == nil {
-			return nil
+		if l.rec == nil {
+			return errNoVolume
 		}
-		t, err := rec.tracker(id)
+		rc, err := l.rec.subject(id)
 		if err != nil {
 			return err
 		}
-		t.Unfence(id)
-		rec.setTracker(t, id)
-		return l.save(rec)
+		_, err = rc.Unfence(req)
+		return err
 	})
-	if err != nil && !errors.Is(err, errNoVolume) {
-		return nil, r.grpcError(err)
+	if errors.Is(err, errNoVolume) {
+		if req.GetDelegation() == nil {
+			return &volumeruntimev1alpha1.UnfenceResponse{}, nil
+		}
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
+	}
+	if err != nil {
+		return nil, r.answer("Unfence", id, req.GetDelegation(), err)
 	}
 	return &volumeruntimev1alpha1.UnfenceResponse{}, nil
 }

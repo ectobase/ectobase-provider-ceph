@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/ceph/go-ceph/rbd"
+	"google.golang.org/grpc"
 
 	"github.com/ectobase/ectobase/eri/conformance"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
@@ -19,8 +21,15 @@ import (
 )
 
 // TestConformance runs core's ERI VolumeRuntime suite against the real
-// server on the test cluster (spec §6).
-func TestConformance(t *testing.T) {
+// server on the test cluster (spec §6), with delegation, whose rows restart the
+// provider on the same cluster.
+func TestConformance(t *testing.T) { conform(t, true) }
+
+// TestConformanceWithoutDelegation runs it as the provider is by default: it
+// does not advertise delegation, and Delegate is Unimplemented.
+func TestConformanceWithoutDelegation(t *testing.T) { conform(t, false) }
+
+func conform(t *testing.T, delegation bool) {
 	raw := ocitest.Pattern(1<<20, 41)
 	src, err := registry.PushDisk(t.Context(), "disks/conformance", raw, "raw", "")
 	if err != nil {
@@ -56,9 +65,25 @@ func TestConformance(t *testing.T) {
 	// is refused: a lost host's addresses are single IPs.
 	ranges := []string{"192.0.2.10/32", "2001:db8::10/128"}
 	removeRangesLater(t, ranges...)
-	rt := newRuntime(t)
+	cfg := testConfig(t)
+	cfg.EnableDelegation = delegation
+	var rt *Runtime
+	var conn grpc.ClientConnInterface
+	start := func() {
+		if rt != nil {
+			rt.Close()
+		}
+		var err error
+		if rt, err = New(cfg); err != nil {
+			t.Fatal(err)
+		}
+		conn = eritest.Serve(t, rt.Register)
+	}
+	start()
+	t.Cleanup(func() { rt.Close() })
 	conformance.VolumeRuntime(t, conformance.VolumeRuntimeFixture{
-		Dial:             eritest.Dialer(eritest.Serve(t, rt.Register)),
+		Dial:             func(*testing.T) grpc.ClientConnInterface { return conn },
+		Restart:          func(*testing.T) { start() },
 		Source:           ociSourceOf(src.Reference),
 		OtherSource:      ociSourceOf(other.Reference),
 		OversizedSource:  ociSourceOf(oversized.Reference),
@@ -67,7 +92,9 @@ func TestConformance(t *testing.T) {
 		Eventually:       2 * time.Minute,
 		PollInterval:     200 * time.Millisecond,
 		HostAddresses:    []string{testHostAddr},
-		OpenIncident:     openIncident(rt),
+		OpenIncident: func(t *testing.T, scope, volumeID string, host *corev1alpha1.HostIncarnation) func() {
+			return openIncident(rt)(t, scope, volumeID, host)
+		},
 		HoldRevocation: func(_ *testing.T, att string) func() {
 			// Set from the test, read by the calls it makes after.
 			rt.revoking = func(a string) error {

@@ -120,6 +120,7 @@ type fenceRef struct {
 	// Pool is the RADOS pool of the volume (the VolumePool's provider).
 	Pool   string `json:"pool"`
 	Volume string `json:"volume"`
+
 	// Holder is attachment/<id> (the attachment's client: its sessions
 	// and its watch or lock), client/<gid> (a watcher or lock owner of the
 	// image no session tells: dead, or cut off from the monitors) or
@@ -493,6 +494,28 @@ func (r *Runtime) newFenceBatch(ctx context.Context, volume, reason string, upTo
 	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}}
 }
 
+// ref is the obligation of holder for b's fence.
+func (b *fenceBatch) ref(holder string) *fenceRef {
+	return &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Holder: holder, Reason: b.reason, UpTo: b.upTo}
+}
+
+// owe records ref on e, once for the same fence of the same holder, and returns
+// its new id, or "" if e has it. The caller saves the record.
+func (tx *obligationTx) owe(e *fenceEntry, ref *fenceRef) string {
+	for _, have := range e.Refs {
+		if have.same(ref) {
+			return ""
+		}
+	}
+	if e.Refs == nil {
+		e.Refs = map[string]*fenceRef{}
+	}
+	tx.o.Seq++
+	ref.Seq, ref.ID, ref.Since = tx.o.Seq, newRecordID("", tx.o.Seq), time.Now().UTC()
+	e.Refs[ref.ID] = ref
+	return ref.ID
+}
+
 // add records the obligation of holder on the entry, then adds the entry
 // to the OSD blocklist until cephLatest: the record comes first, so no
 // entry is ever listed until 2106 without one. A repeated call (the same
@@ -503,7 +526,7 @@ func (b *fenceBatch) add(holder string, isRange bool, addr string) error {
 	if err != nil {
 		return err
 	}
-	ref := &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Holder: holder, Reason: b.reason, UpTo: b.upTo}
+	ref := b.ref(holder)
 	err = b.r.store.withObligations(b.ctx, func(tx *obligationTx) error {
 		if tx.o.Entries == nil {
 			tx.o.Entries = map[string]*fenceEntry{}
@@ -517,14 +540,8 @@ func (b *fenceBatch) add(holder string, isRange bool, addr string) error {
 			// New, or being released: not installed until seen listed.
 			e.Installed = false
 		}
-		added := ""
-		if !slices.ContainsFunc(slices.Collect(maps.Values(e.Refs)), ref.same) {
-			if e.Refs == nil {
-				e.Refs = map[string]*fenceRef{}
-			}
-			tx.o.Seq++
-			ref.Seq, ref.ID, ref.Since = tx.o.Seq, newRecordID("", tx.o.Seq), time.Now().UTC()
-			e.Refs[ref.ID], added = ref, ref.ID
+		added := tx.owe(e, ref)
+		if added != "" {
 			if err := tx.save(); err != nil {
 				return err
 			}

@@ -6,9 +6,6 @@ package rbdruntime
 import (
 	"context"
 	"errors"
-	"maps"
-	"slices"
-	"strings"
 	"syscall"
 	"time"
 
@@ -217,9 +214,16 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 			r.noteDeletion(ctx, l, id)
 			return nil
 		}
-		if rec != nil && rec.Tracker != nil && len(rec.Tracker.Holders) > 0 {
-			holders := slices.Sorted(maps.Keys(rec.Tracker.Holders))
-			return eristatus.InUse("volume %s is still published to %s", id, strings.Join(holders, ", "))
+		if rec != nil {
+			// The state stays in the record until the volume is gone:
+			// nothing publishes, or delegates, one being deleted.
+			rc, err := rec.subject(id)
+			if err != nil {
+				return err
+			}
+			if err := rc.Delete(); err != nil {
+				return err
+			}
 		}
 		// This process's import is stopped, and its qemu-img's user
 		// revoked. The latest attempt's user, if another process (a

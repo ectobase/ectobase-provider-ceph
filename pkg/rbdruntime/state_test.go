@@ -53,7 +53,9 @@ func TestRecordRoundTrip(t *testing.T) {
 		ImportAttempts: 2,
 		Attachments:    map[string]*attachment{"att-1": {Epoch: 1, Mode: subject.Active}},
 	}
-	want.setTracker(tr, id)
+	if s, ok := tr.Snapshot(id); ok {
+		want.Tracker = &s
+	}
 
 	err := s.withLock(t.Context(), id, func(l *locked) error {
 		if l.rec != nil {
@@ -71,11 +73,11 @@ func TestRecordRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("read back %+v, want %+v", got, want)
 	}
-	restored, err := got.tracker(id)
+	restored, err := got.subject(id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := eristatus.Reason(restored.Acquire(id, "att-2", 1, subject.Active)); r != eristatus.ReasonFenced {
+	if r := eristatus.Reason(restored.Acquire(publishReq("att-2", id, 1, active))); r != eristatus.ReasonFenced {
 		t.Fatalf("the restored tracker answered %q at the fenced epoch, want FENCED", r)
 	}
 }

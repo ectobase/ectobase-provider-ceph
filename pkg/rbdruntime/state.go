@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"syscall"
 	"time"
@@ -81,15 +82,18 @@ type record struct {
 	// resolved to in the first attempt, when the source pins none: a later
 	// attempt imports it, not what the tag names by then.
 	Resolved string `json:"resolved,omitempty"`
-	// Tracker is the ERI subject state of the volume (backend tier).
+	// Tracker is the ERI subject state of the volume: its epochs, holders and
+	// last delegation. It is written with the rest of the record, so in one
+	// conditional write. A provider older than delegation refuses the state of
+	// a volume that was ever delegated (subject.SubjectState.Version).
 	Tracker *subject.SubjectState `json:"tracker,omitempty"`
 	// Attachments are the attachments ever published, by id.
 	Attachments map[string]*attachment `json:"attachments,omitempty"`
 	// Handoff is the volume's last writer handoff (handoff.go).
 	Handoff *handoff `json:"handoff,omitempty"`
-	// StaleHosts are the UIDs of the host incarnations that a newer binding
+	// StaleHosts are the host incarnations ("cell/UID") that a newer binding
 	// of an attachment replaced by a later one of the same name and cell
-	// (binding.go).
+	// (binding.go). They are a cell's: another cell cannot make one stale.
 	StaleHosts []string `json:"staleHosts,omitempty"`
 }
 
@@ -117,6 +121,9 @@ type attachment struct {
 	// Promoted: a read-write MIGRATION_TARGET whose handoff is done: its
 	// user has read-write caps (handoff.go); until then, read-only.
 	Promoted bool `json:"promoted,omitempty"`
+	// UpgradeBegun: the handoff of a target reached the step after which its
+	// caps are upgraded to read-write; saved before they are.
+	UpgradeBegun bool `json:"upgradeBegun,omitempty"`
 	// Binding is the newest host binding, nil before the first
 	// AuthorizeHost (binding.go).
 	Binding *binding `json:"binding,omitempty"`
@@ -129,6 +136,13 @@ type attachment struct {
 	// Clients are the client instances (ip:port/nonce) seen with a session
 	// of the attachment's user since the last exclusion (noteClients).
 	Clients []string `json:"clients,omitempty"`
+	// Networks are all the addresses that a credential of the attachment was
+	// ever good from, as /32s and /128s, sorted. They are saved before the
+	// caps that name them are set, and none is ever dropped (hostexclusion.go).
+	Networks []string `json:"networks,omitempty"`
+	// HostPending: a Fence asked for the exclusion of the attachment's host
+	// (host_exclusion_required), and it is not established yet.
+	HostPending bool `json:"hostPending,omitempty"`
 }
 
 // entity is the cephx entity of attachment a, whose id is att.
@@ -163,25 +177,21 @@ func (a *attachment) readOnlyCaps() bool {
 	return a.ReadOnly || (a.Mode == subject.MigrationTarget && !a.Promoted)
 }
 
-// tracker returns a backend-tier tracker holding the record's subject state
-// for volume id.
-func (r *record) tracker(id string) (*subject.Tracker, error) {
-	t := subject.NewTracker(subject.BackendTier)
-	if r.Tracker != nil {
-		if err := t.Restore(id, *r.Tracker); err != nil {
-			return nil, fmt.Errorf("volume %s's tracker state: %w", id, err)
-		}
+// subject returns volume id's epochs, holders and delegation, which judge every
+// request before it has an effect.
+func (r *record) subject(id string) (*subject.Record, error) {
+	rc, err := subject.LoadRecord(id, r.Tracker)
+	if err != nil {
+		return nil, fmt.Errorf("volume %s's subject state: %w", id, err)
 	}
-	return t, nil
+	return rc, nil
 }
 
-// setTracker stores t's state for volume id in the record.
-func (r *record) setTracker(t *subject.Tracker, id string) {
-	if s, ok := t.Snapshot(id); ok {
-		r.Tracker = &s
-	} else {
-		r.Tracker = nil
-	}
+// setSubject puts rc's state in the record, and reports whether it changed.
+func (r *record) setSubject(rc *subject.Record) bool {
+	before := r.Tracker
+	r.Tracker = rc.State()
+	return !reflect.DeepEqual(before, r.Tracker)
 }
 
 // errNoVolume: the volume's namespace does not exist.

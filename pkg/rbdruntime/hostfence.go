@@ -27,21 +27,22 @@ import (
 // tickets still work once it is back (spec §10).
 //
 // An address hostRanges refuses (a range wider than one address, the
-// provider host's or a Ceph daemon's, one outside Config.StorageCIDRs) is
-// logged as an error, and the others are still blocklisted. A repeated
+// provider host's or a Ceph daemon's, one outside Config.StorageCIDRs), or that
+// Ceph refuses, is returned with why, and the others are still blocklisted: it
+// fails a Fence that needs the host's exclusion (hostexclusion.go). A repeated
 // Fence records its obligation once (per volume, reason, up_to and
 // address) and adds the range again, which leaves a listed one as it is. Unfence removes none: the host is lost, and only
 // an operator's release on evidence (ReleaseFence) removes them. Several
 // volumes' Fences share one range: each is an obligation of its own, and
-// the range goes with the last. It returns the ranges it blocklisted.
-func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string) ([]string, error) {
+// the range goes with the last. It returns the ranges it blocklisted, too.
+func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string) ([]string, []refusal, error) {
 	if len(addrs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	id := b.volume
 	protected, err := r.cluster.protectedIPs()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ranges, refused := hostRanges(addrs, hostGuard{protected: protected, storage: r.cfg.StorageCIDRs})
 	for _, ref := range refused {
@@ -55,12 +56,12 @@ func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string) ([]string, error) {
 		r.log.Error("not blocklisting a lost host's address: Ceph refused it", "volume", id, "range", s.addr, "why", s.why)
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := r.cluster.blocklisted(len(done)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return done, nil
+	return done, slices.Concat(refused, skipped), nil
 }
 
 // blocklistHostRanges blocklists each range with add, and returns those it

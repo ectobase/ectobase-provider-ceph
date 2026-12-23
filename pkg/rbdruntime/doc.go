@@ -5,8 +5,8 @@
 //
 // Each volume is an RBD namespace, named by the volume id, in the pool of
 // its VolumePool, holding the image "disk". The volume's record (its first
-// size, its source, its import state, its attachments and its ERI subject
-// tracker) is the RADOS object "volume.<id>" in the provider's own
+// size, its source, its import state, its attachments and the state of its
+// ERI subject.Record) is the RADOS object "volume.<id>" in the provider's own
 // namespace "_ectobase-system", as JSON: no attachment's key reaches it.
 // Every call that reads or changes a record holds the record's advisory
 // exclusive cls_lock, so updates are serialized per volume and survive
@@ -14,6 +14,12 @@
 // client's (krbd, mapped exclusive) while the volume is in use: the
 // provider breaks it only for a holder it cut off (Fence, and a live
 // migration's writer handoff, handoff.go).
+//
+// Every verb of an attachment is judged by the subject.Record first, with the
+// request as it was received, and the record's new state is stored in the same
+// write as the volume's, before the call is OK. This is where a delegation is
+// enforced: whose call it is, and up to which epoch. delegation.go has what the
+// provider adds, hostexclusion.go when a lost host counts as excluded.
 //
 // A sourced volume is imported asynchronously from an OCI disk artifact
 // (package ocidisk). Each attachment gets its own cephx user
