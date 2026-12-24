@@ -6,6 +6,7 @@ package krbdplugin
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -50,6 +51,14 @@ import (
 const krbdEnv = "ECTOBASE_KRBD_TEST"
 
 func TestMain(m *testing.M) {
+	if dev := os.Getenv(uringEnv); dev != "" {
+		fmt.Fprintln(os.Stderr, uringWriter(dev))
+		os.Exit(1)
+	}
+	if of := os.Getenv(unstagerEnv); of != "" {
+		fmt.Fprintln(os.Stderr, unstager(of))
+		os.Exit(1)
+	}
 	if os.Getenv(krbdEnv) == "1" {
 		os.Exit(cephtest.Run(m))
 	}
@@ -455,7 +464,7 @@ func TestConformance(t *testing.T) {
 	host, dir, boot, dm := newTestHost(t), newStateDir(t), "boot-0", &undrainedMapper{devMapper: &ioctlMapper{dev: "/dev", mknod: mknod}}
 	var n *Plugin
 	var conn grpc.ClientConnInterface
-	start := func(t *testing.T) {
+	start := func(*testing.T) { // Its rows' own tests end before the next row.
 		var err error
 		if n, err = New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), CertFile: host.certFile, KeyFile: host.keyFile,
 			dm: dm, bootID: func() (string, error) { return boot, nil }, drainTimeout: 3 * time.Second}); err != nil {
@@ -480,7 +489,9 @@ func TestConformance(t *testing.T) {
 			},
 			FailFlush: func(t *testing.T, _ string) func() { return pauseOSDs(t) },
 			CutOff: func(t *testing.T, att string, answered bool) {
-				blocklistAddr(t, oneMapping(t, n, att).ClientAddr)
+				m := oneMapping(t, n, att)
+				blocklistAddr(t, m.ClientAddr)
+				readImage(t, m.Namespace, 0) // As in blocklist: the OSDs know it then.
 				// krbd answers every request of a client that is cut off: a device
 				// that does not is made up.
 				dm.undrained.Store(!answered)
@@ -526,7 +537,11 @@ func TestKrbdFencedClientStaysCutOff(t *testing.T) {
 // provider refuses here: the kernel client runs on the provider's own host.
 func fencedClientStaysCutOff(t *testing.T, reason string) {
 	c := cephtest.Shared(t)
-	cfg := rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)}
+	hostB := newTestHost(t)
+	hostB.incarnation = &corev1alpha1.HostIncarnation{Name: "host-B", Uid: "host-B-uid"} // eritest.Bind's.
+	hostB.issue(t)
+	cfg := rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
+		CellCA: func(string) (*x509.CertPool, error) { return hostB.cell.Roots, nil }}
 	rt, err := rbdruntime.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -684,7 +699,13 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); err != nil {
 		t.Fatalf("the new writer's authorization after the acknowledgement and the volume's resolution: %v", err)
 	}
-	if _, err := rt2.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: next, VolumeId: vol}); err != nil {
+	onB := &krbdFixture{unstageFixture: unstageFixture{host: hostB, dir: newStateDir(t), req: &volumepluginv1alpha1.StageRequest{AttachmentId: next, VolumeId: vol, Epoch: 2}}, vol: vol}
+	onB.restart(t)
+	signed, err := onB.unstage(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt2.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: next, VolumeId: vol, Epoch: 2, Statements: []*corev1alpha1.SignedStatement{signed}}); err != nil {
 		t.Fatal(err)
 	}
 

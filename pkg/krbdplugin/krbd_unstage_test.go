@@ -5,19 +5,26 @@ package krbdplugin
 
 import (
 	"bytes"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ceph/go-ceph/rbd"
 	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+	"github.com/ectobase/ectobase/eri/statement"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
@@ -92,6 +99,37 @@ func pauseOSDs(t *testing.T) (answer func()) {
 	return answer
 }
 
+// knowsThePause waits until f's kernel client has the map that pauses the OSDs. It
+// asks for it with a request: that one is answered, or waits for the pause's end.
+func knowsThePause(t *testing.T, f *krbdFixture) {
+	t.Helper()
+	m := oneMapping(t, f.n, f.att())
+	go func() { _ = os.WriteFile(fmt.Sprintf("/sys/bus/rbd/devices/%d/refresh", m.ID), []byte("1"), 0) }()
+	waitPaused(t, m.ClientID)
+}
+
+// waitPaused waits until the kernel's ceph client, client<gid>, has the map that
+// pauses the OSDs.
+func waitPaused(t *testing.T, client string) {
+	t.Helper()
+	eventually(t, "the client has the paused map", func() bool {
+		maps, _ := filepath.Glob(cephDebugfs + "/*." + client + "/osdmap")
+		if len(maps) != 1 {
+			t.Fatalf("the osdmap of %s: %v", client, maps)
+		}
+		b, err := os.ReadFile(maps[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var epoch, barrier, flags int
+		if _, err := fmt.Sscanf(string(b), "epoch %d barrier %d flags %v", &epoch, &barrier, &flags); err != nil {
+			t.Fatalf("%q: %v", b, err)
+		}
+		const pausedReadsAndWrites = 1<<2 | 1<<3
+		return flags&pausedReadsAndWrites == pausedReadsAndWrites
+	})
+}
+
 func blocklist(t *testing.T, f *krbdFixture) {
 	t.Helper()
 	_, addr := verifyDevice(t, f.dev, cephtest.Shared(t).Pool, f.vol, cephtest.Image)
@@ -134,6 +172,14 @@ func TestKrbdUnstageFlushes(t *testing.T) {
 // cached: UNSURE, settled, and nothing of the device stays.
 func TestKrbdUnstageOfABlocklistedClient(t *testing.T) {
 	requireKrbd(t)
+	// krbd reads a block that was never written without asking Ceph.
+	t.Run("never written", func(t *testing.T) {
+		f := newKrbdFixture(t)
+		clients := f.clients(t)
+		blocklist(t, f)
+		f.says(t, unsure, true, clients, "of a blocklisted client that never wrote")
+		f.gone(t)
+	})
 	for _, dirty := range []bool{false, true} {
 		t.Run(fmt.Sprintf("a cached write %v", dirty), func(t *testing.T) {
 			f := newKrbdFixture(t)
@@ -162,19 +208,68 @@ func TestKrbdUnstageOfABlocklistedClient(t *testing.T) {
 	}
 }
 
+// writeDirect writes a pattern to block device dev at off, past the page cache.
+func writeDirect(t *testing.T, dev string, off int64) {
+	t.Helper()
+	d := openDev(t, dev, false)
+	if _, err := d.WriteAt(pattern(9), off); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestKrbdUnstageWithoutAnAnswer: the cluster is out of reach: the device stays
 // and is not suspended for long, whatever the plugin waits for, and once the
 // cluster answers it is flushed.
 func TestKrbdUnstageWithoutAnAnswer(t *testing.T) {
 	requireKrbd(t)
-	t.Run("the read", func(t *testing.T) {
+	for _, written := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the probe, the first block written %v", written), func(t *testing.T) {
+			f := newKrbdFixture(t)
+			clients := f.clients(t)
+			if written {
+				writeDirect(t, f.dev, 0)
+			}
+			answer := pauseOSDs(t)
+			knowsThePause(t, f)
+			for range 2 {
+				start := time.Now()
+				f.unavailable(t, "while the cluster does not answer")
+				t.Logf("Unavailable after %v", time.Since(start))
+			}
+			if f.record().Drained {
+				t.Error("it is final before Ceph answered")
+			}
+			answer()
+			f.says(t, flushed, true, clients, "once the cluster answers")
+			f.gone(t)
+		})
+	}
+	// The probe has the last answer: the client learns of the pause with it. The
+	// unmap then waits, and no other volume of the host with it.
+	t.Run("the unmap", func(t *testing.T) {
 		f := newKrbdFixture(t)
 		clients := f.clients(t)
 		answer := pauseOSDs(t)
-		for range 2 {
-			start := time.Now()
-			f.unavailable(t, "while the cluster does not answer")
-			t.Logf("Unavailable after %v", time.Since(start))
+		f.unavailable(t, "whose unmap waits")
+		if rec := f.record(); !rec.Drained {
+			t.Fatalf("the record %+v: the unmap was not reached, the test shows nothing", rec)
+		}
+		// The mapping is off the kernel's list by now, its client is not gone.
+		f.unavailable(t, "whose unmap still waits")
+		f.restart(t)
+		f.unavailable(t, "whose unmap still waits, after a restart")
+		other := make(chan error, 1)
+		go func() { _, _, err := f.n.k.(*sysfsKernel).findDevice(mapSpec{}); other <- err }()
+		select {
+		case err := <-other:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("the lookup of another volume's device waits for the unmap")
 		}
 		answer()
 		f.says(t, flushed, true, clients, "once the cluster answers")
@@ -184,7 +279,9 @@ func TestKrbdUnstageWithoutAnAnswer(t *testing.T) {
 	// as the kernel's writeback is one.
 	t.Run("the drain", func(t *testing.T) {
 		f := newKrbdFixture(t)
+		writeDirect(t, f.dev, 3<<20) // Else nobody is asked for it.
 		answer := pauseOSDs(t)
+		knowsThePause(t, f)
 		read := make(chan error, 1)
 		go func() {
 			d, err := os.Open(f.dev)
@@ -227,25 +324,8 @@ func TestKrbdUnstageWithoutAnAnswer(t *testing.T) {
 // TestKrbdUnstageAfterAFence: by the provider, whose Fence deletes the client's
 // user too.
 func TestKrbdUnstageAfterAFence(t *testing.T) {
-	requireKrbd(t)
+	f, _, vr := newProvidedFixture(t)
 	c := cephtest.Shared(t)
-	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(rt.Close)
-	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
-	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: newStateDir(t)}, vol: newID("vol")}
-	f.restart(t)
-	if _, err := vr.CreateVolume(t.Context(), &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: f.vol, SizeBytes: 16 << 20}); err != nil {
-		t.Fatal(err)
-	}
-	f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 1, Mode: active}
-	pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.req.Connection = pub.GetConnection()
 	resp, err := f.n.Stage(t.Context(), f.req)
 	if err != nil {
 		t.Fatal(err)
@@ -270,6 +350,133 @@ func TestKrbdUnstageAfterAFence(t *testing.T) {
 	if resp, err := again.Stage(t.Context(), f.req); err == nil {
 		t.Fatalf("the fenced credential maps the volume: %v", resp)
 	}
+}
+
+// TestKrbdAFailedMapNeedsNoFence: the provider saw the client of a map that
+// failed, and its host cannot name it. The host's word that no client is left
+// releases the attachment, and nothing is blocklisted.
+func TestKrbdAFailedMapNeedsNoFence(t *testing.T) {
+	f, rt, vr := newProvidedFixture(t)
+	c := cephtest.Shared(t)
+	before := listed(t)
+	unpublish := func(signed ...*corev1alpha1.SignedStatement) error {
+		_, err := vr.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Statements: signed})
+		return err
+	}
+	ioctx, err := c.Admin(t).OpenIOContext(c.Pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	ioctx.SetNamespace(f.vol)
+	img, err := rbd.OpenImage(ioctx, cephtest.Image, rbd.NoSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = img.Close() }()
+	if err := img.LockAcquire(rbd.LockModeExclusive); err != nil {
+		t.Fatal(err)
+	}
+	// Each Unpublish reads the monitors' sessions, and puts those it sees on record.
+	stop, polled := make(chan struct{}), sync.WaitGroup{}
+	polled.Go(func() {
+		for {
+			if err := unpublish(); eristatus.Reason(err) != eristatus.ReasonReleaseRequired {
+				t.Errorf("Unpublish without a statement: %v", err)
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+		}
+	})
+	for range 20 {
+		if _, err := f.n.Stage(t.Context(), f.req); err == nil {
+			t.Error("the map did not fail")
+		}
+	}
+	close(stop)
+	polled.Wait()
+
+	if !f.says(t, flushed, true, nil, "after failed Stages").GetNoClientLeft() {
+		t.Fatal("the host does not say that no client is left")
+	}
+	signed, err := f.unstage(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unpublish(f.host.without(t, signed)); eristatus.Reason(err) != eristatus.ReasonReleaseRequired || !strings.Contains(err.Error(), "clients") {
+		t.Fatalf("without that word the release is %v: the provider saw no client, and the test shows nothing", err)
+	} else {
+		t.Logf("FACT without that word: %v", err)
+	}
+	if err := unpublish(signed); err != nil {
+		t.Fatalf("Unpublish with the host's word that no client is left: %v", err)
+	}
+	for entry := range listed(t) {
+		if _, was := before[entry]; !was {
+			t.Errorf("%s is blocklisted", entry)
+		}
+	}
+	owed, _, err := rt.FenceObligations(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, o := range owed {
+		if o.Volume == f.vol { // Other tests leave theirs.
+			t.Errorf("an obligation is left: %+v", o)
+		}
+	}
+}
+
+// without is signed without the word that no client is left.
+func (h *testHost) without(t *testing.T, signed *corev1alpha1.SignedStatement) *corev1alpha1.SignedStatement {
+	t.Helper()
+	st := &corev1alpha1.ReleaseStatement{}
+	cert, err := os.ReadFile(h.certFile)
+	key, kerr := os.ReadFile(h.keyFile)
+	if err := errors.Join(err, kerr, proto.Unmarshal(signed.GetStatement(), st)); err != nil {
+		t.Fatal(err)
+	}
+	st.NoClientLeft = false
+	signer, err := statement.NewSigner(cert, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if signed, err = signer.Sign(st); err != nil {
+		t.Fatal(err)
+	}
+	return signed
+}
+
+// newProvidedFixture is a host whose request to stage is of the real provider, on
+// a volume of its own.
+func newProvidedFixture(t *testing.T) (*krbdFixture, *rbdruntime.Runtime, volumeruntimev1alpha1.VolumeRuntimeClient) {
+	t.Helper()
+	requireKrbd(t)
+	c := cephtest.Shared(t)
+	host := newTestHost(t)
+	host.incarnation = &corev1alpha1.HostIncarnation{Name: "h", Uid: "h-uid"} // eritest.Bind's.
+	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
+		CellCA: func(string) (*x509.CertPool, error) { return host.cell.Roots, nil }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rt.Close)
+	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
+	f := &krbdFixture{unstageFixture: unstageFixture{host: host, dir: newStateDir(t)}, vol: newID("vol")}
+	f.restart(t)
+	if _, err := vr.CreateVolume(t.Context(), &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: f.vol, SizeBytes: 16 << 20}); err != nil {
+		t.Fatal(err)
+	}
+	f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 1, Mode: active}
+	pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.req.Connection = pub.GetConnection()
+	return f, rt, vr
 }
 
 // reboot takes every device of the attachment away, as a reboot of the host does,

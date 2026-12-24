@@ -5,7 +5,6 @@ package krbdplugin
 
 import (
 	"bytes"
-	"context"
 	"log/slog"
 	"os"
 	"strings"
@@ -15,12 +14,12 @@ import (
 	"github.com/ceph/go-ceph/rbd"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
 // Every read-write mapping is exclusive (CW.1, design §4.24): its
@@ -204,31 +203,8 @@ func TestKrbdManyExclusiveVolumes(t *testing.T) {
 // the mapping writing on; once unstaged it grows, and a new mapping has
 // the new size and the data.
 func TestKrbdExpandWhileMapped(t *testing.T) {
-	requireKrbd(t)
-	c := cephtest.Shared(t)
-	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(rt.Close)
-	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
-	ctx := t.Context()
-	vol, att := newID("vol"), newID("att")
-	if _, err := vr.CreateVolume(ctx, &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: vol, SizeBytes: 16 << 20}); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
-	})
-	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
-	})
-	n, _ := newPlugin(t)
-	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Connection: pub.GetConnection()}
+	f, _, vr := newProvidedFixture(t)
+	c, ctx, n, vol, req := cephtest.Shared(t), t.Context(), f.n, f.vol, f.req
 	unstageLater(t, n, req)
 	resp, err := n.Stage(ctx, req)
 	if err != nil {
@@ -252,20 +228,21 @@ func TestKrbdExpandWhileMapped(t *testing.T) {
 	ownedBy(t, vol, id)
 
 	_ = d.Close()
-	if _, err := n.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1}); err != nil {
+	signed, err := f.unstage(t)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := grow(); err != nil {
 		t.Fatalf("ExpandVolume once unstaged: %v", err)
 	}
+	if _, err := vr.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att(), VolumeId: vol, Epoch: 1, Statements: []*corev1alpha1.SignedStatement{signed}}); err != nil {
+		t.Fatal(err)
+	}
 	att2 := newID("att")
-	pub, err = eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
+	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2})
-	})
 	req2 := &volumepluginv1alpha1.StageRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active, Connection: pub.GetConnection()}
 	unstageLater(t, n, req2)
 	resp, err = n.Stage(ctx, req2)

@@ -4,11 +4,13 @@
 package krbdplugin
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -77,87 +79,55 @@ func eventually(t testing.TB, what string, ok func() bool) {
 	}
 }
 
-// dropMonSessions has the monitors close the session of client.<user>, which then
-// has to authenticate again, as after a partition.
+// dropMonSessions breaks the connections of client.<user> to the monitors, and
+// everybody else's here: it then has to authenticate again, as after a partition.
 func dropMonSessions(t testing.TB, user string) {
 	t.Helper()
-	monCmd(t, map[string]any{"prefix": "config set", "who": "mon", "name": "mon_session_timeout", "value": "1"})
-	defer monCmd(t, map[string]any{"prefix": "config rm", "who": "mon", "name": "mon_session_timeout"})
 	eventually(t, "the session of "+user+" is gone, or is a new one", func() bool {
+		if out, err := exec.Command("ss", "-K", "dport = :3300 or dport = :6789").CombinedOutput(); err != nil {
+			t.Fatalf("ss -K: %v (%s)", err, out)
+		}
 		return !slices.ContainsFunc(sessionsOf(t, user), func(s entitySession) bool { return !strings.HasPrefix(s.Status, "reclaim") })
 	})
 }
 
-// userCaps gives client.<user>, whose key is key, the caps of an attachment of vol,
-// and makes it if it is gone.
-func userCaps(t testing.TB, user, key, vol string, readOnly bool) {
-	t.Helper()
-	c := cephtest.Shared(t)
-	mon, osd := rbdconn.Caps(c.Pool, vol, cephtest.Image, c.ImageID(t, vol), nil, readOnly)
-	if c.UserExists(t, user) {
-		monCmd(t, map[string]any{"prefix": "auth caps", "entity": "client." + user, "caps": []string{"mon", mon, "osd", osd}})
-		return
-	}
-	cmd, _ := json.Marshal(map[string]any{"prefix": "auth add", "entity": "client." + user, "caps": []string{"mon", mon, "osd", osd}})
-	if _, info, err := c.Admin(t).MonCommandWithInputBuffer(cmd, []byte("[client."+user+"]\n\tkey = "+key+"\n")); err != nil {
-		t.Fatalf("auth add client.%s: %v (%s)", user, err, info)
-	}
-}
-
 // TestKrbdExcludedClientLetsGo: a blocklisted client whose host comes back lets go
 // of its device by itself, and says it settled, with what a Fence leaves its user
-// (rbdconn.ExcludedCaps), whatever connections it lost. The FACT lines say what
-// less would do: a client that has to log in again is told nothing without its
-// user, and with the monitors' caps alone that it is not permitted, which may have
-// other reasons. The device then stays.
+// (rbdconn.ExcludedCaps), whatever it lost. Measured on Linux 6.18: with the
+// monitors' caps alone, a client that lost its connections gets no ticket for the
+// OSDs, and no answer.
 func TestKrbdExcludedClientLetsGo(t *testing.T) {
 	requireKrbd(t)
 	monCmd(t, map[string]any{"prefix": "config set", "who": "osd", "name": "osd_max_markdown_count", "value": "1000"})
 	c := cephtest.Shared(t)
-	for name, leave := range map[string]func(t *testing.T, user, vol string){
-		"no user": func(t *testing.T, user, _ string) {
-			if err := c.RemoveUser(user); err != nil {
-				t.Fatal(err)
+	for _, lost := range []string{"nothing", "the OSDs", "the monitors", "both", "its tickets"} {
+		t.Run("lost "+lost, func(t *testing.T) {
+			const ttl = 30
+			if lost == "its tickets" {
+				for _, name := range []string{"auth_mon_ticket_ttl", "auth_service_ticket_ttl"} {
+					monCmd(t, map[string]any{"prefix": "config set", "who": "global", "name": name, "value": strconv.Itoa(ttl)})
+					t.Cleanup(func() { monCmd(t, map[string]any{"prefix": "config rm", "who": "global", "name": name}) })
+				}
 			}
-		},
-		"the monitors' caps": func(t *testing.T, user, _ string) {
-			monCmd(t, map[string]any{"prefix": "auth caps", "entity": "client." + user, "caps": []string{"mon", "allow r"}})
-		},
-		"a Fence's caps": func(t *testing.T, user, vol string) {
-			mon, osd := rbdconn.ExcludedCaps(c.Pool, vol, c.ImageID(t, vol), nil)
+			f := newKrbdFixture(t)
+			clients, user := f.clients(t), oneMapping(t, f.n, f.att()).User
+			blocklist(t, f)
+			mon, osd := rbdconn.ExcludedCaps(c.Pool, f.vol, c.ImageID(t, f.vol), nil)
 			monCmd(t, map[string]any{"prefix": "auth caps", "entity": "client." + user, "caps": []string{"mon", mon, "osd", osd}})
-		},
-	} {
-		for _, lost := range []string{"nothing", "the OSDs", "the monitors", "both"} {
-			t.Run(name+", lost "+lost, func(t *testing.T) {
-				f := newKrbdFixture(t)
-				clients, user := f.clients(t), oneMapping(t, f.n, f.att()).User
-				conn, err := rbdconn.Parse(f.req.GetConnection())
-				if err != nil {
-					t.Fatal(err)
-				}
-				blocklist(t, f)
-				leave(t, user, f.vol)
-				if lost == "the monitors" || lost == "both" {
-					dropMonSessions(t, user)
-				}
-				if lost == "the OSDs" || lost == "both" {
-					reconnect(t)
-				}
-				start := time.Now()
-				signed, err := f.unstage(t)
-				t.Logf("FACT an excluded client with %s that lost %s: Unstage after %v: statement %v, %v", name, lost, time.Since(start).Round(time.Millisecond), signed != nil, err)
-				if err != nil && name != "a Fence's caps" {
-					// Nothing else ends the read that waits: the test could not exit.
-					userCaps(t, user, conn.Key, f.vol, true)
-					defer t.Logf("FACT with its read caps back the client was answered")
-				}
-				// Not at once: the client looks for a monitor at growing intervals.
-				eventually(t, "Unstage answers", func() bool { _, err := f.unstage(t); return err == nil })
-				f.says(t, unsure, true, clients, "of an excluded client")
-				f.gone(t)
-			})
-		}
+			if lost == "its tickets" {
+				time.Sleep(2 * ttl * time.Second) // As long as they live, and one more life.
+			}
+			if lost != "nothing" && lost != "the OSDs" {
+				dropMonSessions(t, user)
+			}
+			if lost != "nothing" && lost != "the monitors" {
+				reconnect(t)
+			}
+			// Not at once: the client looks for a monitor at growing intervals.
+			eventually(t, "Unstage answers", func() bool { _, err := f.unstage(t); return err == nil })
+			f.says(t, unsure, true, clients, "of an excluded client")
+			f.gone(t)
+		})
 	}
 }
 
@@ -171,9 +141,18 @@ func TestKrbdForcedUnmap(t *testing.T) {
 			f := newKrbdFixture(t)
 			clients := f.clients(t)
 			id := oneMapping(t, f.n, f.att()).ID
+			writeDirect(t, f.dev, 0) // Else nobody is asked for it.
 			answer := pauseOSDs(t)
+			knowsThePause(t, f)
 			if waiting {
-				f.unavailable(t, "while Ceph does not answer") // Leaves its read waiting.
+				f.unavailable(t, "while Ceph does not answer")
+				d := openDev(t, f.n.k.Device(id), true)
+				// An open device keeps its client.
+				go func() { _, _ = d.ReadAt(make([]byte, 4096), 0); _ = d.Close() }()
+				eventually(t, "a read waits", func() bool {
+					b, err := os.ReadFile(fmt.Sprintf("/sys/block/rbd%d/inflight", id))
+					return err == nil && len(bytes.Fields(b)) == 2 && string(bytes.Fields(b)[0]) != "0"
+				})
 			}
 			start, done := time.Now(), make(chan error, 1)
 			go func() {
