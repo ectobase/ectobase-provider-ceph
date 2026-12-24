@@ -97,7 +97,7 @@ test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --a
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdplugin.test ./pkg/krbdplugin
 	echo 'TestKrbdOldKernelRefusesAES256K' > $(VMTEST_BIN)/krbdplugin.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
-	echo 'TestImportPublishStageRead' > $(VMTEST_BIN)/endtoend.test.run
+	echo 'TestImportPublishStageRead|TestHandoverRing' > $(VMTEST_BIN)/endtoend.test.run
 	$(call vmtest-driver,vm-krbd-6-12)
 
 # The package whose vendor directory nix/vendor-hash pins.

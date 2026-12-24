@@ -24,8 +24,12 @@ for test in sorted(os.listdir(bindir)):
     # <test>.skip, next to a binary, skips the tests it names.
     skip = open(f"{bindir}/{test}.skip").read().strip() if os.path.exists(f"{bindir}/{test}.skip") else ""
     args = "-test.v -test.count=1 -test.timeout=20m" + (f" -test.run '{only}'" if only else "") + (f" -test.skip '{skip}'" if skip else "")
-    status, out = hostA.execute(f"cd /tmp && {env} /root/{test} {args} 2>&1", timeout=1500)
-    hostA.log(f"=== {test} (exit {status}) ===\n{out}")
-    if status != 0:
+    # Into a file: a test with a request that waits in the kernel has said its last
+    # word, but does not end.
+    hostA.succeed(f"cd /tmp && {{ setsid sh -c \"{env} /root/{test} {args}; echo \\$? > /tmp/{test}.rc\" < /dev/null > /tmp/{test}.out 2>&1 & }}")
+    hostA.execute(f"timeout 1300 sh -c 'until [ -s /tmp/{test}.rc ] || grep -qE \"^(PASS|FAIL|panic: .*)$\" /tmp/{test}.out; do sleep 0.5; done; sleep 5'", timeout=1400)
+    status = hostA.execute(f"cat /tmp/{test}.rc 2>/dev/null")[1].strip() or "never"
+    hostA.log(f"=== {test} (exit {status}) ===\n" + hostA.succeed(f"cat /tmp/{test}.out"))
+    if status != "0":
         failed.append(test)
 assert not failed, f"failed: {failed}"
