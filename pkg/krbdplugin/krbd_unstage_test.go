@@ -6,6 +6,7 @@ package krbdplugin
 import (
 	"bytes"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/ceph/go-ceph/rbd"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
@@ -91,11 +94,39 @@ func (f *krbdFixture) gone(t *testing.T) {
 }
 
 // pauseOSDs makes the cluster answer no read or write until the returned func runs.
+// The OSD, which answers whoever does not know of it yet, tells them with its answer:
+// it has the map when pauseOSDs returns.
 func pauseOSDs(t *testing.T) (answer func()) {
 	t.Helper()
 	monCmd(t, map[string]any{"prefix": "osd set", "key": "pause"})
 	answer = sync.OnceFunc(func() { monCmd(t, map[string]any{"prefix": "osd unset", "key": "pause"}) })
 	t.Cleanup(answer)
+	admin, err := cephtest.Shared(t).Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Shutdown()
+	dump, _, err := admin.MonCommand([]byte(`{"prefix": "osd dump", "format": "json"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paused struct{ Epoch int }
+	if err := json.Unmarshal(dump, &paused); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the OSD has the paused map", func() bool {
+		out, _, err := admin.OsdCommand(0, [][]byte{[]byte(`{"prefix": "status", "format": "json"}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var osd struct {
+			Newest int `json:"newest_map,string"`
+		}
+		if err := json.Unmarshal(out, &osd); err != nil {
+			t.Fatal(err)
+		}
+		return osd.Newest >= paused.Epoch
+	})
 	return answer
 }
 
@@ -208,6 +239,18 @@ func TestKrbdUnstageOfABlocklistedClient(t *testing.T) {
 	}
 }
 
+// heldKernel closes unmaps as it is about to unmap, and goes on once on is closed.
+type heldKernel struct {
+	kernel
+	unmaps, on chan struct{}
+}
+
+func (k heldKernel) Unmap(id int) error {
+	close(k.unmaps)
+	<-k.on
+	return k.kernel.Unmap(id)
+}
+
 // writeDirect writes a pattern to block device dev at off, past the page cache.
 func writeDirect(t *testing.T, dev string, off int64) {
 	t.Helper()
@@ -247,17 +290,23 @@ func TestKrbdUnstageWithoutAnAnswer(t *testing.T) {
 			f.gone(t)
 		})
 	}
-	// The probe has the last answer: the client learns of the pause with it. The
-	// unmap then waits, and no other volume of the host with it.
+	// The unmap waits, and no other volume of the host with it.
 	t.Run("the unmap", func(t *testing.T) {
 		f := newKrbdFixture(t)
 		clients := f.clients(t)
+		k := heldKernel{kernel: f.n.k, unmaps: make(chan struct{}), on: make(chan struct{})}
+		f.n.k = k
+		first := make(chan error, 1)
+		go func() { _, err := f.unstage(t); first <- err }()
+		<-k.unmaps
 		answer := pauseOSDs(t)
-		f.unavailable(t, "whose unmap waits")
-		if rec := f.record(); !rec.Drained {
-			t.Fatalf("the record %+v: the unmap was not reached, the test shows nothing", rec)
+		tellThePause(t, f)
+		close(k.on)
+		if err := <-first; status.Code(err) != codes.Unavailable {
+			t.Fatalf("Unstage whose unmap waits: %v, want Unavailable", err)
 		}
-		// The mapping is off the kernel's list by now, its client is not gone.
+		// Its client is not gone.
+		eventually(t, "the mapping is off the kernel's list", func() bool { ms, err := f.n.mappingsOf(f.att()); return err == nil && len(ms) == 0 })
 		f.unavailable(t, "whose unmap still waits")
 		f.restart(t)
 		f.unavailable(t, "whose unmap still waits, after a restart")

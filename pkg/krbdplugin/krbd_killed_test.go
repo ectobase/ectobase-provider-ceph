@@ -63,8 +63,8 @@ func unstager(of string) error {
 // client. Once the volume is released, its next attachment maps it, also if the kill
 // ended the request that gives the image's lock back.
 func TestKrbdKilledWhileItUnmaps(t *testing.T) {
-	for _, unlocked := range []bool{true, false} {
-		t.Run(fmt.Sprintf("the lock was given back %v", unlocked), func(t *testing.T) {
+	for _, knows := range []bool{false, true} {
+		t.Run(fmt.Sprintf("its client knows that Ceph does not answer %v", knows), func(t *testing.T) {
 			f, _, vr := newProvidedFixture(t)
 			before := listed(t)
 			if _, err := f.n.Stage(t.Context(), f.req); err != nil {
@@ -104,8 +104,9 @@ func TestKrbdKilledWhileItUnmaps(t *testing.T) {
 				t.Fatalf("udevadm settle: %v: %s", err, out)
 			}
 			answer := pauseOSDs(t)
-			if !unlocked {
-				// Else the request to unlock is the one that tells the client.
+			if knows {
+				// Else one of its last requests is the one that tells it, and Ceph may have
+				// the lock back by then.
 				tellThePause(t, f)
 			}
 			if _, err := in.Write([]byte("\n")); err != nil {
@@ -132,8 +133,10 @@ func TestKrbdKilledWhileItUnmaps(t *testing.T) {
 			}
 			answer()
 			<-died
-			if owners := lockOwners(t, f.vol); (len(owners) == 0) != unlocked {
-				t.Fatalf("the image's lock is owned by %v: the test shows nothing", owners)
+			if owners := lockOwners(t, f.vol); knows && len(owners) == 0 {
+				t.Fatal("the kernel gave the image's lock back: the test shows nothing")
+			} else {
+				t.Logf("the image's lock is owned by %v", owners)
 			}
 			f.says(t, flushed, true, clients, "after the plugin was killed")
 			f.gone(t)
