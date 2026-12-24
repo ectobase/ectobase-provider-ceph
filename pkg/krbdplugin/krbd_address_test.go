@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -87,7 +88,8 @@ func TestKrbdFenceOfAClientThatNobodySees(t *testing.T) {
 		monCmd(t, map[string]any{"prefix": "config rm", "who": "mon", "name": "mon_session_timeout"})
 	})
 	c, ctx := cephtest.Shared(t), t.Context()
-	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)})
+	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
+		AttachmentKeyType: os.Getenv("ECTOBASE_ATTACHMENT_KEY_TYPE")}) // Set for a kernel without aes256k (nix/vmtest/krbd-6-12.py).
 	if err != nil {
 		t.Fatal(err)
 	}

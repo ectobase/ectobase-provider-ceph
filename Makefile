@@ -95,7 +95,7 @@ test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, 
 test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --attachment-key-type=aes, in NixOS VMs (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdplugin.test ./pkg/krbdplugin
-	echo 'TestKrbdOldKernelRefusesAES256K' > $(VMTEST_BIN)/krbdplugin.test.run
+	echo 'TestKrbdOldKernelRefusesAES256K|TestKrbdFenceOfAClientThatNobodySees' > $(VMTEST_BIN)/krbdplugin.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	echo 'TestImportPublishStageRead|TestHandoverRing' > $(VMTEST_BIN)/endtoend.test.run
 	$(call vmtest-driver,vm-krbd-6-12)
