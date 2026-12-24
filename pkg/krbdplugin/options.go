@@ -73,7 +73,7 @@ func (o *Options) complete() error {
 		o.Log = slog.Default()
 	}
 	if o.kernel == nil {
-		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev", mapTimeout: o.MapTimeout, nodeGrace: nodeGrace, mknod: mknod, log: o.Log}
+		o.kernel = &sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev", mapTimeout: o.MapTimeout, mknod: mknod, log: o.Log}
 	}
 	if o.dm == nil {
 		o.dm = &ioctlMapper{dev: "/dev", mknod: mknod}
@@ -132,11 +132,6 @@ func lookupGroup(g string) (int, error) {
 	}
 	return strconv.Atoi(grp.Gid)
 }
-
-// nodeGrace is how long a mapping's device node may take to appear before
-// the agent makes it (sysfsKernel.awaitDevice): devtmpfs makes it as the
-// device is added, udev changes it within a moment.
-const nodeGrace = 2 * time.Second
 
 // mknod is unix.Mknod.
 func mknod(path string, mode uint32, dev uint64) error {

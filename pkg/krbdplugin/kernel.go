@@ -120,9 +120,7 @@ type sysfsKernel struct {
 	// mapTimeout bounds a mapping: the kernel's mount_timeout, and the
 	// wait for its device.
 	mapTimeout time.Duration
-	// nodeGrace is how long Map waits for the kernel's /dev/rbd<N>
-	// (devtmpfs, udev) before it makes the node itself.
-	nodeGrace time.Duration
+
 	// mknod makes a device node: unix.Mknod; tests replace it.
 	mknod func(path string, mode uint32, dev uint64) error
 	log   *slog.Logger
@@ -270,15 +268,15 @@ func (k *sysfsKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 // awaitDevice returns the device id of spec's mapping: the mapping of this
 // image by this user (one per attachment), whose device node exists.
 //
-// The kernel makes /dev/rbd<N> on a devtmpfs /dev (udev may then change
-// its mode). A /dev that is no devtmpfs, a container's tmpfs as in a kind
-// node, never gets it: when the node has not appeared nodeGrace after the
-// mapping did, awaitDevice makes it from sysfs's major:minor, mode 0600
-// (share then sets the group's), and Unmap removes it.
+// The kernel makes /dev/rbd<N> on a devtmpfs /dev before the write that maps
+// returns (device_add waits for it; udev may then change its mode). So a node
+// that is missing now never comes: /dev is no devtmpfs but a container's tmpfs,
+// as in a kind node. awaitDevice makes it at once, as a live migration's guest
+// waits for it, from sysfs's major:minor, mode 0600 (share then sets the
+// group's), and Unmap removes it.
 func (k *sysfsKernel) awaitDevice(ctx context.Context, s mapSpec, deadline time.Time) (int, error) {
-	seen := map[int]time.Time{}
 	for {
-		id, ok, err := k.findDevice(s, seen)
+		id, ok, err := k.findDevice(s)
 		if err != nil {
 			return 0, err
 		}
@@ -297,32 +295,22 @@ func (k *sysfsKernel) awaitDevice(ctx context.Context, s mapSpec, deadline time.
 }
 
 // findDevice returns the id of spec's mapping whose device node exists, or
-// that it made the node of: a mapping first seen (seen, by id) nodeGrace
-// ago or longer. It holds k.mu, as Unmap does over the removal of a
+// that it made the node of. It holds k.mu, as Unmap does over the removal of a
 // mapping and of its node: the id of a removed mapping may be reused at
 // once, and a lookup in between would find the old node and lose it.
-func (k *sysfsKernel) findDevice(s mapSpec, seen map[int]time.Time) (int, bool, error) {
+func (k *sysfsKernel) findDevice(s mapSpec) (int, bool, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	ms, err := k.Mappings()
 	if err != nil {
 		return 0, false, err
 	}
-	now := time.Now()
 	for _, m := range ms {
 		if !m.matches(s) {
 			continue
 		}
 		if _, err := os.Stat(k.Device(m.ID)); err == nil {
 			return m.ID, true, nil
-		}
-		first, ok := seen[m.ID]
-		if !ok {
-			seen[m.ID] = now
-			continue
-		}
-		if now.Sub(first) < k.nodeGrace {
-			continue
 		}
 		there, made, err := k.makeNode(m.ID)
 		if err != nil {

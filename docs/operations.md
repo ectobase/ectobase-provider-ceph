@@ -495,8 +495,8 @@ Requirements:
 - **`/dev`: preferably the host's devtmpfs**, where the kernel makes
   `/dev/rbd<N>` as it maps (the chart mounts the host's `/dev`). In a
   container whose `/dev` is a tmpfs (a kind node's, which the chart's
-  hostPath then is) the node never appears: when it has not 2 s after the
-  mapping did, the agent makes it from `/sys/bus/rbd/devices/<N>/major`
+  hostPath then is) the node never appears: if it is not there once the
+  kernel has mapped, the agent makes it from `/sys/bus/rbd/devices/<N>/major`
   and `minor` (mode 0600, then `--device-group`'s 0660) and removes it
   after the unmap. Nodes made before a restart of the agent stay after
   their unmap; the next mapping of the same id uses them (rbd's single

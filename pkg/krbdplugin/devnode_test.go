@@ -59,7 +59,7 @@ func newDevNodeKernel(t *testing.T, id int, s mapSpec, major, minor int) *devNod
 		}
 	}
 	k := &devNodeKernel{}
-	k.sysfsKernel = &sysfsKernel{bus: bus, dev: dev, mapTimeout: 5 * time.Second, nodeGrace: 50 * time.Millisecond, log: slog.Default(),
+	k.sysfsKernel = &sysfsKernel{bus: bus, dev: dev, mapTimeout: 5 * time.Second, log: slog.Default(),
 		mknod: func(path string, mode uint32, dev uint64) error {
 			k.mu.Lock()
 			k.calls = append(k.calls, mknodCall{path, mode, dev})
@@ -81,21 +81,18 @@ func devNodeSpec() mapSpec {
 }
 
 // A /dev that is no devtmpfs (a container's tmpfs, as in a kind node)
-// never gets /dev/rbd<N>: after the grace, awaitDevice (Map, once the
-// mapping is added) makes the node from sysfs's major:minor, a block
-// device of mode 0600 (share sets the group's).
+// never gets /dev/rbd<N>: awaitDevice (Map, once the mapping is added) makes
+// the node from sysfs's major:minor, a block device of mode 0600 (share sets
+// the group's). At its first look, its deadline over: a guest in migration
+// waits for it.
 func TestMapMakesAMissingDeviceNode(t *testing.T) {
 	k := newDevNodeKernel(t, 3, devNodeSpec(), 251, 48)
-	start := time.Now()
-	id, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(k.mapTimeout))
+	id, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if id != 3 {
 		t.Fatalf("awaitDevice = %d, want 3", id)
-	}
-	if waited := time.Since(start); waited < k.nodeGrace {
-		t.Fatalf("awaitDevice made the node after %v, before the grace of %v", waited, k.nodeGrace)
 	}
 	want := []mknodCall{{filepath.Join(k.dev, "rbd3"), unix.S_IFBLK | 0o600, unix.Mkdev(251, 48)}}
 	if got := k.mknods(); len(got) != 1 || got[0] != want[0] {
@@ -103,15 +100,12 @@ func TestMapMakesAMissingDeviceNode(t *testing.T) {
 	}
 }
 
-// A node the kernel makes within the grace (devtmpfs, udev) is used as it
-// is.
+// The node the kernel made (devtmpfs) is used as it is.
 func TestMapUsesTheKernelsDeviceNode(t *testing.T) {
 	k := newDevNodeKernel(t, 3, devNodeSpec(), 251, 48)
-	k.nodeGrace = 5 * time.Second
-	go func() {
-		time.Sleep(30 * time.Millisecond)
-		_ = os.WriteFile(filepath.Join(k.dev, "rbd3"), nil, 0o600)
-	}()
+	if err := os.WriteFile(filepath.Join(k.dev, "rbd3"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if id, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(k.mapTimeout)); err != nil || id != 3 {
 		t.Fatalf("awaitDevice = %d, %v; want 3", id, err)
 	}
@@ -146,18 +140,6 @@ func TestUnmapRemovesTheDeviceNodeItMade(t *testing.T) {
 	}
 	if _, err := os.Stat(node); err != nil {
 		t.Fatalf("Unmap removed the kernel's node: %v", err)
-	}
-}
-
-// The node's default grace is a moment, well within a map's timeout.
-func TestDefaultNodeGrace(t *testing.T) {
-	n, err := New(Options{StateDir: t.TempDir()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	k := n.k.(*sysfsKernel)
-	if k.nodeGrace <= 0 || k.nodeGrace > 5*time.Second || k.mknod == nil {
-		t.Fatalf("the sysfs kernel's node grace %v, mknod set %v", k.nodeGrace, k.mknod != nil)
 	}
 }
 
