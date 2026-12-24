@@ -372,6 +372,7 @@ instance).
 | `--import-throughput-window`, `--import-throughput-grace` | `1m`, `1m` | the window the floor is averaged over, and how long after the download's start it applies |
 | `--attachment-key-type` | none (the monitors' `auth_preferred_cipher`) | the key type of the attachments' users, `aes` or `aes256k`: `aes` for hosts whose kernel cannot use `aes256k` keys (*Key types and the hosts' kernel*) |
 | `--experimental-volume-writer-handoff` | off | let core migrate the pool's volumes live (advertises `eri.ectobase.dev/volume-writer-handoff`) on Ceph 20.2: experimental (*Live migration*) |
+| `--handover-deadline` | `5s` | how long a live migration's target waits, with its guest paused, for the source's host to let go of a volume; then the source is fenced. It bounds the pause only: the target never writes before the source let go or is fenced (*Live migration*) |
 | `--cell-ca` | none | the CA of a cell whose hosts use the pool, `<ComputeCell UID>=<PEM file>` (repeatable, once per cell; no two cells may share a CA). Without it no release statement of the cell's hosts counts, and their volumes leave them only by a Fence (*How a holder ends*). The file is read at every use |
 | `--runtime-endpoint` | `unix:///run/ectobase/ceph-volume-runtime.sock` | the in-process VolumeRuntime's socket, mode 0600 |
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |

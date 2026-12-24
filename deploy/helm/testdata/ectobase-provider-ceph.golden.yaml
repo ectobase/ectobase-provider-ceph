@@ -582,6 +582,7 @@ spec:
             - "--experimental-volume-writer-handoff=false"
             - "--fence-blocklists-hosts=false"
             - "--fence-session-grace=10s"
+            - "--handover-deadline=5s"
             - "--import-min-throughput=1048576"
             - "--import-retry-backoff=30s"
             - "--import-throughput-grace=1m"

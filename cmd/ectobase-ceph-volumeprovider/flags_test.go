@@ -93,12 +93,22 @@ func TestParseFlagsCoreDefaults(t *testing.T) {
 	o := c.options
 	if o.DisableLeaderElection || o.LeaderElectionNamespace != runtimev1alpha1.ProviderNamespace ||
 		o.ResyncInterval != volumeprovider.DefaultResyncInterval || o.CallTimeout != volumeprovider.DefaultCallTimeout ||
+		o.HandoverDeadline != volumeprovider.DefaultHandoverDeadline ||
 		o.MetricsBindAddress != "0" || o.ReachableFrom != nil || o.Labels != nil {
 		t.Fatalf("defaults %+v", o)
 	}
 	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout || c.ceph.EnableDelegation ||
 		c.ceph.FenceObligationLimit != rbdruntime.DefaultFenceObligationLimit || len(o.Cells) != 0 {
 		t.Fatalf("ceph defaults %+v", c.ceph)
+	}
+}
+
+// TestParseFlagsHandoverDeadline: how long a live migration waits for its source
+// is the operator's to set.
+func TestParseFlagsHandoverDeadline(t *testing.T) {
+	c, err := parseFlags(append(slices.Clone(required), "--handover-deadline=8s"))
+	if err != nil || c.options.HandoverDeadline != 8*time.Second {
+		t.Fatalf("--handover-deadline=8s: %v, %+v", err, c)
 	}
 }
 

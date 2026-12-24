@@ -102,6 +102,7 @@ volumeprovider:
     fence-obligation-limit: ""
     fence-record-pool: ""
     fence-session-grace: 10s
+    handover-deadline: 5s
     import-min-throughput: 1048576
     import-retry-backoff: 30s
     import-throughput-grace: 1m
