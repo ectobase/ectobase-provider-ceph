@@ -5,11 +5,13 @@ package rbdruntime
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ceph/go-ceph/rados"
+	"github.com/ceph/go-ceph/rbd"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -170,6 +172,122 @@ func TestAReleaseLeavesAnothersLock(t *testing.T) {
 			t.Fatalf("the lock's owners %v, were %v", again, owners)
 		}
 	})
+}
+
+// TestAStatementNamesALivingWriter: a host may say of any client that it is gone,
+// also of the volume's running writer. That one keeps the image's lock, and writes
+// on.
+func TestAStatementNamesALivingWriter(t *testing.T) {
+	// writer is a client of the target, promoted, that has the lock.
+	writer := func(t *testing.T, f *handoverFixture) (*rbd.Image, []string) {
+		t.Helper()
+		img, err := openAs(t, f.tgtKey, f.vol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = img.Close() })
+		f.write(t, img, "the target", 3)
+		return img, nameOwners(t, f.rt, f.vol)
+	}
+	stays := func(t *testing.T, f *handoverFixture, img *rbd.Image, names []string) {
+		t.Helper()
+		if again := nameOwners(t, f.rt, f.vol); len(names) != 1 || !slices.Equal(again, names) {
+			t.Fatalf("the lock's owners %v, were %v", again, names)
+		}
+		f.write(t, img, "the living writer", 4)
+	}
+	unpublish := func(t *testing.T, f *handoverFixture, att string, epoch int64, clients ...string) {
+		t.Helper()
+		signed, err := saysOf(f.rt, att, f.vol, &corev1alpha1.ReleaseStatement{Outcome: flushed, Settled: true, Clients: clients, NoClientLeft: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: f.vol, Epoch: epoch, Statements: signed}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit := func(t *testing.T, f *handoverFixture, change func(*record)) {
+		t.Helper()
+		if err := f.rt.store.withLock(t.Context(), f.vol, func(l *locked) error { change(l.rec); return l.save(l.rec) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, begun := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the source, by its target, a Promote begun %v", begun), func(t *testing.T) {
+			f := newHandoverFixture(t)
+			names := nameOwners(t, f.rt, f.vol)
+			// No call leaves both with the right to write: the guard is for a bug.
+			edit(t, f, func(rec *record) { rec.Attachments[f.tgt].UpgradeBegun = begun })
+			unpublish(t, f, f.tgt, 2, names...)
+			stays(t, f, f.srcImg, names)
+		})
+	}
+	t.Run("the target, by a repeated release of the source", func(t *testing.T) {
+		f := newHandoverFixture(t)
+		if _, err := f.letGo(t, f.rt); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.promote(t, f.rt); err != nil {
+			t.Fatal(err)
+		}
+		img, names := writer(t, f)
+		unpublish(t, f, f.src, 1, names...)
+		stays(t, f, img, names)
+	})
+	t.Run("the target, by a release that a crash left unfinished", func(t *testing.T) {
+		f := newHandoverFixture(t)
+		if _, err := f.letGo(t, f.rt); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.promote(t, f.rt); err != nil {
+			t.Fatal(err)
+		}
+		img, names := writer(t, f)
+		admin, err := f.rt.cluster.ioctx(f.vol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer admin.Destroy()
+		_, owners, err := imageLockers(admin.IOContext)
+		if err != nil || len(owners) != 1 {
+			t.Fatalf("the lock's owners: %+v, %v", owners, err)
+		}
+		edit(t, f, func(rec *record) {
+			rec.Attachments[f.src].DeadLocks = []lockOwner{{Locker: owners[0].locker, Cookie: owners[0].cookie, Addr: owners[0].addr}}
+			rec.Attachments[f.tgt].Clients = names
+		})
+		if err := f.rt.tidyVolume(t.Context(), f.vol); err != nil {
+			t.Fatal(err)
+		}
+		stays(t, f, img, names)
+		if rec, _ := recordOf(t, f.rt, f.vol); rec.unfinished() {
+			t.Error("the release stays unfinished")
+		}
+	})
+}
+
+// nameOwners are the clients that own the lock of volume id's image, as a statement
+// names them.
+func nameOwners(t *testing.T, rt *Runtime, id string) (names []string) {
+	t.Helper()
+	ioctx, err := rt.cluster.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	_, owners, err := imageLockers(ioctx.IOContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range owners {
+		name, err := canonAddr(c.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	return names
 }
 
 // breakLock breaks the image's exclusive lock, whoever has it.

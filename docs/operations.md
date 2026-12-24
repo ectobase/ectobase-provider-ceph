@@ -712,7 +712,9 @@ record and the attachment's user is deleted, and before it answers. It breaks ex
 client had, and nobody is blocklisted for it. A release that is repeated after a crash
 finishes it. The lock of any other client stays, and the provider logs `the image's
 exclusive lock has an owner that the released host did not name`: the next mapping
-fails until a Fence breaks it.
+fails until a Fence breaks it. A host may name a client that is not its own. So no
+lock is broken while another attachment of the volume may write, nor one whose owner
+is on record for an attachment that is not released; the provider logs that too.
 
 ## Live migration (experimental)
 

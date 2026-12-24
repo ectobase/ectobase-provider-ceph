@@ -112,6 +112,9 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 // but not if the plugin is killed while that request waits for Ceph. The next
 // client cannot tell such an owner from one that lives: it would have to blocklist
 // it, may not, and its mapping fails.
+//
+// The host may name any client, also one of another holder's. So nothing is noted
+// while another attachment may write: the lock is that one's.
 func (r *Runtime) noteDeadLocks(ioctx *rados.IOContext, rec *record, id, att string, gone []string) error {
 	_, owners, err := imageLockers(ioctx)
 	if err != nil {
@@ -124,20 +127,36 @@ func (r *Runtime) noteDeadLocks(ioctx *rados.IOContext, rec *record, id, att str
 		if uint64(c.gid) == r.cluster.self() {
 			continue
 		}
-		if addr, err := canonAddr(c.addr); err == nil && slices.Contains(gone, addr) {
+		addr, err := canonAddr(c.addr)
+		named := err == nil && slices.Contains(gone, addr)
+		switch others := rec.othersMayWrite(att); {
+		case named && (others || rec.othersClient(att, addr)):
+			r.log.Warn("the released host says that a client is gone which may be another attachment's: the image's exclusive lock stays with it", "volume", id, "attachment", att, "owner", c.locker, "addr", c.addr)
+		case named:
 			a.DeadLocks = append(a.DeadLocks, lockOwner{Locker: c.locker, Cookie: c.cookie, Addr: c.addr})
-		} else if !rec.othersCouldWrite(att) {
+		case !others:
 			r.log.Warn("the image's exclusive lock has an owner that the released host did not name: it stays, and no other host maps the volume read-write until a Fence breaks it", "volume", id, "attachment", att, "owner", c.locker, "addr", c.addr)
 		}
 	}
 	return nil
 }
 
-// othersCouldWrite reports whether an attachment other than att, not released,
-// may own the image's exclusive lock.
-func (r *record) othersCouldWrite(att string) bool {
+// othersMayWrite reports whether an attachment other than att, neither released nor
+// fenced, may have the right to write, and so the image's exclusive lock.
+func (r *record) othersMayWrite(att string) bool {
 	for o, a := range r.Attachments {
-		if o != att && !a.Released && a.couldWrite() {
+		if o != att && !a.Released && a.authorized() && a.couldWrite() {
+			return true
+		}
+	}
+	return false
+}
+
+// othersClient reports whether the client addr is on record for an attachment other
+// than att that is not released.
+func (r *record) othersClient(att, addr string) bool {
+	for o, a := range r.Attachments {
+		if o != att && !a.Released && slices.Contains(slices.Concat(a.Clients, a.HostClients), addr) {
 			return true
 		}
 	}
@@ -146,9 +165,12 @@ func (r *record) othersCouldWrite(att string) bool {
 
 // breakDeadLocks takes the image's exclusive lock from the owners in
 // a.DeadLocks, and from no other: whoever took it since has another name or
-// cookie. The attachment's users are deleted before, so that none of them takes it
-// again. Nobody is blocklisted. The caller saves the record.
-func (r *Runtime) breakDeadLocks(ioctx *rados.IOContext, id, att string, a *attachment) error {
+// cookie. Another attachment may have the right to write by now, after a crash: a
+// client on record for one keeps the lock. The attachment's users are deleted
+// before, so that none of them takes it again. Nobody is blocklisted. The caller
+// saves the record.
+func (r *Runtime) breakDeadLocks(ioctx *rados.IOContext, rec *record, id, att string) error {
+	a := rec.Attachments[att]
 	if len(a.DeadLocks) == 0 {
 		return nil
 	}
@@ -158,6 +180,10 @@ func (r *Runtime) breakDeadLocks(ioctx *rados.IOContext, id, att string, a *atta
 	}
 	for _, c := range owners {
 		if !slices.Contains(a.DeadLocks, lockOwner{Locker: c.locker, Cookie: c.cookie, Addr: c.addr}) {
+			continue
+		}
+		if addr, err := canonAddr(c.addr); err != nil || rec.othersClient(att, addr) {
+			r.log.Warn("the image's exclusive lock stays: its owner is on record for another attachment", "volume", id, "attachment", att, "owner", c.locker, "addr", c.addr)
 			continue
 		}
 		if err := breakLock(ioctx, header, c); err != nil {
@@ -334,7 +360,7 @@ func (r *Runtime) tidy(ctx context.Context, l *locked, id string) error {
 				return err
 			}
 		}
-		if err := r.breakDeadLocks(l.ioctx, id, att, a); err != nil {
+		if err := r.breakDeadLocks(l.ioctx, rec, id, att); err != nil {
 			return err
 		}
 		a.UsersLeft, changed = false, true

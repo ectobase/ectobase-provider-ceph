@@ -349,7 +349,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 	if err := r.deleteUsers(id, att, a); err != nil {
 		return nil, r.notReady(err)
 	}
-	if err := r.breakDeadLocks(l.ioctx, id, att, a); err != nil {
+	if err := r.breakDeadLocks(l.ioctx, rec, id, att); err != nil {
 		return nil, r.notReady(err)
 	}
 	// With the serial, before the credential exists: who may write, and that what
