@@ -165,9 +165,20 @@ type attachment struct {
 	// UsersLeft: the attachment is released, and its users are not deleted yet
 	// (tidy).
 	UsersLeft bool `json:"usersLeft,omitempty"`
+	// DeadLocks are the owners of the image's exclusive lock that the host said are
+	// gone, until the lock is broken (breakDeadLocks).
+	DeadLocks []lockOwner `json:"deadLocks,omitempty"`
 	// HostPending: a Fence asked for the exclusion of the attachment's host
 	// (host_exclusion_required), and it is not established yet.
 	HostPending bool `json:"hostPending,omitempty"`
+}
+
+// lockOwner is an owner of an image's exclusive lock: its client instance
+// (client.<gid>) and address, and the lock's cookie.
+type lockOwner struct {
+	Locker string `json:"locker"`
+	Cookie string `json:"cookie"`
+	Addr   string `json:"addr"`
 }
 
 // entity is the cephx entity of attachment a, whose id is att.

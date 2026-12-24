@@ -121,7 +121,7 @@ func (r *Runtime) reapAll(ctx context.Context) {
 		if err != nil || rec == nil {
 			continue
 		}
-		if rec.usersLeft() {
+		if rec.unfinished() {
 			// What tidyLater did not finish.
 			if err := r.tidyVolume(ctx, id); err != nil {
 				r.recoverFrom(err)

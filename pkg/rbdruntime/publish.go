@@ -203,8 +203,9 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			return err
 		}
 		// The user of a target that never could write goes in any case: its host
-		// may still have the key.
-		if rec.targetWaits() && !rec.Attachments[att].neverRaised() {
+		// may still have the key. And no target could map the volume beside a dead
+		// client's lock.
+		if a := rec.Attachments[att]; rec.targetWaits() && !a.neverRaised() && (a == nil || len(a.DeadLocks) == 0) {
 			return nil
 		}
 		return r.tidy(ctx, l, id)
@@ -250,7 +251,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
 	}
-	usersLeft := false
+	unfinished := false
 	resp := &volumeruntimev1alpha1.PromoteResponse{}
 	err := r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
@@ -290,7 +291,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		}
 		before := rec.Tracker
 		changed := rec.setSubject(rc)
-		usersLeft = rec.usersLeft()
+		unfinished = rec.unfinished()
 		if held == nil && !changed {
 			return nil // promoted already: nothing new is granted
 		}
@@ -355,7 +356,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 	if err != nil {
 		return nil, r.answer("Promote", id, req.GetDelegation(), err)
 	}
-	if usersLeft {
+	if unfinished {
 		r.tidyLater(id)
 	}
 	return resp, nil

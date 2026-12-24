@@ -10,6 +10,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ceph/go-ceph/rados"
+
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -95,8 +97,75 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
 		return err
 	}
+	if a.couldWrite() {
+		if err := r.noteDeadLocks(l.ioctx, rec, id, att, gone); err != nil {
+			return err
+		}
+	}
 	a.Clients, a.Excluded, a.HostClients, a.Networks, a.Outcome = nil, nil, nil, nil, st.GetOutcome().String()
 	r.log.Info("the host let go", "volume", id, "attachment", att, "revision", a.Binding.Revision, "host", a.Binding.HostName, "hostUID", a.Binding.HostUID, "outcome", a.Outcome, "clients", gone)
+	return nil
+}
+
+// noteDeadLocks notes which of the clients gone, that attachment att's host let go
+// of, still own the image's exclusive lock. The kernel gives it back as it unmaps,
+// but not if the plugin is killed while that request waits for Ceph. The next
+// client cannot tell such an owner from one that lives: it would have to blocklist
+// it, may not, and its mapping fails.
+func (r *Runtime) noteDeadLocks(ioctx *rados.IOContext, rec *record, id, att string, gone []string) error {
+	_, owners, err := imageLockers(ioctx)
+	if err != nil {
+		return err
+	}
+	gone = mergeAddrs(nil, gone)
+	a := rec.Attachments[att]
+	a.DeadLocks = nil
+	for _, c := range owners {
+		if uint64(c.gid) == r.cluster.self() {
+			continue
+		}
+		if addr, err := canonAddr(c.addr); err == nil && slices.Contains(gone, addr) {
+			a.DeadLocks = append(a.DeadLocks, lockOwner{Locker: c.locker, Cookie: c.cookie, Addr: c.addr})
+		} else if !rec.othersCouldWrite(att) {
+			r.log.Warn("the image's exclusive lock has an owner that the released host did not name: it stays, and no other host maps the volume read-write until a Fence breaks it", "volume", id, "attachment", att, "owner", c.locker, "addr", c.addr)
+		}
+	}
+	return nil
+}
+
+// othersCouldWrite reports whether an attachment other than att, not released,
+// may own the image's exclusive lock.
+func (r *record) othersCouldWrite(att string) bool {
+	for o, a := range r.Attachments {
+		if o != att && !a.Released && a.couldWrite() {
+			return true
+		}
+	}
+	return false
+}
+
+// breakDeadLocks takes the image's exclusive lock from the owners in
+// a.DeadLocks, and from no other: whoever took it since has another name or
+// cookie. The attachment's users are deleted before, so that none of them takes it
+// again. Nobody is blocklisted. The caller saves the record.
+func (r *Runtime) breakDeadLocks(ioctx *rados.IOContext, id, att string, a *attachment) error {
+	if len(a.DeadLocks) == 0 {
+		return nil
+	}
+	header, owners, err := imageLockers(ioctx)
+	if err != nil {
+		return err
+	}
+	for _, c := range owners {
+		if !slices.Contains(a.DeadLocks, lockOwner{Locker: c.locker, Cookie: c.cookie, Addr: c.addr}) {
+			continue
+		}
+		if err := breakLock(ioctx, header, c); err != nil {
+			return err
+		}
+		r.log.Info("broke the exclusive lock of a client that its host let go of", "volume", id, "attachment", att, "owner", c.locker, "addr", c.addr)
+	}
+	a.DeadLocks = nil
 	return nil
 }
 
@@ -252,15 +321,20 @@ func (r *record) targetWaits() bool {
 }
 
 // tidy is what a release leaves to do once nobody waits for it: the users of the
-// released attachments are deleted, and the snapshots a holder made removed. It
-// saves the record.
+// released attachments are deleted, a dead client's lock is broken, and the
+// snapshots a holder made are removed. It saves the record.
 func (r *Runtime) tidy(ctx context.Context, l *locked, id string) error {
 	rec, changed := l.rec, false
 	for att, a := range rec.Attachments {
-		if !a.UsersLeft {
+		if !a.Released || !a.unfinished() {
 			continue
 		}
-		if err := r.deleteUsers(id, att, a); err != nil {
+		if a.UsersLeft {
+			if err := r.deleteUsers(id, att, a); err != nil {
+				return err
+			}
+		}
+		if err := r.breakDeadLocks(l.ioctx, id, att, a); err != nil {
 			return err
 		}
 		a.UsersLeft, changed = false, true
@@ -301,10 +375,13 @@ func (r *Runtime) tidyVolume(ctx context.Context, id string) error {
 	})
 }
 
-// usersLeft reports whether tidy has a user to delete.
-func (r *record) usersLeft() bool {
+// unfinished reports whether a's release left tidy a user, or a lock.
+func (a *attachment) unfinished() bool { return a != nil && (a.UsersLeft || len(a.DeadLocks) > 0) }
+
+// unfinished reports whether tidy has something to do.
+func (r *record) unfinished() bool {
 	for _, a := range r.Attachments {
-		if a.UsersLeft {
+		if a.Released && a.unfinished() {
 			return true
 		}
 	}
