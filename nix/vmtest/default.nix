@@ -54,7 +54,7 @@ let
     virtualisation.diskSize = 2048;
     # rbd, and device-mapper for a migration target's staging.
     boot.kernelModules = [ "rbd" "dm_mod" ];
-    environment.systemPackages = with pkgs; [ ceph keyutils util-linux jq strace lvm2 ];
+    environment.systemPackages = with pkgs; [ ceph keyutils util-linux jq strace lvm2 nftables ];
   };
 in
 {
