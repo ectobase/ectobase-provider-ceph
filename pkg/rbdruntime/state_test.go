@@ -4,6 +4,7 @@
 package rbdruntime
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -301,5 +303,72 @@ func TestReadRecordRefusesAnotherVersion(t *testing.T) {
 	// Clean up the record by hand: the store cannot read it.
 	if err := ioctx.Delete(oid); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestARecordIsReadWhole: whoever reads a record without its lock, while another
+// provider makes it longer, gets the old one or the new one, never the start of one.
+func TestARecordIsReadWhole(t *testing.T) {
+	c, s := testStore(t)
+	id := newNamespace(t, c, s)
+	ioctx, err := c.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	writer, err := c.ioctx(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Destroy()
+	const oid = "growing"
+	sizes := []int{1, 5000, 20000, 64<<10 - 1, 70000}
+	content := func(i int) []byte { return bytes.Repeat([]byte{byte(i)}, sizes[i]) }
+	stop, wrote := make(chan struct{}), make(chan error, 1)
+	if err := writer.WriteFull(oid, content(0)); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				wrote <- nil
+				return
+			default:
+			}
+			if err := writer.WriteFull(oid, content(i%len(sizes))); err != nil {
+				wrote <- err
+				return
+			}
+		}
+	}()
+	seen := map[int]int{}
+	for range 1000 {
+		b, _, err := readObject(ioctx.IOContext, oid)
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		if want := sizes[b[0]]; len(b) != want {
+			t.Errorf("read %d bytes of a record of %d", len(b), want)
+			break
+		}
+		seen[len(b)]++
+	}
+	close(stop)
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) < 3 {
+		t.Errorf("read only the sizes %v: the test shows nothing", seen)
+	}
+	if err := writer.WriteFull(oid, make([]byte, 300<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if b, _, err := readObject(ioctx.IOContext, oid); err != nil || len(b) != 300<<10 {
+		t.Errorf("a long record: read %d bytes, %v", len(b), err)
+	}
+	if _, _, err := readObject(ioctx.IOContext, "missing"); !errors.Is(err, rados.ErrNotFound) {
+		t.Errorf("reading a missing object: %v", err)
 	}
 }

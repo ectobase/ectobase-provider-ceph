@@ -480,31 +480,40 @@ func (s *store) waitLock(ctx context.Context, take func() (int, error)) error {
 	}
 }
 
+// readObject reads object oid whole, and its version, in one operation: not every
+// reader has the object's lock, and a write that made it longer between two would
+// leave the reader with the start of it.
+func readObject(ioctx *rados.IOContext, oid string) ([]byte, uint64, error) {
+	for size := 64 << 10; ; size *= 4 {
+		buf := make([]byte, size)
+		n, err := ioctx.Read(oid, buf, 0)
+		if err != nil {
+			return nil, 0, err
+		}
+		if n == size { // There may be more.
+			continue
+		}
+		// Also of an empty object.
+		ver, err := ioctx.GetLastVersion()
+		return buf[:n], ver, err
+	}
+}
+
 // readRecord reads the record object oid and its version; an empty or
 // missing object is no record.
 func readRecord(ioctx *rados.IOContext, oid string) (*record, uint64, error) {
-	st, err := ioctx.Stat(oid)
+	b, ver, err := readObject(ioctx, oid)
 	if errors.Is(err, rados.ErrNotFound) {
 		return nil, 0, nil
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("reading the volume record: %w", err)
 	}
-	// A read, even of an empty object, reports the version.
-	buf := make([]byte, max(st.Size, 1))
-	n, err := ioctx.Read(oid, buf, 0)
-	if err != nil {
-		return nil, 0, fmt.Errorf("reading the volume record: %w", err)
-	}
-	ver, err := ioctx.GetLastVersion()
-	if err != nil {
-		return nil, 0, err
-	}
-	if n == 0 {
+	if len(b) == 0 {
 		return nil, ver, nil
 	}
 	var rec record
-	if err := json.Unmarshal(buf[:n], &rec); err != nil {
+	if err := json.Unmarshal(b, &rec); err != nil {
 		return nil, 0, fmt.Errorf("decoding the volume record: %w", err)
 	}
 	if rec.Version != recordVersion {

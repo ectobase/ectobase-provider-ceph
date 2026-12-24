@@ -412,26 +412,17 @@ var errRecordLost = fmt.Errorf("%w: the cluster's fence record is lost", errFenc
 // decode as this cluster's record, is errRecordLost.
 func readObligations(ioctx *rados.IOContext, h fenceHome) (*obligations, uint64, error) {
 	o := &obligations{}
-	st, err := ioctx.Stat(h.oid)
+	b, ver, err := readObject(ioctx, h.oid)
 	if errors.Is(err, rados.ErrNotFound) {
 		return nil, 0, fmt.Errorf("%w: %s does not exist, though %s claims its home", errRecordLost, h.oid, fenceRecordEntity)
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("reading the fence obligations: %w", err)
 	}
-	buf := make([]byte, max(st.Size, 1))
-	n, err := ioctx.Read(h.oid, buf, 0)
-	if err != nil {
-		return nil, 0, fmt.Errorf("reading the fence obligations: %w", err)
-	}
-	ver, err := ioctx.GetLastVersion()
-	if err != nil {
-		return nil, 0, err
-	}
-	if n == 0 {
+	if len(b) == 0 {
 		return nil, 0, fmt.Errorf("%w: %s is empty, though %s claims its home", errRecordLost, h.oid, fenceRecordEntity)
 	}
-	if err := json.Unmarshal(buf[:n], o); err != nil {
+	if err := json.Unmarshal(b, o); err != nil {
 		return nil, 0, fmt.Errorf("%w: decoding %s: %w", errRecordLost, h.oid, err)
 	}
 	if o.Version != obligationsVersion {

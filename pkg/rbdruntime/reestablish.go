@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/ceph/go-ceph/rados"
 )
 
 // A lost fence record (errRecordLost) is never written anew by the
@@ -64,13 +62,13 @@ func (r *Runtime) ReestablishRecord(ctx context.Context, note string) (Reestabli
 	reestablish := func(l *locked, h fenceHome) error {
 		l.mu.Lock()
 		_, _, lost := readObligations(l.sys, h)
-		raw, ver, err := readRaw(l.sys, h.oid)
+		raw, ver, err := readObject(l.sys, h.oid)
 		if err == nil {
 			l.ver = ver
 		}
 		l.mu.Unlock()
 		if err != nil {
-			return err
+			return fmt.Errorf("reading %s: %w", h.oid, err)
 		}
 		if lost == nil {
 			return fmt.Errorf("%w: the record %s is valid", errReestablish, h.oid)
@@ -124,22 +122,4 @@ func (r *Runtime) ReestablishRecord(ctx context.Context, note string) (Reestabli
 	r.log.Warn("the fence record was re-established by an operator", "incident", out.Incident.ID, "adopted", len(out.Adopted), "preserved", out.Preserved, "note", note)
 	r.report([]FenceIncident{out.Incident})
 	return out, nil
-}
-
-// readRaw reads object oid and its version.
-func readRaw(ioctx *rados.IOContext, oid string) ([]byte, uint64, error) {
-	st, err := ioctx.Stat(oid)
-	if err != nil {
-		return nil, 0, fmt.Errorf("reading %s: %w", oid, err)
-	}
-	buf := make([]byte, max(st.Size, 1))
-	n, err := ioctx.Read(oid, buf, 0)
-	if err != nil {
-		return nil, 0, fmt.Errorf("reading %s: %w", oid, err)
-	}
-	ver, err := ioctx.GetLastVersion()
-	if err != nil {
-		return nil, 0, err
-	}
-	return buf[:n], ver, nil
 }
