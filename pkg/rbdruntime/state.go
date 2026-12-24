@@ -144,8 +144,8 @@ type attachment struct {
 	// name them are set, and dropped only once the host let go (letGo;
 	// hostexclusion.go).
 	Networks []string `json:"networks,omitempty"`
-	// Outcome is what the attachment's host said when it let go: a
-	// core.ReleaseOutcome's name.
+	// Outcome is what the last host that was given a credential said when it let
+	// go: a core.ReleaseOutcome's name. Another host's credential empties it.
 	Outcome string `json:"outcome,omitempty"`
 	// UsersLeft: the attachment is released, and its users are not deleted yet
 	// (tidy).

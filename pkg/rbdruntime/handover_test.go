@@ -466,6 +466,12 @@ func TestARebindNeedsTheHostsWord(t *testing.T) {
 	if again := blocklistOf(t); !slices.Equal(again, listed) {
 		t.Fatalf("the rebind blocklisted: %v, was %v", again, listed)
 	}
+	// The earlier host flushed. The one that has it now said nothing.
+	fence(t, rt, f.vol, "Manual")
+	resp, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1})
+	if err != nil || !resp.GetFenced() || resp.GetOutcome() != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED {
+		t.Fatalf("Unpublish after the Fence of the second host: %v, %v; want it fenced, its outcome unknown", resp, err)
+	}
 }
 
 // TestNobodyWritesBesideAnUnfinishedFence: a Fence that dies at any step leaves
@@ -776,5 +782,56 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 	stands(theirs, other)
 	if _, ok := listedUntil(t)[a.clients[0]]; ok {
 		t.Fatalf("%s is still blocklisted: the test shows nothing", a.clients[0])
+	}
+}
+
+// TestAStatementIsAboutOneVolume: an attachment id may come back on another
+// volume (nothing here forbids it), with a user of the same name. A Fence there
+// excludes the first one's client too, as its monitor session bears that name. The
+// host's word about the first volume then ends the first volume's obligation, and
+// the client stays excluded for the second.
+func TestAStatementIsAboutOneVolume(t *testing.T) {
+	rt := newRuntime(t)
+	first, second := newReadyVolume(t, rt), newReadyVolume(t, rt)
+	releaseLater(t, rt, first)
+	releaseLater(t, rt, second)
+	att := newAttachmentID()
+	hold := func(id string) {
+		t.Helper()
+		writerAs(t, authorize(t, rt, holderAt(t, rt, publishReq(att, id, 1, active), testHostAddr)), id)
+	}
+	hold(first)
+	clients, err := clientsOf(rt, att, first)
+	if err != nil || len(clients) != 1 {
+		t.Fatalf("the clients %v (%v), want one", clients, err)
+	}
+	fence(t, rt, first, "Manual")
+	hold(second)
+	fence(t, rt, second, "Manual")
+	owes := func(id string) []FenceObligation {
+		t.Helper()
+		var out []FenceObligation
+		for _, o := range obligationsOf(t, rt, id) {
+			if o.Entry == "addr "+clients[0] {
+				out = append(out, o)
+			}
+		}
+		return out
+	}
+	if len(owes(first)) != 1 || len(owes(second)) != 1 {
+		t.Fatalf("both volumes have to owe the entry of %s: %+v, %+v", clients[0], owes(first), owes(second))
+	}
+	signed, err := says(rt, att, first, unsure, true, clients...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: first, Epoch: 1, Statements: signed}); err != nil {
+		t.Fatal(err)
+	}
+	if got := owes(first); len(got) != 0 {
+		t.Fatalf("the first volume still owes %+v: the test shows nothing", got)
+	}
+	if got := owes(second); len(got) != 1 || !got[0].Installed || !untilCephLatest(listedUntil(t)[clients[0]]) {
+		t.Fatalf("the second volume owes %+v, the client is listed until %v; want it excluded as before", got, listedUntil(t)[clients[0]])
 	}
 }

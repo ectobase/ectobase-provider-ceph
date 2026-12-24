@@ -382,7 +382,8 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	if err := faults.Hit("rbdruntime.authorize.created"); err != nil {
 		return nil, err
 	}
-	b.State, b.Given = bindingIssued, true
+	// What an earlier binding's host said of its writes is not said of this one's.
+	b.State, b.Given, a.Outcome = bindingIssued, true, ""
 	if err := save("issued"); err != nil {
 		// No other call issues this serial: had one taken the lock over, it
 		// went on to the next.
