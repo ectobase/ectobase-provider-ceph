@@ -22,6 +22,7 @@ import (
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/statement"
 
@@ -134,6 +135,13 @@ func (f *unstageFixture) says(t *testing.T, outcome corev1alpha1.ReleaseOutcome,
 		t.Fatalf("Unstage %s says %v, settled %v, of %v; want %v, %v, %v", when, st.GetOutcome(), st.GetSettled(), st.GetClients(), outcome, settled, clients)
 	}
 	return st
+}
+
+func (f *unstageFixture) ready(t *testing.T, want bool, when string) {
+	t.Helper()
+	if p, err := f.n.identity().Probe(t.Context(), &identityv1alpha1.ProbeRequest{}); err != nil || p.GetReady() != want {
+		t.Fatalf("%s: the plugin is ready: %v, %v, want %v", when, p.GetReady(), err, want)
+	}
 }
 
 func (f *unstageFixture) unavailable(t *testing.T, when string) {
@@ -548,9 +556,10 @@ func TestALostStateIsUnsure(t *testing.T) {
 			other := fakeReq(newID("vol"), newID("att"), 1, active)
 			for range 2 {
 				f.restart(t)
-				if _, err := f.n.Stage(t.Context(), other); status.Code(err) != codes.Unavailable {
-					t.Fatalf("Stage without a state: %v, want Unavailable", err)
+				if _, err := f.n.Stage(t.Context(), other); status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("Stage without a state: %v, want FailedPrecondition", err)
 				}
+				f.ready(t, false, "without a state")
 				f.says(t, unsure, false, clients, "without a state")
 			}
 			if f.k.count() != 0 {
@@ -563,6 +572,7 @@ func TestALostStateIsUnsure(t *testing.T) {
 			if _, err := f.n.Stage(t.Context(), other); err != nil {
 				t.Fatalf("Stage after the word that the host is new: %v", err)
 			}
+			f.ready(t, true, "after the word")
 			for range 2 {
 				f.says(t, unsure, false, clients, "again")
 				f.restart(t)

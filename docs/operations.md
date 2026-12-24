@@ -538,17 +538,18 @@ Requirements:
   read-write that writes may be missing (`UNSURE`, not settled). Core
   recovers such a volume with a Fence.
 - **A new host.** A plugin that starts without its state stages nothing
-  (`Unavailable`), and signs `UNSURE`, not settled, for whatever it is asked to
-  let go of: a state directory that was deleted, replaced or not mounted looks
-  the same as a new one. Say once per host, when it is set up, that it is new:
+  (`FailedPrecondition`), is not ready, and signs `UNSURE`, not settled and without a
+  reason, for whatever it is asked to let go of: a state directory that was
+  deleted, replaced or not mounted looks the same as a new one. One that it cannot
+  read ends the plugin at its start. Say once per host, when it is set up, that it is new:
 
   ```
   kubectl -n <namespace> exec deploy/<release>-volumeplugin-<host> -- ectobase-ceph-volumeplugin state init
   ```
 
   (or run `ectobase-ceph-volumeplugin state init` on the host; `--state-dir` as the
-  plugin's). A running plugin needs no restart. Never put it in a start script: it
-  would say the same after a loss.
+  plugin's). A running plugin needs no restart, and becomes ready. Never put it
+  in a start script: it would say the same after a loss.
 
   **After a loss** look for the old directory first, a wrong mount for example:
   with it back, restart the plugin. Else take the host out of service, end every

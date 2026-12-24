@@ -14,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/computelet"
@@ -45,8 +48,21 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	var caps map[string]string
+	// Up, and not ready: nobody said yet that the host is new.
 	deadline := time.Now().Add(10 * time.Second)
+	for runMain([]string{"probe", "--live", "--endpoint=" + c.endpoint}) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the plugin does not come up")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if code := runMain([]string{"probe", "--endpoint=" + c.endpoint}); code == 0 {
+		t.Fatal("the plugin is ready without a state")
+	}
+	if code := runMain([]string{"state", "init", "--state-dir=" + c.node.StateDir}); code != 0 {
+		t.Fatalf("state init: exit %d", code)
+	}
+	var caps map[string]string
 	for {
 		caps, err = computelet.CheckEndpoint(t.Context(), conn, volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName)
 		if err == nil || time.Now().After(deadline) {
@@ -75,6 +91,17 @@ func TestRun(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("run did not stop")
+	}
+
+	// A state that cannot be read: it does not serve at all.
+	if err := os.WriteFile(filepath.Join(c.node.StateDir, "node.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(t.Context(), c, slog.New(slog.DiscardHandler)); err == nil {
+		t.Fatal("the plugin served without reading its state")
+	}
+	if _, err := computelet.CheckEndpoint(t.Context(), conn, volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName); status.Code(errors.Unwrap(err)) != codes.Unavailable {
+		t.Fatalf("its socket answers %v, want Unavailable", err)
 	}
 }
 

@@ -222,6 +222,7 @@ func (n *Plugin) identity() *identity.Server {
 	return &identity.Server{
 		Services:     []string{volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName},
 		Capabilities: map[string]string{identity.CapabilityVolumeDrivers: rbdconn.Driver},
+		Ready:        n.ready,
 	}
 }
 
@@ -394,7 +395,7 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 	if ok, err := n.complete(); err != nil {
 		return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 	} else if !ok {
-		return nil, status.Errorf(codes.Unavailable, "staging %s: the host's volume plugin has no state, and nobody said that the host is new (`state init`, docs/operations.md)", att)
+		return nil, status.Errorf(codes.FailedPrecondition, "staging %s: %v", att, errNoState)
 	}
 	n.mu.Lock()
 	stored, rec := n.stagings[att], n.records[att]
@@ -628,6 +629,19 @@ func (n *Plugin) update(change func()) error {
 	defer n.mu.Unlock()
 	change()
 	return n.persist()
+}
+
+// errNoState: the plugin does not know what was here before.
+var errNoState = errors.New("the host's volume plugin has no state, and nobody said that the host is new (`state init`, docs/operations.md)")
+
+// ready is what Identity's Probe asks: without a state nothing can be staged.
+func (n *Plugin) ready(context.Context) error {
+	if ok, err := n.complete(); err != nil {
+		return err
+	} else if !ok {
+		return errNoState
+	}
+	return nil
 }
 
 // complete reports whether the state knows every attachment this host ever
