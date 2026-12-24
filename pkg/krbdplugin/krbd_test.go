@@ -844,7 +844,12 @@ func listed(t testing.TB) map[string]time.Time {
 func monCmd(t testing.TB, cmd map[string]any) {
 	t.Helper()
 	b, _ := json.Marshal(cmd)
-	if _, info, err := cephtest.Shared(t).Admin(t).MonCommand(b); err != nil {
+	admin, err := cephtest.Shared(t).Connect() // Not Admin: this is called often.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Shutdown()
+	if _, info, err := admin.MonCommand(b); err != nil {
 		t.Fatalf("%v: %v (%s)", cmd, err, info)
 	}
 }

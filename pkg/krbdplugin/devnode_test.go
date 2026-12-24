@@ -195,28 +195,41 @@ func TestMapRetriesANodeGoneAfterEEXIST(t *testing.T) {
 	}
 }
 
-// TestProbeAnswer: only the kernel's ESHUTDOWN, Ceph's EBLOCKLISTED, on top of a
-// failed read says that the client is cut off. Taken for that wrongly, a device
-// would go whose writes could still be flushed.
+// TestProbeAnswer: only the kernel's ESHUTDOWN, Ceph's EBLOCKLISTED, says that the
+// client is cut off. Taken for that wrongly, a device would go whose writes could
+// still be flushed.
 func TestProbeAnswer(t *testing.T) {
 	for _, c := range []struct {
-		name          string
-		read, refresh error
-		refused       bool
+		name    string
+		refresh error
+		refused bool
 	}{
-		{"blocklisted", unix.EIO, unix.ESHUTDOWN, true},
-		{"a bad object", unix.EIO, nil, false},
-		{"no memory", unix.ENOMEM, nil, false},
-		{"the user's caps do not cover it", unix.EIO, unix.EPERM, false},
-		{"both fail otherwise", unix.EIO, unix.EIO, false},
-		{"the header times out", unix.EIO, unix.ETIMEDOUT, false},
+		{"blocklisted", unix.ESHUTDOWN, true},
+		{"the user's caps do not cover it", unix.EPERM, false},
+		{"another error", unix.EIO, false},
+		{"it times out", unix.ETIMEDOUT, false},
 	} {
-		err := probeAnswer(c.read, &os.PathError{Op: "write", Path: "refresh", Err: c.refresh})
-		if c.refresh == nil {
-			err = probeAnswer(c.read, nil)
-		}
+		err := probeAnswer(&os.PathError{Op: "write", Path: "refresh", Err: c.refresh})
 		if err == nil || errors.Is(err, errRefused) != c.refused {
 			t.Errorf("%s: %v, want refused %v", c.name, err, c.refused)
 		}
+	}
+	if err := probeAnswer(nil); err != nil {
+		t.Errorf("answered: %v", err)
+	}
+}
+
+// TestProbeOfABadBlock: Ceph answers the client, and a read fails all the same.
+func TestProbeOfABadBlock(t *testing.T) {
+	k := newDevNodeKernel(t, 3, devNodeSpec(), 251, 48)
+	refresh := filepath.Join(k.bus, "devices", "3", "refresh")
+	if err := os.WriteFile(refresh, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := k.Probe(3); err == nil || errors.Is(err, errRefused) {
+		t.Fatalf("a device that cannot be read: %v, want an error that ends nothing", err)
+	}
+	if b, err := os.ReadFile(refresh); err != nil || string(b) != "1" {
+		t.Fatalf("the header was not asked for: %q, %v", b, err)
 	}
 }

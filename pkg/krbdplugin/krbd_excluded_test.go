@@ -37,7 +37,11 @@ type entitySession struct {
 // sessionsOf are the monitor sessions of client.<user>.
 func sessionsOf(t testing.TB, user string) []entitySession {
 	t.Helper()
-	admin := cephtest.Shared(t).Admin(t)
+	admin, err := cephtest.Shared(t).Connect() // Not Admin: this is polled.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admin.Shutdown()
 	out, _, err := admin.MonCommand([]byte(`{"prefix":"quorum_status","format":"json"}`))
 	if err != nil {
 		t.Fatal(err)

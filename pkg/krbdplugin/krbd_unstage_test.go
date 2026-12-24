@@ -96,6 +96,9 @@ func blocklist(t *testing.T, f *krbdFixture) {
 	t.Helper()
 	_, addr := verifyDevice(t, f.dev, cephtest.Shared(t).Pool, f.vol, cephtest.Image)
 	blocklistAddr(t, addr)
+	// An OSD refuses the client once it has the map: with the next operation of one
+	// who has.
+	readImage(t, f.vol, 0)
 }
 
 func blocklistAddr(t *testing.T, addr string) {

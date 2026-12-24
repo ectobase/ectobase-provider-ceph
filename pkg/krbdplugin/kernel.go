@@ -95,9 +95,9 @@ type kernel interface {
 	Mappings() ([]mapping, error)
 	// Device is mapping id's block device.
 	Device(id int) string
-	// Probe reads a block of mapping id from Ceph, past every cache. errRefused:
-	// Ceph said that the client is blocklisted. Any other error says nothing about
-	// the client. It waits as long as there is no answer.
+	// Probe asks Ceph for the header and a block of mapping id. errRefused: Ceph
+	// said that the client is blocklisted. Any other error says nothing about the
+	// client. It waits as long as there is no answer.
 	Probe(id int) error
 	// Flush has the kernel write back what it cached of the block device dev.
 	Flush(dev string) error
@@ -377,24 +377,30 @@ const busyGrace = 3 * time.Second
 const probeSize = 4096
 
 func (k *sysfsKernel) Probe(id int) error {
-	err := k.readBlock(id)
-	if err == nil {
-		return nil
+	// The header first: krbd reads a block that was never written from the image's
+	// object map, and asks nobody.
+	if err := probeAnswer(os.WriteFile(filepath.Join(k.bus, "devices", strconv.Itoa(id), "refresh"), []byte("1"), 0)); err != nil {
+		return err
 	}
-	return probeAnswer(err, os.WriteFile(filepath.Join(k.bus, "devices", strconv.Itoa(id), "refresh"), []byte("1"), 0))
+	if err := k.readBlock(id); err != nil {
+		return fmt.Errorf("a read of the device fails, though Ceph answers its client: %w", err)
+	}
+	return nil
 }
 
-// probeAnswer is what a failed read of a mapping means. The block layer makes an
-// EIO of every error of Ceph's, a bad object's as well as a blocklisted client's.
-// The refresh of the mapping's header, another request to Ceph, fails with Ceph's
-// own: ESHUTDOWN (EBLOCKLISTED) is what an OSD answers a blocklisted client, and
+// probeAnswer is what the refresh of a mapping's header says of its client. It
+// fails with Ceph's own error, where the block layer makes an EIO of every one:
+// ESHUTDOWN (EBLOCKLISTED) is what an OSD answers a blocklisted client, and
 // nobody else. EPERM is not taken for an end: the provider may still correct the
 // user's caps, as when the host's addresses changed.
-func probeAnswer(read, refresh error) error {
-	if errors.Is(refresh, unix.ESHUTDOWN) {
-		return fmt.Errorf("%w: %w; %w", errRefused, read, refresh)
+func probeAnswer(refresh error) error {
+	switch {
+	case refresh == nil:
+		return nil
+	case errors.Is(refresh, unix.ESHUTDOWN):
+		return fmt.Errorf("%w: %w", errRefused, refresh)
 	}
-	return fmt.Errorf("a read of the device fails, and Ceph does not say that the client is blocklisted: %w (the header: %v)", read, refresh)
+	return fmt.Errorf("the image's header cannot be read, and Ceph does not say that the client is blocklisted: %w", refresh)
 }
 
 // readBlock reads mapping id's first block, past the page cache.
