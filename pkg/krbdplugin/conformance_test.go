@@ -5,6 +5,8 @@ package krbdplugin
 
 import (
 	"errors"
+	"sync"
+	"syscall"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -30,15 +32,31 @@ func TestConformanceFake(t *testing.T) {
 		NewConnection: func(t *testing.T, volumeID, attachmentID string) *corev1alpha1.VolumeConnection {
 			return fakeReq(volumeID, attachmentID, 1, active).GetConnection()
 		},
+		HoldStage: func(*testing.T, string) (<-chan struct{}, func()) {
+			held := &heldMap{arrived: make(chan struct{}), answer: make(chan struct{})}
+			k.set(func() { k.mapHang = held })
+			return held.arrived, sync.OnceFunc(func() { k.set(func() { k.mapHang = nil }); close(held.answer) })
+		},
 		Statements: &conformance.StatementFixture{
 			Roots: host.cell.Roots, Host: host.incarnation,
 			Restart: func(*testing.T) { start() },
 			Reboot:  func(*testing.T) { k.reboot(); start() },
-			// Without a cached write a flush cannot fail but for a cluster that
-			// does not answer.
+			// Before the flush: a cluster that does not answer. The plugin keeps
+			// the device, and tries again.
 			FailFlush: func(*testing.T, string) func() {
 				k.setProbeErr(errors.New("the cluster does not answer"))
 				return func() { k.setProbeErr(nil) }
+			},
+			// What the kernel could not write back is gone.
+			LoseFlush: func(*testing.T, string) func() {
+				k.set(func() { k.flushErr = syscall.EIO })
+				return func() { k.set(func() { k.flushErr = nil }) }
+			},
+			// Unstage gives up on it.
+			HangFlush: func(*testing.T, string) (<-chan struct{}, func()) {
+				answer := make(chan struct{})
+				k.set(func() { k.flushHang = answer })
+				return nil, sync.OnceFunc(func() { close(answer); k.set(func() { k.flushHang = nil }) })
 			},
 			CutOff: func(t *testing.T, att string, answered bool) {
 				k.refuse(k.idOf(t, att))

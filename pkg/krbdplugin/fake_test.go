@@ -59,6 +59,8 @@ type fakeKernel struct {
 	// and flushErr what Probe and Flush of a device's node fail with.
 	refused            map[int]bool
 	probeErr, flushErr error
+	// A Map waits for mapHang, and never comes back if the host goes down.
+	mapHang *heldMap
 	// A Probe waits for probeHang.
 	probeHang chan struct{}
 	// A Flush waits for flushHang.
@@ -77,6 +79,13 @@ type fakeKernel struct {
 	// core's conformance suite: its node-tier rows stage two read-write
 	// holders of a volume on one host (TestConformance's skip list).
 	exclusive bool
+}
+
+// heldMap is a Map that the kernel has not answered: arrived is closed once there is
+// one.
+type heldMap struct {
+	once            sync.Once
+	arrived, answer chan struct{}
 }
 
 type fakeMap struct {
@@ -131,8 +140,18 @@ func (k *fakeKernel) Device(id int) string { return filepath.Join(k.dir, "rbd"+s
 
 func (k *fakeKernel) Map(_ context.Context, s mapSpec) (int, error) {
 	k.mu.Lock()
+	hang, boot := k.mapHang, k.boot
+	k.mu.Unlock()
+	if hang != nil {
+		hang.once.Do(func() { close(hang.arrived) })
+		<-hang.answer
+	}
+	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.mapCalls++
+	if k.boot != boot {
+		return 0, errors.New("the host went down")
+	}
 	if k.mapErr != nil {
 		return 0, k.mapErr
 	}

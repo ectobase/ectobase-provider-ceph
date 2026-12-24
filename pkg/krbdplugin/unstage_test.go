@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/pem"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -57,7 +59,7 @@ type testHost struct {
 
 func newTestHost(t testing.TB) *testHost {
 	t.Helper()
-	h := &testHost{incarnation: &corev1alpha1.HostIncarnation{Name: "h", Uid: "host-uid"}, cell: eritest.NewCell(t), dir: t.TempDir()}
+	h := &testHost{incarnation: &corev1alpha1.HostIncarnation{Name: "h", Uid: "host-uid", Generation: "gen-1"}, cell: eritest.NewCell(t), dir: t.TempDir()}
 	h.issue(t)
 	return h
 }
@@ -92,6 +94,7 @@ type unstageFixture struct {
 func newUnstageFixture(t *testing.T) *unstageFixture {
 	t.Helper()
 	f := &unstageFixture{k: newFakeKernel(t), host: newTestHost(t), dir: newStateDir(t), req: fakeReq(newID("vol"), newID("att"), 1, active)}
+	f.req.Host = proto.CloneOf(f.host.incarnation)
 	f.restart(t)
 	resp, err := f.n.Stage(t.Context(), f.req)
 	if err != nil {
@@ -372,6 +375,128 @@ func TestAFlushWithoutAnAnswer(t *testing.T) {
 			f.says(t, c.want, true, clients, "once Ceph answers")
 			if f.k.flushes != c.flushes || f.k.count() != 0 {
 				t.Fatalf("%d flushes, %d mappings left; want %d and none", f.k.flushes, f.k.count(), c.flushes)
+			}
+		})
+	}
+}
+
+// TestTheReasonOfAnUnsureEnd: only a cut and a restart are a reason, and nothing takes
+// a doubt back. The suite has the cases that a backend can see (conformance_test.go).
+func TestTheReasonOfAnUnsureEnd(t *testing.T) {
+	const none, over, cut = corev1alpha1.UnsureReason_UNSURE_REASON_UNSPECIFIED, corev1alpha1.UnsureReason_UNSURE_REASON_GENERATION_OVER, corev1alpha1.UnsureReason_UNSURE_REASON_CUT_OFF
+	died := func(t *testing.T, f *unstageFixture) {
+		t.Helper()
+		reset := faults.Set("krbdplugin.unstage.started", func() error { return errors.New("killed") })
+		defer reset()
+		f.unavailable(t, "that is killed as its flush starts")
+	}
+	for name, c := range map[string]struct {
+		before func(t *testing.T, f *unstageFixture)
+		want   corev1alpha1.UnsureReason
+	}{
+		"the host restarted":                  {func(t *testing.T, f *unstageFixture) { f.k.reboot(); f.restart(t) }, over},
+		"the host restarted during the flush": {func(t *testing.T, f *unstageFixture) { died(t, f); f.k.reboot(); f.restart(t) }, over},
+		"the plugin died during the flush":    {func(t *testing.T, f *unstageFixture) { died(t, f); f.restart(t) }, none},
+		"the plugin died during the flush, and the host restarted later": {func(t *testing.T, f *unstageFixture) {
+			died(t, f)
+			f.restart(t)
+			f.k.reboot()
+			f.restart(t)
+		}, none},
+		"cut off": {func(t *testing.T, f *unstageFixture) { f.k.refuse(f.k.idOf(t, f.att())) }, cut},
+		"cut off, and its flush fails for that": {func(t *testing.T, f *unstageFixture) {
+			f.k.refuse(f.k.idOf(t, f.att()))
+			f.k.set(func() { f.k.flushErr = syscall.EIO })
+		}, cut},
+		"the flush failed just before Ceph was seen to refuse it": {func(t *testing.T, f *unstageFixture) {
+			t.Cleanup(faults.Set("krbdplugin.unstage.started", func() error {
+				f.k.refuse(f.k.idOf(t, f.att()))
+				f.k.set(func() { f.k.flushErr = syscall.EIO })
+				return nil
+			}))
+		}, none},
+		"the mapping was taken": {func(t *testing.T, f *unstageFixture) { f.k.forceUnmap(f.k.idOf(t, f.att())) }, none},
+		"the state was lost": {func(t *testing.T, f *unstageFixture) {
+			if err := os.Remove(filepath.Join(f.dir, stateFile)); err != nil {
+				t.Fatal(err)
+			}
+			f.k.reboot()
+			f.restart(t)
+		}, none},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnstageFixture(t)
+			c.before(t, f)
+			for _, when := range []string{"first", "again", "after a restart of the plugin"} {
+				signed, err := f.unstage(t)
+				if err != nil {
+					t.Fatalf("Unstage, %s: %v", when, err)
+				}
+				st := &corev1alpha1.ReleaseStatement{}
+				if err := proto.Unmarshal(signed.GetStatement(), st); err != nil {
+					t.Fatal(err)
+				}
+				if st.GetOutcome() != unsure || st.GetUnsureReason() != c.want || st.GetHost().GetGeneration() != f.host.incarnation.GetGeneration() {
+					t.Fatalf("Unstage, %s, says %v for %v of generation %q; want UNSURE for %v of %q", when, st.GetOutcome(), st.GetUnsureReason(), st.GetHost().GetGeneration(), c.want, f.host.incarnation.GetGeneration())
+				}
+				if when == "again" {
+					f.restart(t)
+				}
+			}
+		})
+	}
+}
+
+// TestAGenerationIsOfOneBoot: the first Stage under a generation, a target's too,
+// notes it with the boot before anything is mapped. In a later boot nothing is staged
+// under it, and an Unstage works. The generation that a caller names in the Unstage
+// does not count.
+func TestAGenerationIsOfOneBoot(t *testing.T) {
+	for _, mode := range []corev1alpha1.GrantMode{active, target} {
+		t.Run(mode.String(), func(t *testing.T) {
+			k, dir, host := newFakeKernel(t), newStateDir(t), newTestHost(t)
+			n := host.plugin(t, dir, k)
+			req := fakeReq(newID("vol"), newID("att"), 1, mode)
+			req.Host = proto.CloneOf(host.incarnation)
+			k.set(func() { k.mapErr = syscall.EIO })
+			if _, err := n.Stage(t.Context(), req); err == nil {
+				t.Fatal("Stage without a mapping is OK")
+			}
+			if st, err := loadState(dir); err != nil || len(st.Generations) != 1 {
+				t.Fatalf("generations %v (%v) on record after a Stage that failed, want one", st.Generations, err)
+			}
+			k.set(func() { k.mapErr = nil })
+			if _, err := n.Stage(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			k.reboot()
+			n = host.plugin(t, dir, k)
+			for _, req := range []*volumepluginv1alpha1.StageRequest{req, {}} {
+				if req.GetAttachmentId() == "" {
+					req = fakeReq(newID("vol"), newID("att"), 1, mode)
+					req.Host = proto.CloneOf(host.incarnation)
+				}
+				if _, err := n.Stage(t.Context(), req); eristatus.Reason(err) != eristatus.ReasonStaleHostIncarnation {
+					t.Fatalf("Stage under the generation of the boot before: %v", err)
+				}
+			}
+			if k.count() != 0 {
+				t.Fatal("a refused Stage mapped")
+			}
+			now := proto.CloneOf(host.incarnation)
+			now.Generation = "gen-2"
+			resp, err := n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1, Host: now, BindingRevision: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := &corev1alpha1.ReleaseStatement{}
+			if err := proto.Unmarshal(resp.GetStatement().GetStatement(), st); err != nil || st.GetHost().GetGeneration() != host.incarnation.GetGeneration() {
+				t.Fatalf("the statement is of generation %q (%v), want the one it was staged under", st.GetHost().GetGeneration(), err)
+			}
+			next := fakeReq(newID("vol"), newID("att"), 1, mode)
+			next.Host = now
+			if _, err := n.Stage(t.Context(), next); err != nil {
+				t.Fatalf("Stage under the next generation: %v", err)
 			}
 		})
 	}

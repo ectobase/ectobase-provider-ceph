@@ -51,6 +51,8 @@ type Plugin struct {
 	// records outlive the stagings: one for each attachment ever staged here.
 	records map[string]*record
 	bootID  string
+	// generations is nodeState.Generations.
+	generations map[string]string
 	// incomplete is nodeState.Incomplete.
 	incomplete bool
 	// inKernel are the calls that wait in the kernel for Ceph (await).
@@ -99,7 +101,9 @@ func New(opts Options) (*Plugin, error) {
 		tracker:  subject.NewTracker(subject.NodeTier),
 		stagings: map[string]*staging{},
 		records:  map[string]*record{},
-		inKernel: map[string]chan error{},
+
+		generations: map[string]string{},
+		inKernel:    map[string]chan error{},
 
 		incomplete: st.Incomplete,
 	}
@@ -112,6 +116,7 @@ func New(opts Options) (*Plugin, error) {
 		}
 	}
 	maps.Copy(n.records, st.Records)
+	maps.Copy(n.generations, st.Generations)
 	for att, s := range st.Stagings {
 		req := &volumepluginv1alpha1.StageRequest{}
 		if err := proto.Unmarshal(s.Request, req); err != nil {
@@ -139,8 +144,11 @@ func New(opts Options) (*Plugin, error) {
 	}
 	for att, rec := range n.records {
 		if rec.Flush == flushStarted && !rec.Drained {
-			// Its failure may have been told to the plugin that died.
-			rec.Unsure = true
+			// Its failure may have been told to the plugin that died. On record, so
+			// that a reboot does not make it a crash like any other.
+			if err := n.update(rec.doubt); err != nil {
+				return nil, err
+			}
 			n.log.Warn("the plugin died while it flushed a device: writes the guest was told are done may be missing", "attachment", att, "volume", rec.VolumeID)
 		}
 	}
@@ -390,7 +398,12 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 	}
 	n.mu.Lock()
 	stored, rec := n.stagings[att], n.records[att]
+	first, used := n.generations[req.GetHost().GetGeneration()]
 	n.mu.Unlock()
+	if used && first != n.bootID {
+		// The backend may have ended it, and cut off whatever is under it.
+		return nil, eristatus.New(codes.FailedPrecondition, eristatus.ReasonStaleHostIncarnation, "staging %s: generation %s is of an earlier boot of host %s", att, req.GetHost().GetGeneration(), req.GetHost().GetName())
+	}
 	if stored != nil && stored.req.GetVolumeId() != vol {
 		return nil, eristatus.Conflict("attachment %s already stages volume %s", att, stored.req.GetVolumeId())
 	}
@@ -483,12 +496,16 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 }
 
 // recordOf returns the record of the attachment that req stages, a new one if it
-// has none. The caller holds n.mu, and saves it.
+// has none, with the generation it is staged under, which it notes with this boot.
+// The caller holds n.mu, and saves both, before anything is mapped.
 func (n *Plugin) recordOf(req *volumepluginv1alpha1.StageRequest) *record {
 	rec := n.records[req.GetAttachmentId()]
 	if rec == nil {
 		rec = &record{VolumeID: req.GetVolumeId(), Epoch: req.GetEpoch()}
 		n.records[req.GetAttachmentId()] = rec
+	}
+	if g := req.GetHost().GetGeneration(); g != "" {
+		rec.Generation, n.generations[g] = g, n.bootID
 	}
 	return rec
 }
@@ -642,6 +659,8 @@ func (n *Plugin) persist() error {
 		Subjects: map[string]subject.SubjectState{},
 		Stagings: map[string]stagingState{},
 		Records:  n.records,
+
+		Generations: n.generations,
 
 		Incomplete: n.incomplete,
 	}

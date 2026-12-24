@@ -20,8 +20,8 @@ const (
 	stateFile = "node.json"
 	// initFile is InitState's word, until the plugin takes it.
 	initFile = "initialized"
-	// stateVersion 4: records of what each attachment's end is worth.
-	stateVersion = 4
+	// stateVersion 5: the host's generations, and why an attachment's end is unsure.
+	stateVersion = 5
 )
 
 // nodeState is what the node persists.
@@ -33,6 +33,10 @@ type nodeState struct {
 	// Incomplete: the state began without InitState's word, so the host may have
 	// had attachments that are not in it. Nothing is staged until the word comes.
 	Incomplete bool `json:"incomplete,omitempty"`
+	// Generations are the host generations that something was staged under here
+	// (HostIncarnation.generation), each with the boot of the first Stage. Never
+	// pruned: there is one for each start of the host.
+	Generations map[string]string `json:"generations,omitempty"`
 	// Subjects are the node-tier tracker's subjects.
 	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
 	// Stagings are the live and the pending stagings, by attachment id.
@@ -68,6 +72,8 @@ type stagingState struct {
 type record struct {
 	VolumeID string `json:"volumeID"`
 	Epoch    int64  `json:"epoch"`
+	// Generation is the host generation that it was last staged under.
+	Generation string `json:"generation,omitempty"`
 	// Clients are the kernel clients of every mapping the attachment had
 	// here, as Ceph names them (rbdconn.ClientName). A client is on record
 	// before its device may be written.
@@ -86,7 +92,16 @@ type record struct {
 	// nobody saw every request of a client answered. Both stay.
 	Unsure    bool `json:"unsure,omitempty"`
 	Unsettled bool `json:"unsettled,omitempty"`
+	// Failed: it is unsure for more than a cut or a restart. A flush failed or has no
+	// known end, somebody took the mapping, or the state was lost. It stays, and the
+	// statement gives no reason (Plugin.reason).
+	Failed bool `json:"failed,omitempty"`
+	// CutOff: it is unsure because the backend had cut its client off.
+	CutOff bool `json:"cutOff,omitempty"`
 }
+
+// doubt puts on record that writes may be missing for more than a cut or a restart.
+func (r *record) doubt() { r.Unsure, r.Failed = true, true }
 
 // flushState is how far a flush is.
 type flushState string

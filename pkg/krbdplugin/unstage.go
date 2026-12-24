@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
@@ -45,14 +46,21 @@ import (
 //   - Ceph does not answer (2, 4, 5, 7), or a read fails for a reason that is not the
 //     client's exclusion (2): the mapping stays, and the call is Unavailable, until
 //     that is over. A plugin killed meanwhile goes on after its restart;
-//   - Ceph says that the client is blocklisted (2): a Fence cut it off. UNSURE;
+//   - Ceph says that the client is blocklisted (2): a Fence cut it off. UNSURE, with
+//     the reason CUT_OFF;
 //   - the flush fails (4): the kernel drops what it could not write, so no later
 //     flush brings it back. UNSURE for good, as with a write cache;
 //   - the plugin dies between 3 and 6: UNSURE too, as the kernel reports a failed
 //     write once, and that may have been to the dead plugin;
-//   - the host goes down before 6: UNSURE, and not settled;
+//   - the host goes down before 6: UNSURE, and not settled, with the reason
+//     GENERATION_OVER;
 //   - the plugin lost its state, and the attachment is not in the new one: UNSURE,
 //     and not settled, whether a device of it is left or not (InitState).
+//
+// The reason says that nothing is missing but what a crash would have cost. After a
+// failed flush, one whose end nobody knows, or a lost state, it is not given, and no
+// later cut or restart changes that: the backend then waits for an operator. A flush
+// that was under way when the host itself went down is a crash like any other.
 //
 // A device no guest could write, a read-only one or a target's before its
 // Promote, has only 1, 7 and 8, and is FLUSHED in any case.
@@ -149,7 +157,8 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 		// were, and whether they had an answer to everything: nobody knows. On
 		// record, so that it stays so after InitState.
 		n.log.Warn("the plugin has no record of an attachment that it may have staged", "attachment", att, "volume", vol, "device", here)
-		rec = &record{VolumeID: vol, Epoch: epoch, Writable: writer, Unsure: true, Unsettled: true}
+		rec = &record{VolumeID: vol, Epoch: epoch, Writable: writer, Unsettled: true}
+		rec.doubt()
 	}
 	ended := func(change func()) error {
 		return n.update(func() {
@@ -165,7 +174,7 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	case rec.Writable && !rec.Drained && !writer:
 		// Unmapped by hand, by force maybe.
 		n.log.Warn("the mapping of an attachment is gone, and the plugin did not remove it", "attachment", att, "volume", vol)
-		if err := ended(func() { rec.Unsure, rec.Unsettled, rec.Drained = true, true, true }); err != nil {
+		if err := ended(func() { rec.doubt(); rec.Unsettled, rec.Drained = true, true }); err != nil {
 			return nil, err
 		}
 	case rec.Writable && !rec.Drained && info.Exists:
@@ -214,7 +223,7 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 			return fmt.Errorf("flushing %s: %w", d.Name, err)
 		} else if err != nil {
 			n.log.Error("flushing the device: writes the guest was told are done may be missing", "device", d.Name, "error", err)
-			if err := n.update(func() { rec.Unsure = true }); err != nil {
+			if err := n.update(rec.doubt); err != nil {
 				return err
 			}
 		}
@@ -239,7 +248,7 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 			return err
 		}
 	}
-	if err := save(func() { rec.Flush, rec.Unsure = flushStarted, rec.Unsure || refused }); err != nil {
+	if err := save(func() { rec.Flush, rec.Unsure, rec.CutOff = flushStarted, rec.Unsure || refused, rec.CutOff || refused }); err != nil {
 		return err
 	}
 	if err := faults.Hit("krbdplugin.unstage.started"); err != nil {
@@ -252,7 +261,14 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 	if failed != nil {
 		n.log.Error("flushing the device: writes the guest was told are done may be missing", "device", d.Name, "error", failed)
 	}
-	flushed := func() { rec.Flush, rec.Unsure = flushDone, rec.Unsure || failed != nil }
+	flushed := func() {
+		rec.Flush = flushDone
+		if failed != nil && !refused {
+			// Also if the client was cut off since the probe: which came first,
+			// nobody can tell.
+			rec.doubt()
+		}
+	}
 	undrained := n.dm.Suspend(d.Name, n.opts.drainTimeout)
 	if undrained != nil && (!refused || !errors.Is(undrained, errUndrained)) {
 		return errors.Join(undrained, save(flushed))
@@ -418,8 +434,9 @@ func (n *Plugin) recordClients(att string, ms []mapping) error {
 }
 
 // afterReboot ends the stagings of an earlier boot: their devices are gone, and
-// nobody saw their requests answered. An attachment that did not end may be
-// staged again. The caller saves the state.
+// nobody saw their requests answered. That is a crash, not a failure, also if a
+// flush was under way. An attachment that did not end may be staged again. The caller
+// saves the state.
 func (n *Plugin) afterReboot() {
 	for att, rec := range n.records {
 		if rec.Writable && !rec.Drained {
@@ -429,6 +446,24 @@ func (n *Plugin) afterReboot() {
 		rec.Flush, rec.Drained = "", true
 	}
 	clear(n.stagings)
+}
+
+// reason is why rec is unsure, if that is all there is to it. In a later boot than
+// that of the generation it was staged under, no client of the generation is left: the
+// kernel is another one, and Stage takes no such generation any more.
+func (n *Plugin) reason(rec *record) corev1alpha1.UnsureReason {
+	n.mu.Lock()
+	boot := n.generations[rec.Generation]
+	n.mu.Unlock()
+	switch {
+	case rec.Failed || boot == "":
+		return corev1alpha1.UnsureReason_UNSURE_REASON_UNSPECIFIED
+	case boot != n.bootID:
+		return corev1alpha1.UnsureReason_UNSURE_REASON_GENERATION_OVER
+	case rec.CutOff:
+		return corev1alpha1.UnsureReason_UNSURE_REASON_CUT_OFF
+	}
+	return corev1alpha1.UnsureReason_UNSURE_REASON_UNSPECIFIED
 }
 
 // sign makes the statement of what the record rec of attachment req names says;
@@ -447,7 +482,12 @@ func (n *Plugin) sign(req *volumepluginv1alpha1.UnstageRequest, vol string, rec 
 		// contradicts that.
 		st.NoClientLeft = noneLeft
 		if rec.Unsure {
-			st.Outcome = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE
+			st.Outcome, st.UnsureReason = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE, n.reason(rec)
+		}
+		if rec.Generation != "" && rec.Generation != st.GetHost().GetGeneration() {
+			// What it was staged under, whatever the caller says.
+			st.Host = proto.CloneOf(st.GetHost())
+			st.Host.Generation = rec.Generation
 		}
 	}
 	// Read each time: the Secret's files change when the certificate is renewed.
