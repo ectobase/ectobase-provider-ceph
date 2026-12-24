@@ -25,11 +25,10 @@ type Evidence string
 const (
 	// EvidenceUnmapped: the fenced attachment's device was unmapped on its
 	// host and no operation of it is outstanding (verified there). Only
-	// for an attachment's obligation; its user must be gone.
+	// for an attachment's obligation.
 	EvidenceUnmapped Evidence = "unmapped"
 	// EvidenceRebooted: the fenced client's host rebooted (or its kernel
-	// client was otherwise eliminated), verified. An attachment's user
-	// must be gone.
+	// client was otherwise eliminated), verified.
 	EvidenceRebooted Evidence = "rebooted"
 	// EvidencePhysicallyFenced: the host was fenced independently, at the
 	// power or the network, and restarts under control.
@@ -146,11 +145,14 @@ var errRelease = errors.New("refusing the release")
 // that is not standing, and an entry of a named obligation that gained
 // an obligation after AsOf that the release does not name, for the
 // evidence predates that later fence. It also refuses without a known
-// Evidence, without a note, an evidence that does not fit an obligation
-// (unmapped is an attachment's), and an attachment's obligation while its
-// user exists: its credentials are not revoked. Nothing else releases an
+// Evidence, without a note, and an evidence that does not fit an obligation
+// (unmapped is an attachment's). Nothing else releases an
 // obligation, not Unfence, a DeleteVolume, nor time, but the word of the
 // client's host (releaseClients).
+//
+// Before it releases an attachment's obligation it deletes the attachment's user
+// (Fence keeps it), so that no entry goes while the user can log in; a release that
+// fails after that is repeated.
 func (r *Runtime) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceReleased, error) {
 	var out FenceReleased
 	if !slices.Contains(Evidences, rel.Evidence) {
@@ -208,6 +210,11 @@ func (r *Runtime) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceRele
 				return fmt.Errorf("%w: %s: %w", errRelease, id, err)
 			}
 		}
+		for _, id := range slices.Sorted(maps.Keys(found)) {
+			if err := r.endUsers(found[id]); err != nil {
+				return fmt.Errorf("obligation %s: deleting its attachment's user: %w", id, err)
+			}
+		}
 		out.Obligations = slices.Sorted(maps.Keys(found))
 		drop, out.Kept = tx.o.release(releaseRecord{At: time.Now().UTC(), Obligations: out.Obligations, AsOf: rel.AsOf, Evidence: rel.Evidence, Note: rel.Note})
 		return tx.save()
@@ -252,45 +259,43 @@ func (o *obligations) release(rel releaseRecord) (drop, kept []string) {
 	return drop, kept
 }
 
-// releasable checks that evidence fits the obligation ref.
+// releasable checks that evidence fits the obligation ref, and that its
+// attachment's user can be deleted from here.
 func (r *Runtime) releasable(ref *fenceRef, evidence Evidence) error {
-	att, isAttachment := strings.CutPrefix(ref.Holder, "attachment/")
-	if evidence == EvidenceUnmapped && !isAttachment {
+	if strings.HasPrefix(ref.Holder, attachmentHolder("")) {
+		if ref.Pool != r.cfg.Pool {
+			return fmt.Errorf("it is of pool %s: release it with that pool, its attachment's user goes first", ref.Pool)
+		}
+	} else if evidence == EvidenceUnmapped {
 		return fmt.Errorf("evidence %s is an attachment's; %s needs %s or %s", evidence, ref.Holder, EvidenceRebooted, EvidencePhysicallyFenced)
-	}
-	if isAttachment && evidence != EvidencePhysicallyFenced {
-		ok, err := r.credentialExists(ref.Volume, att, ref.Reason)
-		if err != nil {
-			return err
-		}
-		if ok {
-			return fmt.Errorf("the attachment %s has a cephx user: its credentials are not revoked", att)
-		}
 	}
 	return nil
 }
 
-// credentialExists reports whether the credential that an obligation of
-// attachment att of volume, for reason, was made for may still exist: the
-// attachment has a cephx user. One for a credential that an incident revoked
-// (exclude) concerns no later one: the attachment's user since is another. A volume without a record has no user left (DeleteVolume).
-func (r *Runtime) credentialExists(volume, att, reason string) (bool, error) {
-	ns, oid := recordRef(volume)
+// endUsers deletes the users of the attachment that the obligation ref is of. One
+// for a credential that an incident revoked (exclude) concerns no later one: the
+// attachment's user since is another. A volume without a record has no user left
+// (DeleteVolume).
+func (r *Runtime) endUsers(ref *fenceRef) error {
+	att, ok := strings.CutPrefix(ref.Holder, attachmentHolder(""))
+	if !ok {
+		return nil
+	}
+	ns, oid := recordRef(ref.Volume)
 	sys, err := r.cluster.ioctx(ns)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer sys.Destroy()
 	rec, _, err := readRecord(sys.IOContext, oid)
-	if err != nil || rec == nil || rec.Attachments[att] == nil || rec.Attachments[att].Serial == 0 {
-		return false, err
+	if err != nil || rec == nil || rec.Attachments[att] == nil {
+		return err
 	}
 	a := rec.Attachments[att]
-	if reason == reasonIncident && a.Binding != nil && a.Binding.State != bindingRevoking {
-		return false, nil
+	if ref.Reason == reasonIncident && a.Binding != nil && a.Binding.State == bindingIssued {
+		return nil
 	}
-	exists, on, err := r.cluster.userOn(a.entity(att), volume)
-	return exists && on, err
+	return r.deleteUsers(ref.Volume, att, a)
 }
 
 func evidenceList() string {

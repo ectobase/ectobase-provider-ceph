@@ -354,6 +354,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 	a.Outcome = ""
 	rec.setSubject(rc)
 	a.Serial++
+	a.RaisePending = false // It is of the user before.
 	b.Networks = networks
 	a.grantNetworks(networks)
 	if err := save("numbered"); err != nil {
@@ -446,10 +447,19 @@ func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, 
 		return u.key, nil
 	}
 	// New caps are new access.
-	return u.key, r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, networks: networks,
+	pending := a.RaisePending
+	a.RaisePending = true
+	if err := l.save(rec); err != nil {
+		return "", err
+	}
+	if err := r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, networks: networks,
 		grant: func() error { return r.cluster.setCaps(entity, id, imageID, networks, a.readOnlyCaps()) },
 		undo:  func() { r.restoreCaps(entity, u.caps) },
-	})
+	}); err != nil {
+		return "", err
+	}
+	a.RaisePending = pending
+	return u.key, l.save(rec)
 }
 
 // restoreCaps puts the caps of entity back to those it had before a grant that
@@ -550,21 +560,34 @@ func (r *Runtime) revokeBinding(id, att string, a *attachment) error {
 // (revokeUser). The last is the one a credential was given of; an earlier
 // one exists only if a call made it after it lost the volume's lock: nobody
 // has its key. Once the revocation is recorded as done (not authorized),
-// the clients are cut off and are not looked for again: a deleted user's
+// the clients are cut off and are not looked for again: a user's
 // monitor session may outlast it, and must not be fenced anew after its
 // obligation was released.
-func (r *Runtime) revokeUsers(att string, a *attachment, b *fenceBatch) ([]string, error) {
+//
+// The users are deleted. With keep, a Fence's, the one whose key a host has stays,
+// and is left with what keep gives it. One that a call may still give more caps
+// (RaisePending) is deleted all the same: that call may have lost the volume's
+// lock and come after the Fence, and only a user that is gone gets none.
+func (r *Runtime) revokeUsers(att string, a *attachment, b *fenceBatch, keep func(entity string) error) ([]string, error) {
 	ns, holder := b.volume, attachmentHolder(att)
 	var cut []string
 	for s := int64(1); s <= a.Serial; s++ {
-		if s < a.Serial || !a.authorized() {
-			if exists, on, err := r.cluster.userOn("client."+rbdconn.User(att, s), ns); err != nil {
+		last := s == a.Serial
+		if !last || !a.authorized() {
+			u, err := r.cluster.user("client." + rbdconn.User(att, s))
+			if err != nil {
 				return nil, err
-			} else if !exists || !on {
+			}
+			if u == nil || !rbdconn.CapsOn(u.caps["osd"], r.cfg.Pool, ns) || (keep != nil && last && a.UserKept) {
 				continue
 			}
 		}
-		addrs, err := r.cluster.revokeUser(att, s, ns, b.addHolder(holder))
+		end := r.cluster.deleteUser
+		if keep != nil && last && a.given() && a.Binding.State == bindingIssued && !a.RaisePending {
+			end = keep
+			a.UserKept = true
+		}
+		addrs, err := r.cluster.revokeUser(att, s, ns, end, b.addHolder(holder))
 		if err != nil {
 			return nil, err
 		}
@@ -597,7 +620,7 @@ func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att s
 	a := rec.Attachments[att]
 	b := r.newFenceBatch(ctx, rec, id, reasonIncident, 0)
 	add := b.addHolder(attachmentHolder(att))
-	cut, err := r.revokeUsers(att, a, b)
+	cut, err := r.revokeUsers(att, a, b, nil)
 	if err != nil {
 		return err
 	}

@@ -108,7 +108,23 @@ func (r *Runtime) late(ctx context.Context, rec *record, id, att string, signed 
 		had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED && had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED {
 		a.Outcome = outcome.String()
 	}
-	return r.releaseClients(ctx, id, att, a, gone)
+	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
+		return err
+	}
+	if a.UserKept && (outcome == corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED || outcome == corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED) {
+		// It had no client on record, or an operator released the last.
+		return r.dropKept(id, att, a)
+	}
+	return nil
+}
+
+// dropKept deletes the user that a Fence kept for attachment att's host.
+func (r *Runtime) dropKept(id, att string, a *attachment) error {
+	if err := r.deleteUsers(id, att, a); err != nil {
+		return err
+	}
+	a.UserKept = false
+	return nil
 }
 
 // outcome is what a's host said when it let go.
@@ -142,8 +158,9 @@ const EvidenceHostStatement Evidence = "host-statement"
 
 // releaseClients releases the obligations of attachment att, a, of volume id for
 // the clients gone, and no other: not another holder's for the same client, nor
-// one for the whole host. What a crash leaves, the repeated call finds again; an
-// entry without an obligation is the auditor's.
+// one for the whole host. The attachment's users are deleted first, so that no
+// entry goes while one can log in. What a crash leaves, the repeated call finds
+// again; an entry without an obligation is the auditor's.
 func (r *Runtime) releaseClients(ctx context.Context, id, att string, a *attachment, gone []string) error {
 	keys := map[string]bool{}
 	for _, c := range gone {
@@ -177,6 +194,9 @@ func (r *Runtime) releaseClients(ctx context.Context, id, att string, a *attachm
 	}
 	if len(theirs(o)) == 0 {
 		return nil
+	}
+	if err := r.dropKept(id, att, a); err != nil {
+		return err
 	}
 	var ids, drop []string
 	if err := r.store.withObligations(ctx, func(tx *obligationTx) error {

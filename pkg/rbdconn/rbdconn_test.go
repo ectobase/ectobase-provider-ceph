@@ -115,6 +115,22 @@ func TestIDsAndUsers(t *testing.T) {
 	}
 }
 
+// TestExcludedCaps: one read-only call on one object, from the host's addresses.
+func TestExcludedCaps(t *testing.T) {
+	mon, osd := rbdconn.ExcludedCaps("volumes", "vol-1", "1a2b3c", []string{"192.0.2.7/32"})
+	if mon != "allow r network 192.0.2.7/32" || osd != "allow pool=volumes namespace=vol-1 object_prefix rbd_header.1a2b3c class rbd get_size network 192.0.2.7/32" {
+		t.Fatalf("mon %q, osd %q", mon, osd)
+	}
+	if !rbdconn.CapsOn(osd, "volumes", "vol-1") || rbdconn.CapsOn(osd, "volumes", "vol-2") || !rbdconn.CapsExcluded(osd) {
+		t.Fatal("the excluded user is not known as the volume's")
+	}
+	for _, readOnly := range []bool{false, true} {
+		if _, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", nil, readOnly); rbdconn.CapsExcluded(osd) {
+			t.Fatalf("the caps of an attachment, read-only %v, pass as an excluded one's", readOnly)
+		}
+	}
+}
+
 func TestCaps(t *testing.T) {
 	mon, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", nil, false)
 	if mon != "allow r" {

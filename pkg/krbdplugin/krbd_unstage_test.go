@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -258,6 +259,14 @@ func TestKrbdUnstageAfterAFence(t *testing.T) {
 	_ = d.Close()
 	f.says(t, unsure, true, clients, "after the Fence")
 	f.gone(t)
+	// Its user is there, for that. Nobody maps the volume with it any more.
+	if !c.UserExists(t, strings.Split(string(f.req.GetConnection().GetCredential()), ":")[0]) {
+		t.Fatal("the Fence deleted the user")
+	}
+	again, _ := newPlugin(t)
+	if resp, err := again.Stage(t.Context(), f.req); err == nil {
+		t.Fatalf("the fenced credential maps the volume: %v", resp)
+	}
 }
 
 // reboot takes every device of the attachment away, as a reboot of the host does,

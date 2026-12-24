@@ -50,7 +50,6 @@ func blocklisted(t testing.TB) []string {
 }
 
 func TestFence(t *testing.T) {
-	c := cephtest.Shared(t)
 	rt := newRuntime(t)
 	id, att := newReadyVolume(t, rt), newAttachmentID()
 	resp, err := publish(t, rt, publishReq(att, id, 1, active))
@@ -90,9 +89,7 @@ func TestFence(t *testing.T) {
 			t.Fatalf("Fence(1) (idempotent): %v", err)
 		}
 	}
-	if c.UserExists(t, rbdconn.User(att, 1)) {
-		t.Fatal("the fenced holder's user still exists")
-	}
+	expectNoAccess(t, att)
 	if !slices.Contains(blocklisted(t), ws[0].Addr) {
 		t.Fatalf("the fenced holder's watcher %s is not blocklisted (%v)", ws[0].Addr, blocklisted(t))
 	}

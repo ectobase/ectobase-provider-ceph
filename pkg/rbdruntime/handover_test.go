@@ -501,7 +501,7 @@ func TestNobodyWritesBesideAnUnfinishedFence(t *testing.T) {
 		// recorded: the watermark is on record, but not the exclusion of the host.
 		recorded bool
 	}{
-		{point: "rbdruntime.revoke.deleted"},
+		{point: "rbdruntime.revoke.ended"},
 		{point: "rbdruntime.entries.recorded"},
 		{point: "rbdruntime.entries.added"},
 		{point: "rbdruntime.fence.recorded", recorded: true},

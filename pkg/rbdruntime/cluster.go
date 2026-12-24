@@ -290,16 +290,17 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, networks []string, re
 // revokeUser revokes attachment id's cephx user number serial, if its caps are on
 // namespace ns (an attachment id released here may since have been
 // published on another volume, whose user this volume must leave alone): it
-// blocklists every monitor session of the user with block, deletes the
-// user, and blocklists any session opened in between. Deleting the user
-// alone ends no session: a client keeps its connections, and the service
-// tickets it holds, which carry its caps. An attachment's client is krbd,
+// blocklists every monitor session of the user with block, ends the user's access
+// with end, and blocklists any session opened in between. end alone ends no
+// session: a client keeps its connections, and the service tickets it holds,
+// which carry its caps. A ticket that the monitors give after end has the caps of
+// then, also in exchange for an older one. An attachment's client is krbd,
 // which writes again once its entry is gone: block is a fence batch's,
 // until 2106 (fenceBatch.addHolder). It returns the addresses it
 // blocklisted. Without the user, a session it left is blocklisted all the
 // same: a revocation cut short after the user was deleted is finished.
-func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, block func(addr string) error) ([]string, error) {
-	return c.revokeEntity("client."+rbdconn.User(attachmentID, serial), ns, block)
+func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, end func(entity string) error, block func(addr string) error) ([]string, error) {
+	return c.revokeEntity("client."+rbdconn.User(attachmentID, serial), ns, end, block)
 }
 
 // revokeImport revokes an import's user (revokeEntity), its sessions
@@ -307,7 +308,7 @@ func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, block
 // stays cut off once it learned it is blocklisted, and the provider kills
 // it.
 func (c *cluster) revokeImport(user, ns string) ([]string, error) {
-	return c.revokeEntity("client."+user, ns, func(addr string) error {
+	return c.revokeEntity("client."+user, ns, c.deleteUser, func(addr string) error {
 		exp, err := c.blocklistExpiry()
 		if err != nil {
 			return err
@@ -319,6 +320,16 @@ func (c *cluster) revokeImport(user, ns string) ([]string, error) {
 // deleteUser deletes cephx user entity, and blocklists nobody.
 func (c *cluster) deleteUser(entity string) error {
 	_, err := c.mon(map[string]any{"prefix": "auth rm", "entity": entity})
+	return err
+}
+
+// exclude leaves cephx user entity rbdconn.ExcludedCaps; one that is gone stays so.
+func (c *cluster) exclude(entity, ns, imageID string, networks []string) error {
+	mon, osd := rbdconn.ExcludedCaps(c.pool, ns, imageID, networks)
+	_, err := c.mon(map[string]any{"prefix": "auth caps", "entity": entity, "caps": []string{"mon", mon, "osd", osd}})
+	if errno(err) == int(syscall.ENOENT) {
+		return nil
+	}
 	return err
 }
 
@@ -353,7 +364,7 @@ func mergeAddrs(have, addrs []string) []string {
 }
 
 // revokeEntity is revokeUser for any entity name.
-func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error) ([]string, error) {
+func (c *cluster) revokeEntity(entity, ns string, end func(entity string) error, block func(addr string) error) ([]string, error) {
 	exists, on, err := c.userOn(entity, ns)
 	if err != nil {
 		return nil, err
@@ -387,10 +398,10 @@ func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error)
 		return nil, err
 	}
 	if exists {
-		if err := c.deleteUser(entity); err != nil {
+		if err := end(entity); err != nil {
 			return nil, err
 		}
-		if err := faults.Hit("rbdruntime.revoke.deleted"); err != nil {
+		if err := faults.Hit("rbdruntime.revoke.ended"); err != nil {
 			return nil, err
 		}
 		if err := blocklistSessions(); err != nil {
@@ -463,7 +474,7 @@ type monSession struct {
 // clients.
 //
 // A partial answer is safe because revocation is additive and repeated:
-// revokeEntity reads the sessions before and after it deletes the user,
+// revokeEntity reads the sessions before and after it ends the user's access,
 // and Fence blocklists a watcher or lock owner without a session in either
 // answer (fence). A client between monitors at both reads, without a
 // watch or lock, is missed, as is any client without a session (§10).

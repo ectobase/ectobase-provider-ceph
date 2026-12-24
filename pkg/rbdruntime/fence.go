@@ -26,9 +26,12 @@ import (
 )
 
 // Fence revokes every holder at an epoch ≤ up_to: the tracker refuses
-// them, their users are deleted and every session they have is
+// them, their users lose their access and every session they have is
 // blocklisted, and the image's exclusive lock is broken if one of them
-// owns it (spec §3). A lost host's addresses (host_addresses) are
+// owns it (spec §3). A user stays, without access to any data, until its host says
+// that it let go, or an operator releases the fence: a host that comes back needs
+// it to learn that it is excluded (rbdconn.ExcludedCaps). The entries exclude it,
+// never the caps. A lost host's addresses (host_addresses) are
 // blocklisted first, as ranges: every client there is cut off
 // (fenceHosts). Nothing else cuts a holder off, but for an incident
 // (revokeUnused).
@@ -154,7 +157,7 @@ func (r *Runtime) cutOff(b *fenceBatch, l *locked, rec *record, set map[string]b
 // fence cuts the attachments in fenced of volume id off, and returns the
 // addresses it blocklisted, each a fence obligation of batch b (b.add):
 //   - each attachment's user is revoked: every monitor session of it is
-//     blocklisted, then the user deleted (revokeUser); so is every other
+//     blocklisted, and its access ended in between (revokeUser); so is every other
 //     client seen with the attachment's credential (attachment.Clients);
 //   - every watcher of the image that is a fenced attachment's client, or
 //     that has no monitor session (a client cut off from the monitors, or
@@ -185,7 +188,16 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenc
 			continue
 		}
 		add := b.addHolder(attachmentHolder(att))
-		addrs, err := r.revokeUsers(att, a, b)
+		addrs, err := r.revokeUsers(att, a, b, func(entity string) error {
+			image, err := imageID(ioctx)
+			if errors.Is(err, rbd.ErrNotFound) {
+				return r.cluster.deleteUser(entity)
+			}
+			if err != nil {
+				return err
+			}
+			return r.cluster.exclude(entity, id, image, a.Binding.Networks)
+		})
 		if err != nil {
 			return nil, err
 		}

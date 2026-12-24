@@ -17,7 +17,7 @@ import (
 // The exclusion of a lost host (FenceRequest.host_exclusion_required). A Fence
 // cuts off every client it sees: one with a monitor session, a watch, a lock, or
 // noted before. A client it never saw stays: its tickets work for hours after
-// its user is deleted, and krbd shows nothing while it is cut off. So a Fence
+// its user lost its caps, and krbd shows nothing while it is cut off. So a Fence
 // for a lost host answers OK only if it can prove that no such client is left:
 //
 //  1. a client writes only with a credential of a holder;

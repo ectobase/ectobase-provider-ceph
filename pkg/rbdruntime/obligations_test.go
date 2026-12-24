@@ -22,7 +22,6 @@ import (
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 // listedUntil returns every OSD blocklist entry, addresses and ranges,
@@ -175,11 +174,10 @@ func TestFenceObligationsOutliveEverythingButARelease(t *testing.T) {
 }
 
 // TestReleaseOnEvidenceOnly: a release names standing obligations by id,
-// the record's seq it listed them at, a known evidence, a note, an
-// evidence that fits each obligation, and, for an attachment's, its user
-// gone; then it removes the entry.
+// the record's seq it listed them at, a known evidence, a note, and an
+// evidence that fits each obligation; then it removes the entry, and the
+// attachment's user.
 func TestReleaseOnEvidenceOnly(t *testing.T) {
-	c := cephtest.Shared(t)
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	att, key := publishKey(t, rt, id, 1)
@@ -207,15 +205,8 @@ func TestReleaseOnEvidenceOnly(t *testing.T) {
 	refuse(FenceRelease{Obligations: []string{host.ID}, AsOf: seq, Evidence: EvidenceUnmapped, Note: "n"}, "of a host on an unmap")
 	refuse(FenceRelease{Obligations: []string{"1-nobody"}, AsOf: seq, Evidence: EvidenceUnmapped, Note: "n"}, "of no obligation")
 	refuse(FenceRelease{AsOf: seq, Evidence: EvidenceUnmapped, Note: "n"}, "naming no obligation")
-	// Its credentials exist again: not revoked.
-	c.NewUser(t, rbdconn.User(att, 1), id)
-	refuse(FenceRelease{Obligations: []string{held.ID}, AsOf: seq, Evidence: EvidenceUnmapped, Note: "n"}, "while the attachment's user exists")
-	refuse(FenceRelease{Obligations: []string{held.ID}, AsOf: seq, Evidence: EvidenceRebooted, Note: "n"}, "on a reboot while the attachment's user exists")
-	if err := c.RemoveUser(rbdconn.User(att, 1)); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := listedUntil(t)[bareAddr(addr)]; !ok {
-		t.Fatal("a refused release removed the entry")
+	if _, ok := listedUntil(t)[bareAddr(addr)]; !ok || len(usersOf(t, att)) != 1 {
+		t.Fatal("a refused release removed the entry, or the user")
 	}
 	got, err := rt.ReleaseFence(t.Context(), FenceRelease{Obligations: []string{held.ID}, AsOf: seq, Evidence: EvidenceUnmapped, Note: "unmapped on host A, verified by the test"})
 	if err != nil {
@@ -224,8 +215,8 @@ func TestReleaseOnEvidenceOnly(t *testing.T) {
 	if !slices.Equal(got.Obligations, []string{held.ID}) || !slices.Equal(got.Removed, []string{mustKey(t, false, addr)}) {
 		t.Fatalf("released %+v, want %s and its entry", got, held.ID)
 	}
-	if _, ok := listedUntil(t)[bareAddr(addr)]; ok {
-		t.Fatal("the released entry is still listed")
+	if _, ok := listedUntil(t)[bareAddr(addr)]; ok || len(usersOf(t, att)) != 0 {
+		t.Fatal("the released entry is still listed, or the user is still there")
 	}
 	if _, ok := listedUntil(t)["192.0.2.68:0/32"]; !ok {
 		t.Fatal("the release of the attachment's obligation removed the host's range")

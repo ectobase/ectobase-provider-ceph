@@ -85,9 +85,7 @@ func TestFenceOfALostHostNeedsItsAddresses(t *testing.T) {
 			if !slices.Contains(blocklistedRanges(t), other+":0/32") {
 				t.Fatal("the address that the refused Fence named is not blocklisted")
 			}
-			if users := usersOf(t, att); len(users) != 0 {
-				t.Fatalf("the refused Fence left the holder's users %v", users)
-			}
+			expectNoAccess(t, att)
 			again := newRuntime(t)
 			_, err := again.Publish(t.Context(), publishReq(att, id, 1, active))
 			expectReason(t, err, eristatus.ReasonFenced, "Publish of the fenced epoch after a restart")

@@ -112,8 +112,9 @@ volume plugin, signed with a certificate of the cell's CA, that it let go of the
 volume; then they delete the user, and blocklist nobody
 ([docs/operations.md](docs/operations.md), *How a holder ends*). **Fence** needs
 nobody's word: it blocklists the address of every
-monitor session of the user, deletes the user, and blocklists any session
-opened in between. The
+monitor session of the user, takes the user's caps, and blocklists any session
+opened in between. A fenced host can still log in: its user stays, good for no
+data, so that the host can learn that it is excluded, until the exclusion ends. The
 sessions are those of the monitors in quorum: a monitor down fails no
 revocation (a monitor still counted in quorum that does not answer is asked
 again until it answers or leaves the quorum, for at most a minute). Fence
@@ -343,7 +344,7 @@ provider's cephx caps, host requirements, Fencing and egress.
   an image only under it).
 - Live migration is experimental (`--experimental-volume-writer-handoff`): see
   what was tested in docs/operations.md, *Live migration*.
-- A host that rebooted, or whose fenced client lost its connection to Ceph, cannot
+- A host that rebooted cannot
   say that its volumes are flushed: they need a Fence, and an operator releases it.
   After a reboot no volume that was mapped read-write maps again on any host before
   that Fence: the image's lock is still the old client's.

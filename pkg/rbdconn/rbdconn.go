@@ -261,6 +261,22 @@ func Caps(pool, ns, image, imageID string, networks []string, readOnly bool) (mo
 	return scoped([]string{"allow r"}, networks), scoped(grants, networks)
 }
 
+// ExcludedCaps returns the cephx caps of an attachment that a Fence cut off. Its
+// user stays for one thing: the host's kernel client may have to log in again, and
+// must still be told that it is blocklisted (krbdplugin, kernel.Probe). An OSD
+// looks at the caps first, and at its blocklist then, so the one operation that
+// the plugin asks with, the size of the image, stays allowed. No data can be read
+// with them, and nothing written, locked or watched.
+func ExcludedCaps(pool, ns, imageID string, networks []string) (mon, osd string) {
+	return scoped([]string{"allow r"}, networks),
+		scoped([]string{fmt.Sprintf("allow pool=%s namespace=%s object_prefix rbd_header.%s class rbd get_size", pool, ns, imageID)}, networks)
+}
+
+// CapsExcluded reports whether osd caps are ExcludedCaps, and not Caps.
+func CapsExcluded(osd string) bool {
+	return strings.Contains(osd, "class rbd get_size") && !strings.Contains(osd, " rbd_data.")
+}
+
 // scoped joins grants into a cap string, each once per network.
 func scoped(grants, networks []string) string {
 	if len(networks) == 0 {
@@ -275,7 +291,8 @@ func scoped(grants, networks []string) string {
 	return strings.Join(out, ", ")
 }
 
-// CapsOn reports whether osd caps given by Caps are on namespace ns of pool.
+// CapsOn reports whether osd caps given by Caps or ExcludedCaps are on namespace
+// ns of pool.
 func CapsOn(osd, pool, ns string) bool {
 	return strings.Contains(osd, fmt.Sprintf(" pool=%s namespace=%s object_prefix ", pool, ns))
 }

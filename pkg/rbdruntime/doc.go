@@ -30,7 +30,7 @@
 // (package ocidisk). Each attachment gets its own cephx user
 // client.ecto-<attachment> whose caps cover only the objects of its
 // volume's image, and no monitor command but reads (rbdconn.Caps). Fence
-// deletes the fenced holders' users and blocklists their sessions, and,
+// takes the fenced holders' caps and blocklists their sessions, and,
 // for a lost host, every client at the host's addresses, until 2106 (the
 // latest expiry Ceph represents): each entry is a fence obligation,
 // recorded in the Ceph cluster's one fence record (home.go), checked by

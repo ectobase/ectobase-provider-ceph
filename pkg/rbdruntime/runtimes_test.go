@@ -138,12 +138,10 @@ func TestTwoRuntimesFenceAgainstAuthorize(t *testing.T) {
 		crossed[errs[0] == nil]++
 		if errs[0] != nil {
 			expectReason(t, errs[0], eristatus.ReasonFenced, "AuthorizeHost beside the Fence")
-		} else if credentialWorks(t, rts[0], pub.GetAttachmentId(), credential) {
-			t.Fatal("a credential of the fenced epoch works")
+		} else {
+			expectUseless(t, string(credential), id, "after the Fence")
 		}
-		if users := usersOf(t, pub.GetAttachmentId()); len(users) != 0 {
-			t.Fatalf("users of the fenced attachment are left: %v", users)
-		}
+		expectNoAccess(t, pub.GetAttachmentId())
 		for _, rt := range rts {
 			_, err := rt.Publish(t.Context(), pub)
 			expectReason(t, err, eristatus.ReasonFenced, "Publish of the fenced epoch")

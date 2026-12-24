@@ -666,7 +666,7 @@ The release is then `RELEASE_REQUIRED` until a Fence.
 | Ceph does not answer | `Unavailable` after about 10 s, the device stays and runs. Goes on once Ceph answers |
 | a read fails, and the client is not blocklisted (a damaged object, caps that do not cover the host's address) | `Unavailable`, the device stays: its writes can still be flushed once the cause is gone |
 | the client is blocklisted, and Ceph answers it | `UNSURE`, settled: Ceph answered every request with an error |
-| the client was fenced, and has to authenticate again | its user is gone, so it may get no answer any more. The plugin cannot tell that from a cluster out of reach: `Unavailable` until the host reboots |
+| the client was fenced, and has to authenticate again | the same: a Fence keeps the user for that (*Fencing*). Where its user is gone all the same (an incident, a deleted volume, an operator's release), the plugin cannot tell that from a cluster out of reach: `Unavailable` until the host reboots |
 | the host rebooted with the volume mapped | `UNSURE`, not settled: what the guest had written last may never have left the host. This stays so if the volume is staged again. That fails first, though, as the image's lock is still the old client's (*Locks* above) |
 | the plugin dies during the flush | `UNSURE`: the kernel reports a failed write once |
 | the state directory was lost | `UNSURE`, not settled, for every attachment that the plugin has no record of, whether its device is still there or not (*A new host* below) |
@@ -751,10 +751,11 @@ its resync interval: the volume grows once its writer has unstaged it.
 `Fence(volume, up_to)` raises the volume's watermark and, for every holder
 at or below it:
 - revokes its cephx user: blocklists the address of every monitor session
-  of the user (the `sessions` of the monitors in quorum), deletes the user,
-  and blocklists any session opened in between. Deleting a user alone ends none of its
-  sessions: a client keeps its connections and its service tickets, which
-  carry its caps;
+  of the user (the `sessions` of the monitors in quorum), takes the user's caps
+  but for one (below), and blocklists any session opened in between. That alone
+  ends none of its sessions: a client keeps its connections and its service tickets, which
+  carry the caps from before. A ticket given after it has the new ones, also in
+  exchange for an older ticket;
 - blocklists every watcher of the image that is a fenced attachment's
   client, or has no monitor session left (a client cut off from the
   monitors, or dead), and the image's exclusive-lock owner under the same
@@ -776,6 +777,19 @@ signed, that the client is gone (*How a holder ends*), or an
 operator releases the obligation on evidence that it can no longer write:
 not until a time, a restart of the provider, Unfence, an Unpublish without a
 statement, or DeleteVolume.
+
+**A fenced host can still log in.** Its user stays, so that a host that lost its
+connections can log in again and be told that it is blocklisted; without the user
+it hears nothing, and keeps the device until it reboots. The user may do two
+things from the host's address: read the monitors' maps, as before (`mon 'allow
+r'`), and ask for the size of its image (`get_size` on `rbd_header.<id>`). It
+reads and writes no data, and cannot map, lock or watch the image. The caps never
+exclude anybody: the entries do. The user is deleted before the first entry of its
+attachment is removed, by the host's statement or by `fence release`, and with the
+volume. It is deleted at once by an integrity incident, and by a Fence that comes
+while another call may still be giving the user more caps (a `Promote` that never
+finished, for example): the monitors would take that call's late command for a user
+that exists.
 
 **Fence is the only operation that blocklists a client,** besides an incident's
 repair of an entry. Unpublish, a newer host binding, Promote and DeleteVolume
@@ -862,7 +876,8 @@ limit** there: a client of a fenced user with no monitor session that
 neither watches nor locks the image (a hand-written client that dropped its
 monitor session), and that no repeated AuthorizeHost saw (*Host
 bindings*), is invisible to Fence. It keeps its open OSD connections,
-and can open new ones while its tickets last; it can renew none.
+and can open new ones while its tickets last; the ones it gets then are good for
+no data.
 `--fence-blocklists-hosts` blocklists the whole IP of every address Fence
 blocklists (never the provider host's or a Ceph daemon's), for every
 reason: every Ceph client on that host is cut off, the other volumes'
@@ -1252,14 +1267,14 @@ that rebooted, whose statement cannot be settled.
 
 | Evidence | Releases? |
 |---|---|
-| the attachment's cephx user deleted | no |
+| the attachment's cephx user deleted, or without its caps | no |
 | the old Host object deleted | no |
 | the Host's Lease expired | no |
 | the blocklist duration elapsed | no |
 | the Host Ready again | no |
 | the host's settled release statement | yes, by the provider: that attachment's, for the clients it names |
-| `unmapped`: the old attachment's device verified unmapped on its host, its credentials revoked, and none of its operations outstanding | yes (an `attachment/` obligation only) |
-| `rebooted`: a verified reboot that eliminated the old kernel client, its credentials revoked | yes |
+| `unmapped`: the old attachment's device verified unmapped on its host, and none of its operations outstanding | yes (an `attachment/` obligation only) |
+| `rebooted`: a verified reboot that eliminated the old kernel client | yes |
 | `physically-fenced`: the host fenced independently (power, network), with a controlled restart | yes |
 
 ```
@@ -1291,9 +1306,9 @@ about an older fence can therefore never release a newer one. The release
 removes every entry no other obligation needs, and prints what it
 released, removed and kept. It also refuses an unknown evidence, a missing
 note, `unmapped` for a host or unattributed client, and an `attachment/`
-obligation while that attachment's user exists (its credentials are not
-revoked), and records each release with its evidence, seq and note (the
-last 100). `fence audit` runs the incident check once, and exits 3 when an
+obligation of another pool than `--ceph-pool`: it deletes the attachment's user
+first, so that nobody logs in with it once the entry is gone. It records each
+release with its evidence, seq and note (the last 100). `fence audit` runs the incident check once, and exits 3 when an
 incident is open. Run them with a provider's user and keyring (in its pod:
 `kubectl exec`); every pool's provider sees the same record.
 

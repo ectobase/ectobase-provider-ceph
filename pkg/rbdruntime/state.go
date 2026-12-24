@@ -125,6 +125,12 @@ type attachment struct {
 	// UpgradeBegun: a Promote may have given the target's user read-write
 	// caps; saved before it does, and never taken back (Promote).
 	UpgradeBegun bool `json:"upgradeBegun,omitempty"`
+	// RaisePending: a call may still give the attachment's user more caps, however
+	// late: it saved this before, and did not come back to say that it is done.
+	// Nobody else clears it for this user (Serial).
+	RaisePending bool `json:"raisePending,omitempty"`
+	// UserKept: a Fence left the attachment its user, with rbdconn.ExcludedCaps.
+	UserKept bool `json:"userKept,omitempty"`
 	// Binding is the newest host binding, nil before the first
 	// AuthorizeHost (binding.go).
 	Binding *binding `json:"binding,omitempty"`

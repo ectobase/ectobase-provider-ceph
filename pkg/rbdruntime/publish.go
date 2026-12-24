@@ -172,7 +172,8 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		}
 		for _, g := range gone {
 			if a := rec.Attachments[g]; a != nil && !a.Released {
-				a.Released, a.UsersLeft = true, a.Serial > 0
+				// One that a Fence kept is for the host, which was not heard yet.
+				a.Released, a.UsersLeft = true, a.Serial > 0 && !a.UserKept
 			}
 		}
 		rec.setSubject(rc)
@@ -309,9 +310,10 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			}
 			return r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.Networks, readOnly)
 		}
-		if upgrade && !a.UpgradeBegun {
+		pending := a.RaisePending
+		if upgrade && (!a.UpgradeBegun || !pending) {
 			rec.Tracker = before
-			a.UpgradeBegun = true
+			a.UpgradeBegun, a.RaisePending = true, true
 			if err := l.save(rec); err != nil {
 				return err
 			}
@@ -325,7 +327,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		}}); err != nil {
 			return err
 		}
-		a.Promoted = upgrade
+		a.Promoted, a.RaisePending = upgrade, pending
 		if err := l.save(rec); err != nil {
 			return err
 		}

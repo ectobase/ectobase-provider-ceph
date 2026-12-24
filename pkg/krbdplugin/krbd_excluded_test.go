@@ -101,16 +101,31 @@ func userCaps(t testing.TB, user, key, vol string, readOnly bool) {
 }
 
 // TestKrbdExcludedClientLetsGo: a blocklisted client whose host comes back lets go
-// of its device by itself, and says it settled, as long as it can still
-// authenticate: Ceph then answers every request, with an error. With its user
-// deleted, as a Fence leaves it, that depends on which connections it lost: it is
-// then told nothing, and the device stays until the user is back.
+// of its device by itself, and says it settled, with what a Fence leaves its user
+// (rbdconn.ExcludedCaps), whatever connections it lost. The FACT lines say what
+// less would do: a client that has to log in again is told nothing without its
+// user, and with the monitors' caps alone that it is not permitted, which may have
+// other reasons. The device then stays.
 func TestKrbdExcludedClientLetsGo(t *testing.T) {
 	requireKrbd(t)
 	monCmd(t, map[string]any{"prefix": "config set", "who": "osd", "name": "osd_max_markdown_count", "value": "1000"})
-	for _, deleted := range []bool{false, true} {
+	c := cephtest.Shared(t)
+	for name, leave := range map[string]func(t *testing.T, user, vol string){
+		"no user": func(t *testing.T, user, _ string) {
+			if err := c.RemoveUser(user); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"the monitors' caps": func(t *testing.T, user, _ string) {
+			monCmd(t, map[string]any{"prefix": "auth caps", "entity": "client." + user, "caps": []string{"mon", "allow r"}})
+		},
+		"a Fence's caps": func(t *testing.T, user, vol string) {
+			mon, osd := rbdconn.ExcludedCaps(c.Pool, vol, c.ImageID(t, vol), nil)
+			monCmd(t, map[string]any{"prefix": "auth caps", "entity": "client." + user, "caps": []string{"mon", mon, "osd", osd}})
+		},
+	} {
 		for _, lost := range []string{"nothing", "the OSDs", "the monitors", "both"} {
-			t.Run(fmt.Sprintf("user deleted %v, lost %s", deleted, lost), func(t *testing.T) {
+			t.Run(name+", lost "+lost, func(t *testing.T) {
 				f := newKrbdFixture(t)
 				clients, user := f.clients(t), oneMapping(t, f.n, f.att()).User
 				conn, err := rbdconn.Parse(f.req.GetConnection())
@@ -118,13 +133,7 @@ func TestKrbdExcludedClientLetsGo(t *testing.T) {
 					t.Fatal(err)
 				}
 				blocklist(t, f)
-				if deleted {
-					if err := cephtest.Shared(t).RemoveUser(user); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					userCaps(t, user, conn.Key, f.vol, true)
-				}
+				leave(t, user, f.vol)
 				if lost == "the monitors" || lost == "both" {
 					dropMonSessions(t, user)
 				}
@@ -133,11 +142,11 @@ func TestKrbdExcludedClientLetsGo(t *testing.T) {
 				}
 				start := time.Now()
 				signed, err := f.unstage(t)
-				t.Logf("FACT an excluded client, its user deleted %v, that lost %s: Unstage after %v: statement %v, %v", deleted, lost, time.Since(start).Round(time.Millisecond), signed != nil, err)
-				if err != nil && deleted {
+				t.Logf("FACT an excluded client with %s that lost %s: Unstage after %v: statement %v, %v", name, lost, time.Since(start).Round(time.Millisecond), signed != nil, err)
+				if err != nil && name != "a Fence's caps" {
 					// Nothing else ends the read that waits: the test could not exit.
 					userCaps(t, user, conn.Key, f.vol, true)
-					defer t.Logf("FACT the user is back, and the client was answered")
+					defer t.Logf("FACT with its read caps back the client was answered")
 				}
 				// Not at once: the client looks for a monitor at growing intervals.
 				eventually(t, "Unstage answers", func() bool { _, err := f.unstage(t); return err == nil })

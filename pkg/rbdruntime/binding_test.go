@@ -467,6 +467,26 @@ func TestAuthorizeAfterACrash(t *testing.T) {
 	}
 }
 
+// breakVolumeLock takes the lock of volume id's record from the call that has it.
+func breakVolumeLock(t *testing.T, rt *Runtime, id string) {
+	t.Helper()
+	ns, oid := recordRef(id)
+	ioctx, err := rt.cluster.ioctx(ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioctx.Destroy()
+	info, err := ioctx.ListLockers(oid, lockName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range info.Clients {
+		if _, err := ioctx.BreakLock(oid, lockName, info.Clients[i], info.Cookies[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // TestACallThatLostItsLockLeavesNoUser: an AuthorizeHost that lost the
 // volume's lock before it made its user, and goes on while another has
 // issued the credential, answers nothing and leaves no user: the other
@@ -476,21 +496,7 @@ func TestACallThatLostItsLockLeavesNoUser(t *testing.T) {
 	f := newBoundFixture(t, first)
 	var issued string
 	first.beforeGrant = func() error {
-		ns, oid := recordRef(f.vol)
-		ioctx, err := first.cluster.ioctx(ns)
-		if err != nil {
-			return err
-		}
-		defer ioctx.Destroy()
-		info, err := ioctx.ListLockers(oid, lockName)
-		if err != nil {
-			return err
-		}
-		for i := range info.Clients {
-			if _, err := ioctx.BreakLock(oid, lockName, info.Clients[i], info.Cookies[i]); err != nil {
-				return err
-			}
-		}
+		breakVolumeLock(t, first, f.vol)
 		issued = authorize(t, second, f.req)
 		return nil
 	}
