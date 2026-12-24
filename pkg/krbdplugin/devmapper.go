@@ -249,24 +249,51 @@ func (m *ioctlMapper) Clear(name string) error {
 
 func (m *ioctlMapper) Suspend(name string, timeout time.Duration) error {
 	// The kernel waits for the requests as long as no signal comes, and takes the
-	// suspend back if one does. SIGURG is the Go runtime's own, which it takes at
-	// any time.
+	// suspend back if one does.
+	err := interruptible(timeout, func() error {
+		_, err := m.call(dmDevSuspend, name, "", dmSuspendFlag, nil, 0)
+		return err
+	})
+	if errors.Is(err, syscall.EINTR) {
+		return fmt.Errorf("suspending %s: %w within %v", name, errUndrained, timeout)
+	}
+	if err != nil {
+		return fmt.Errorf("suspending %s: %w", name, err)
+	}
+	return nil
+}
+
+// endCall is a signal that nothing else uses. The Go runtime ignores it, as nobody
+// asks for it (signal.Notify).
+const endCall = syscall.Signal(60)
+
+// interruptible runs call, a system call that waits, and ends it with a signal
+// after timeout: then call's error is EINTR.
+func interruptible(timeout time.Duration, call func() error) error {
+	// The runtime has a handler for every signal, and each lets the kernel restart
+	// the system call that it interrupts (SA_RESTART).
+	if err := noRestart(endCall); err != nil {
+		return err
+	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	thread := unix.Gettid()
 	over := make(chan struct{})
 	var signals sync.WaitGroup
-	defer signals.Wait()
-	defer close(over)
+	defer func() {
+		close(over)
+		signals.Wait()
+		unix.Gettid() // Takes a last signal here, and not in another's call.
+	}()
 	signals.Go(func() {
 		select {
 		case <-over:
 			return
 		case <-time.After(timeout):
 		}
-		// Again, should it come before the ioctl waits.
+		// Again, should it come before the call waits.
 		for tick := time.NewTicker(100 * time.Millisecond); ; {
-			_ = unix.Tgkill(os.Getpid(), thread, unix.SIGURG)
+			_ = unix.Tgkill(os.Getpid(), thread, endCall)
 			select {
 			case <-over:
 				tick.Stop()
@@ -275,18 +302,34 @@ func (m *ioctlMapper) Suspend(name string, timeout time.Duration) error {
 			}
 		}
 	})
-	deadline := time.Now().Add(timeout)
-	for {
-		_, err := m.call(dmDevSuspend, name, "", dmSuspendFlag, nil, 0)
-		switch {
-		case err == nil:
-			return nil
-		case !errors.Is(err, syscall.EINTR):
-			return fmt.Errorf("suspending %s: %w", name, err)
-		case time.Now().After(deadline):
-			return fmt.Errorf("suspending %s: %w within %v", name, errUndrained, timeout)
-		}
+	return call()
+}
+
+// noRestart has the handler of sig end the system calls it interrupts.
+func noRestart(sig syscall.Signal) error {
+	// struct sigaction of rt_sigaction(2), on amd64 and arm64.
+	var act struct {
+		handler  uintptr
+		flags    uint64
+		restorer uintptr
+		mask     uint64
 	}
+	const restart = 0x10000000 // SA_RESTART
+	size := unsafe.Sizeof(act.mask)
+	if _, _, errno := unix.RawSyscall6(unix.SYS_RT_SIGACTION, uintptr(sig), 0, uintptr(unsafe.Pointer(&act)), size, 0, 0); errno != 0 {
+		return fmt.Errorf("reading the handler of signal %d: %w", sig, errno)
+	}
+	if act.handler <= 1 { // SIG_DFL would end the process, SIG_IGN no call.
+		return fmt.Errorf("signal %d has no handler", sig)
+	}
+	if act.flags&restart == 0 {
+		return nil
+	}
+	act.flags &^= restart
+	if _, _, errno := unix.RawSyscall6(unix.SYS_RT_SIGACTION, uintptr(sig), uintptr(unsafe.Pointer(&act)), 0, size, 0, 0); errno != 0 {
+		return fmt.Errorf("changing the handler of signal %d: %w", sig, errno)
+	}
+	return nil
 }
 
 func (m *ioctlMapper) Resume(name string) error {
