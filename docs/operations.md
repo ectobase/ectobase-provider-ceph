@@ -172,7 +172,7 @@ volume id, so this cannot happen under core.
 `ectobase-ceph-volumeprovider` acts as one cephx user (`--ceph-user`, keyring
 `--ceph-keyring`). It creates and deletes the per-attachment and per-import
 users, blocklists revoked clients, reads the monitors' session lists, breaks
-a fenced client's image lock and purges deleted volumes' snapshots, so it
+a fenced or released client's image lock and purges deleted volumes' snapshots, so it
 needs:
 
 ```
@@ -594,7 +594,8 @@ epoch's Stage of a volume an older one still maps read-write is
 'allow r'`) cannot blocklist, so a new mapping that finds a dead owner's
 lock (its host lost, its watch expired) cannot break it, and fails, until
 the provider's Fence blocklists the owner and breaks its lock. Core fences
-a lost host's epoch before the next epoch runs.
+a lost host's epoch before the next epoch runs. A release breaks a dead owner's
+lock too, if the host says that this client is gone (*How a holder ends*).
 
 ## How a holder ends
 
@@ -614,6 +615,15 @@ had a credential for ends in one of two ways:
 `Unpublish`, `AuthorizeHost` and `Promote` blocklist nobody. While a holder
 before them is neither released nor fenced they answer `RELEASE_REQUIRED`, and
 nothing has changed.
+
+**A migration target that never could write** needs no statement: `Unpublish`
+records its release, deletes its user and answers OK. So a live migration whose
+target's host is lost can be rolled back, and nobody fences the source for it. The
+lost host may keep reading over a session it has, but its credential can change
+nothing of the volume (README, *Security*). This holds until the first `Promote`
+that is not refused before it widens the caps: from the moment it notes that on
+record, the target counts as a writer (*Live migration*). A newer binding of a
+target needs the statement as any other does.
 
 **What a statement has to be.** Signed with a certificate of the CA of the
 holder's cell (`--cell-ca`; core's `docs/deployment.md`, *Release statements*),
@@ -640,16 +650,31 @@ obligation of another attachment or volume on the same entry, one for a host's
 address (`host/…`), and one for a client that the provider could not attribute
 (`client/<gid>`). An operator releases those (*Releasing a fence*).
 
-**A client the plugin does not know of** can only be fenced. The provider sees a
-client as soon as it has a monitor session, the plugin once its mapping exists: a
-mapping that failed in between (another client had the lock, say) leaves a client
-on record that no statement names, if an `AuthorizeHost` was repeated just then.
-The release is then `RELEASE_REQUIRED` until a Fence.
+**A client the plugin cannot name.** The provider sees a client as soon as it has a
+monitor session, the plugin once its mapping exists. A mapping that fails in between
+(another client has the lock, say) has a client for some 50 ms, which may get on
+record, and which no statement names. So the statement also says whether the host has
+*any* client of the attachment left (`no_client_left`). The plugin reads that from the
+kernel's mappings (`/sys/bus/rbd/devices`) and ceph clients
+(`/sys/kernel/debug/ceph`), once it is on disk that it never stages the attachment
+again, and with no map or unmap of it under way. The provider then needs no name for
+the clients that had a monitor session of the attachment's user from an address of the
+binding's host.
+
+- It says nothing about writes. After a reboot no client is left either, and the
+  statement is still `UNSURE` and not settled, which covers nobody.
+- If debugfs is not mounted at `/sys/kernel/debug`, or a client in it has no name, the
+  plugin logs `cannot tell whether a client of an ended attachment is left` and does not
+  say it. A client without a name on record is then `RELEASE_REQUIRED` until a Fence,
+  as is one that the provider saw at another address, or without a session.
+- A client in user space with the attachment's key would not be on these lists. The
+  key is only the plugin's, and root on the host is trusted.
 
 **How the plugin lets go** (`Unstage` of a volume mapped read-write):
 1. the device must be closed, else `Unavailable`;
-2. it reads one block. If that fails, it asks the kernel to read the image's
-   header: `ESHUTDOWN` is Ceph's answer to a client on the blocklist, and to
+2. it has the kernel ask Ceph for the image's header, and then reads one block. The
+   header comes first, as the kernel answers a block that was never written by
+   itself. `ESHUTDOWN` is Ceph's answer to a client on the blocklist, and to
    nobody else. The outcome is then `UNSURE` even if nothing was left to write.
    After any other error the device stays, and `Unstage` is `Unavailable`;
 3. it notes on disk that the attachment has ended, and that the flush began;
@@ -659,11 +684,15 @@ The release is then `RELEASE_REQUIRED` until a Fence.
 6. it notes on disk how that went. From here on the answer is final, and a
    repeated `Unstage` gives it again;
 7. it removes the dm device and unmaps, which gives the image's lock back;
-8. it signs, with the certificate files as they are now.
+8. it checks that the kernel has no client of the attachment left, and signs, with the
+   certificate files as they are now.
 
 | What happens | `Unstage` |
 |---|---|
 | Ceph does not answer | `Unavailable` after about 10 s, the device stays and runs. Goes on once Ceph answers |
+| a process that had the volume open was killed while Ceph did not answer | its requests are still under way, and each keeps the device open: `Unavailable` until Ceph has answered the last one. A host whose link was down asks an OSD again only after a while: 68 s after the link came back, measured on Linux 6.18, all of it in the kernel's client |
+| Ceph stops answering between the read and the unmap | `Unavailable` until the unmap is over, also after a restart of the plugin: the mapping is off the kernel's list by then, but its client lives. The host's other volumes do not wait |
+| the plugin is killed while an unmap waits for Ceph | the same: the kernel ends the unmap, and the killed process stays until then. The statement rests on step 6, which was over before the unmap began. The image's lock may stay with the dead client (below) |
 | a read fails, and the client is not blocklisted (a damaged object, caps that do not cover the host's address) | `Unavailable`, the device stays: its writes can still be flushed once the cause is gone |
 | the client is blocklisted, and Ceph answers it | `UNSURE`, settled: Ceph answered every request with an error |
 | the client was fenced, and has to authenticate again | the same: a Fence keeps the user for that (*Fencing*). Where its user is gone all the same (an incident, a deleted volume, an operator's release), the plugin cannot tell that from a cluster out of reach: `Unavailable` until the host reboots |
@@ -673,6 +702,17 @@ The release is then `RELEASE_REQUIRED` until a Fence.
 
 A volume that is read-only, or a migration target before its `Promote`, had no
 writes: it is `FLUSHED` in any case, also after a reboot.
+
+**The lock of a client that is gone.** The kernel gives the image's lock back as it
+unmaps. If the plugin was killed while that request waited for Ceph, the kernel gives
+up on it, and the lock stays with a client that no longer exists: the volume's next
+mapping would fail. So a release breaks the lock, if its owner is a client that the
+statement names, or covers with `no_client_left`. It does so once the release is on
+record and the attachment's user is deleted, and before it answers. It breaks exactly the lock that this
+client had, and nobody is blocklisted for it. A release that is repeated after a crash
+finishes it. The lock of any other client stays, and the provider logs `the image's
+exclusive lock has an owner that the released host did not name`: the next mapping
+fails until a Fence breaks it.
 
 ## Live migration (experimental)
 
@@ -1143,8 +1183,8 @@ unfinished `Promote` or `AuthorizeHost` of the attachment (*Fencing*). A client 
 kept its connections still hears it. Of another the operator sees:
 
 - the volume plugin of the host answers every `Unstage` of the attachment with
-  `Unavailable`: `unstaging <attachment>: the device is not read within 10s: does the
-  cluster answer?` (or an error of the read), while the host's other volumes work;
+  `Unavailable`: `unstaging <attachment>: ... Ceph does not answer within 10s` (or an
+  error of the read), while the host's other volumes work;
 - `fence list` keeps the obligation `attachment/<attachment>`, as no statement comes;
 - `ceph auth ls` has no `client.ecto-<attachment>.<n>`, and the provider logged
   `the fenced user is deleted, not kept`.
