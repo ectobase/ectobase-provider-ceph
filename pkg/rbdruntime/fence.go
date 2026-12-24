@@ -165,7 +165,7 @@ func (r *Runtime) knownClients(rec *record, id string, set map[string]bool) ([]e
 		}
 		for _, s := range ss {
 			if a := users[s.Entity]; a != nil {
-				a.Clients = mergeAddrs(a.Clients, s.Addrs)
+				a.saw(s.Addrs)
 			}
 		}
 	}

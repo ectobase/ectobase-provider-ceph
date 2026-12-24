@@ -140,13 +140,19 @@ func recordRead(rt *Runtime, id string) (*record, error) {
 // says is what the host on record of attachment att says: outcome, settled, of
 // clients. It is nil if no host was given a credential.
 func says(rt *Runtime, att, id string, outcome corev1alpha1.ReleaseOutcome, settled bool, clients ...string) ([]*corev1alpha1.SignedStatement, error) {
+	return saysOf(rt, att, id, &corev1alpha1.ReleaseStatement{Outcome: outcome, Settled: settled, Clients: clients})
+}
+
+// saysOf signs st as the host on record of attachment att, about its binding.
+func saysOf(rt *Runtime, att, id string, st *corev1alpha1.ReleaseStatement) ([]*corev1alpha1.SignedStatement, error) {
 	rec, err := recordRead(rt, id)
 	if err != nil || rec == nil || rec.Attachments[att] == nil || !rec.Attachments[att].given() {
 		return nil, err
 	}
 	a := rec.Attachments[att]
-	signed, err := cellCAs.sign(a.Binding.CellUID, &corev1alpha1.ReleaseStatement{VolumeId: id, AttachmentId: att, Epoch: a.Epoch, BindingRevision: a.Binding.Revision,
-		Host: &corev1alpha1.HostIncarnation{Name: a.Binding.HostName, Uid: a.Binding.HostUID}, BootId: "test", Outcome: outcome, Settled: settled, Clients: clients})
+	st.VolumeId, st.AttachmentId, st.Epoch, st.BindingRevision, st.BootId = id, att, a.Epoch, a.Binding.Revision, "test"
+	st.Host = &corev1alpha1.HostIncarnation{Name: a.Binding.HostName, Uid: a.Binding.HostUID}
+	signed, err := cellCAs.sign(a.Binding.CellUID, st)
 	return []*corev1alpha1.SignedStatement{signed}, err
 }
 

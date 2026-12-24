@@ -103,10 +103,11 @@ func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageR
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 	}
 	// Whoever unmapped it, and however: a client that lives has not let go.
-	if _, err := n.noClientLeft(att); err != nil {
+	none, err := n.noClientLeft(att)
+	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 	}
-	signed, err := n.sign(req, vol, rec)
+	signed, err := n.sign(req, vol, rec, none)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: its device is gone, but the release statement is not signed: %v", att, err)
 	}
@@ -408,7 +409,8 @@ func (n *Plugin) afterReboot() {
 
 // sign makes the statement of what the record rec of attachment req names says;
 // none without a certificate, or for a request that names no host or binding.
-func (n *Plugin) sign(req *volumepluginv1alpha1.UnstageRequest, vol string, rec *record) (*corev1alpha1.SignedStatement, error) {
+// noneLeft: the kernel has no client of the attachment (noClientLeft).
+func (n *Plugin) sign(req *volumepluginv1alpha1.UnstageRequest, vol string, rec *record, noneLeft bool) (*corev1alpha1.SignedStatement, error) {
 	if n.opts.CertFile == "" || req.GetHost() == nil || req.GetBindingRevision() == 0 || vol == "" {
 		return nil, nil
 	}
@@ -416,7 +418,10 @@ func (n *Plugin) sign(req *volumepluginv1alpha1.UnstageRequest, vol string, rec 
 		Host: req.GetHost(), BootId: n.bootID, Outcome: corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED, Settled: true}
 	if rec != nil {
 		st.Outcome, st.Clients, st.Settled = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED, rec.Clients, !rec.Unsettled
-
+		// Also of one that a failed Stage made, whose name nobody told the plugin.
+		// Without a record there was no Stage: a client that the backend saw
+		// contradicts that.
+		st.NoClientLeft = noneLeft
 		if rec.Unsure {
 			st.Outcome = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE
 		}

@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"reflect"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -145,6 +147,11 @@ type attachment struct {
 	// or an incident, blocklisted since: both until its host let go of them.
 	Clients  []string `json:"clients,omitempty"`
 	Excluded []string `json:"excluded,omitempty"`
+	// HostClients are those of both that had a monitor session of the user given
+	// to the binding's host, at one of its addresses (saw): the ones that the
+	// host's word "no client is left" covers. Not a client that was only seen at
+	// the image, or that only has the address.
+	HostClients []string `json:"hostClients,omitempty"`
 	// Networks are all the addresses that a credential of the attachment was
 	// good from, as /32s and /128s, sorted. They are saved before the caps that
 	// name them are set, and dropped only once the host let go (letGo;
@@ -180,6 +187,23 @@ func (a *attachment) owned(att, entity string) bool {
 // authorized reports whether a credential a's attachment was given may
 // still work.
 func (a *attachment) authorized() bool { return a.Binding != nil && a.Binding.State != bindingRevoked }
+
+// saw puts the clients addrs on record, which have a monitor session of a's
+// current user. If that was given to a host, it is the binding's: a newer binding
+// is not given one before it has a user of its own.
+func (a *attachment) saw(addrs []string) {
+	a.Clients = mergeAddrs(a.Clients, addrs)
+	if !a.given() {
+		return
+	}
+	a.HostClients = mergeAddrs(a.HostClients, slices.DeleteFunc(slices.Clone(addrs), func(c string) bool {
+		ip, err := addrIP(c)
+		return err != nil || !slices.ContainsFunc(a.Binding.Networks, func(n string) bool {
+			p, err := netip.ParsePrefix(n)
+			return err == nil && p.Contains(ip)
+		})
+	}))
+}
 
 // cutOff records that a's clients are blocklisted, and that no credential it was
 // given works.

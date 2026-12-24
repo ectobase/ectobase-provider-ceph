@@ -489,16 +489,15 @@ func (r *Runtime) noteClients(l *locked, rec *record, att string) error {
 // noteSessions records the clients of ss that are attachment att's.
 func noteSessions(l *locked, rec *record, att string, ss []monSession) error {
 	a := rec.Attachments[att]
-	clients := a.Clients
+	before := len(a.Clients) + len(a.HostClients)
 	for _, s := range ss {
 		if s.Entity == a.entity(att) {
-			clients = mergeAddrs(clients, s.Addrs)
+			a.saw(s.Addrs)
 		}
 	}
-	if len(clients) == len(a.Clients) {
+	if len(a.Clients)+len(a.HostClients) == before {
 		return nil
 	}
-	a.Clients = clients
 	return l.save(rec)
 }
 
@@ -586,12 +585,15 @@ func (r *Runtime) revokeUsers(att string, a *attachment, b *fenceBatch, keep fun
 		if keep != nil && last && a.given() && a.Binding.State == bindingIssued && !a.RaisePending {
 			end = keep
 			a.UserKept = true
-		} else if keep != nil {
+		} else if keep != nil && last {
 			r.log.Warn("the fenced user is deleted, not kept: a call may still be giving it caps. Its host cannot let go of the volume if its client has to log in again", "volume", ns, "attachment", att, "user", rbdconn.User(att, s))
 		}
 		addrs, err := r.cluster.revokeUser(att, s, ns, end, b.addHolder(holder))
 		if err != nil {
 			return nil, err
+		}
+		if last {
+			a.saw(addrs)
 		}
 		cut = append(cut, addrs...)
 	}

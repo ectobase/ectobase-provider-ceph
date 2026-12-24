@@ -37,7 +37,9 @@ import (
 //
 // A statement counts if it names every client on record: attachment.Clients, for
 // which the monitors' sessions are read again first, and attachment.Excluded. A
-// client is named by its address (rbdconn.ClientName).
+// client is named by its address (rbdconn.ClientName). One that a failed Stage
+// left, its host cannot name: if it says that no client is left, that covers
+// attachment.HostClients.
 
 // given reports whether a host was given a credential for a's binding.
 func (a *attachment) given() bool { return a.Binding != nil && a.Binding.Given }
@@ -45,7 +47,7 @@ func (a *attachment) given() bool { return a.Binding != nil && a.Binding.Given }
 // holder is attachment att, a, of volume as a statement about it has to name it.
 func (a *attachment) holder(volume, att string) statement.Holder {
 	return statement.Holder{VolumeID: volume, AttachmentID: att, Epoch: a.Epoch, BindingRevision: a.Binding.Revision,
-		HostName: a.Binding.HostName, HostUID: a.Binding.HostUID, Clients: mergeAddrs(a.Clients, a.Excluded)}
+		HostName: a.Binding.HostName, HostUID: a.Binding.HostUID, Clients: mergeAddrs(a.Clients, a.Excluded), HostClients: a.HostClients}
 }
 
 // cellCA returns the CA whose certificates speak for the hosts of cell; nil, for
@@ -86,11 +88,15 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 		return callerOwn{err}
 	}
 	// An incident may have excluded some of them.
-	if err := r.releaseClients(ctx, id, att, a, st.GetClients()); err != nil {
+	gone := st.GetClients()
+	if st.GetNoClientLeft() {
+		gone = slices.Concat(gone, a.HostClients)
+	}
+	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
 		return err
 	}
-	a.Clients, a.Excluded, a.Networks, a.Outcome = nil, nil, nil, st.GetOutcome().String()
-	r.log.Info("the host let go", "volume", id, "attachment", att, "revision", a.Binding.Revision, "host", a.Binding.HostName, "hostUID", a.Binding.HostUID, "outcome", a.Outcome, "clients", st.GetClients())
+	a.Clients, a.Excluded, a.HostClients, a.Networks, a.Outcome = nil, nil, nil, nil, st.GetOutcome().String()
+	r.log.Info("the host let go", "volume", id, "attachment", att, "revision", a.Binding.Revision, "host", a.Binding.HostName, "hostUID", a.Binding.HostUID, "outcome", a.Outcome, "clients", gone)
 	return nil
 }
 

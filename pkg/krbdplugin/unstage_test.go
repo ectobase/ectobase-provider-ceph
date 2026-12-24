@@ -543,10 +543,45 @@ func TestNoStatementWhileAClientLives(t *testing.T) {
 		"with a client without a name":    func() { f.k.strangers, f.k.clientsErr = []string{""}, nil },
 	} {
 		f.k.set(set)
-		f.says(t, flushed, true, clients, what)
+		if f.says(t, flushed, true, clients, what).GetNoClientLeft() {
+			t.Errorf("Unstage %s says that no client is left", what)
+		}
 	}
 	f.k.set(func() { f.k.strangers, f.k.clientsErr = []string{rbdconn.User(newID("att"), 1), "admin"}, nil })
-	f.says(t, flushed, true, clients, "beside clients of others")
+	if !f.says(t, flushed, true, clients, "beside clients of others").GetNoClientLeft() {
+		t.Error("Unstage does not say that no client is left")
+	}
+}
+
+// TestNoClientLeftSaysNothingOfWrites: after a failed Stage the host says that no
+// client is left, which nobody else could; it had no device. After a reboot the
+// kernel has none either, and that settles nothing. Without a record it is not said.
+func TestNoClientLeftSaysNothingOfWrites(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	f.k.reboot()
+	f.restart(t)
+	if !f.says(t, unsure, false, clients, "after a reboot").GetNoClientLeft() {
+		t.Error("the word of a rebooted host that no client is left is missing")
+	}
+
+	f.req = fakeReq(newID("vol"), newID("att"), 1, active)
+	f.k.set(func() { f.k.mapErr = syscall.EROFS })
+	if _, err := f.n.Stage(t.Context(), f.req); err == nil {
+		t.Fatal("the map did not fail")
+	}
+	if !f.says(t, flushed, true, nil, "after a failed Stage").GetNoClientLeft() {
+		t.Error("the word that a failed Stage left no client is missing")
+	}
+	f.k.set(func() { f.k.mapErr = nil })
+	if _, err := f.n.Stage(t.Context(), f.req); err == nil {
+		t.Fatal("the attachment is staged after the word that no client is left")
+	}
+
+	f.req = fakeReq(newID("vol"), newID("att"), 1, active)
+	if f.says(t, neverStaged, true, nil, "without a Stage").GetNoClientLeft() {
+		t.Error("a host without a record speaks of the attachment's clients")
+	}
 }
 
 // TestAMapUnderWayHoldsTheStatement: a plugin that died left a map in the kernel,
