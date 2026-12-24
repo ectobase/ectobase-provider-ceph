@@ -16,6 +16,8 @@ import (
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
@@ -37,6 +39,20 @@ func (c *cluster) namespaceExists(ns string) (bool, error) {
 	}
 	defer ioctx.Destroy()
 	return rbd.NamespaceExists(ioctx.IOContext, ns)
+}
+
+// namespaces lists the pool's RBD namespaces: one per volume created.
+func (c *cluster) namespaces() ([]string, error) {
+	ioctx, err := c.ioctx("")
+	if err != nil {
+		return nil, err
+	}
+	defer ioctx.Destroy()
+	names, err := rbd.NamespaceList(ioctx.IOContext)
+	if err != nil {
+		return nil, fmt.Errorf("listing the namespaces: %w", err)
+	}
+	return names, nil
 }
 
 // ensureNamespace creates RBD namespace ns unless it exists.
@@ -300,6 +316,42 @@ func (c *cluster) revokeImport(user, ns string) ([]string, error) {
 	})
 }
 
+// deleteUser deletes cephx user entity, and blocklists nobody.
+func (c *cluster) deleteUser(entity string) error {
+	_, err := c.mon(map[string]any{"prefix": "auth rm", "entity": entity})
+	return err
+}
+
+// setCaps sets cephx user entity's caps to an attachment's of the image
+// imageID in namespace ns, from networks, read-only or read-write
+// (rbdconn.Caps). The user must exist: auth caps never creates one.
+func (c *cluster) setCaps(entity, ns, imageID string, networks []string, readOnly bool) error {
+	ok, err := c.entityExists(entity)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return status.Errorf(codes.FailedPrecondition, "the attachment's user %s is gone (unpublished or fenced)", entity)
+	}
+	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, networks, readOnly)
+	_, err = c.mon(map[string]any{"prefix": "auth caps", "entity": entity, "caps": []string{"mon", mon, "osd", osd}})
+	return err
+}
+
+// mergeAddrs adds the canonical forms of addrs to have, sorted, once each.
+func mergeAddrs(have, addrs []string) []string {
+	set := map[string]bool{}
+	for _, a := range have {
+		set[a] = true
+	}
+	for _, a := range addrs {
+		if c, err := canonAddr(a); err == nil {
+			set[c] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(set))
+}
+
 // revokeEntity is revokeUser for any entity name.
 func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error) ([]string, error) {
 	exists, on, err := c.userOn(entity, ns)
@@ -335,7 +387,7 @@ func (c *cluster) revokeEntity(entity, ns string, block func(addr string) error)
 		return nil, err
 	}
 	if exists {
-		if _, err := c.mon(map[string]any{"prefix": "auth rm", "entity": entity}); err != nil {
+		if err := c.deleteUser(entity); err != nil {
 			return nil, err
 		}
 		if err := faults.Hit("rbdruntime.revoke.deleted"); err != nil {

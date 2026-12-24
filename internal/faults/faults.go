@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package faults injects failures at named points, for the crash tests of
-// the writer handoff (rbdruntime's Promote, krbdplugin's Promote): a test
+// what must survive a crash anywhere (rbdruntime, krbdplugin): a test
 // sets a point, and the code that passes it fails there, as a crash at that
 // point would leave things. Nothing sets a point in production: Hit is then
 // a map lookup that finds nothing.

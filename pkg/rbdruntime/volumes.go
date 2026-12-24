@@ -107,6 +107,9 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 			return err
 		}
 		rec := &record{Requested: size, Size: size, Source: sourceOf(src), Phase: phaseReady}
+		if l.unborn != nil {
+			rec.Tracker = l.unborn.Tracker
+		}
 		if src != nil {
 			rec.Phase, rec.Message, importing = phaseProvisioning, "importing "+src.GetReference(), true
 		}
@@ -245,17 +248,13 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		}
 		// Users that outlived their Unpublish (spec §3: "deletes leftover
 		// per-attachment users"), before the purge: no key then reaches
-		// the namespace. A session one of them still has is a client
-		// that may write: it is fenced until 2106 (a fence obligation).
+		// the namespace. Every attachment is released or fenced (rc.Delete), so
+		// nobody needs to be cut off with them.
 		if rec != nil {
-			b := r.newFenceBatch(ctx, rec, id, "DeleteVolume", 0)
 			for att, a := range rec.Attachments {
-				if _, err := r.revokeUsers(att, a, b); err != nil {
+				if err := r.deleteUsers(id, att, a); err != nil {
 					return err
 				}
-			}
-			if err := b.establish(); err != nil {
-				return err
 			}
 		}
 		if rec == nil {

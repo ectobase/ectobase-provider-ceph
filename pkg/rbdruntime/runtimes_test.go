@@ -79,6 +79,10 @@ func TestTwoRuntimesDelegateOnce(t *testing.T) {
 			_, err := rt.Publish(t.Context(), cellPublish(id, ds[1-won], 11))
 			expectReason(t, err, eristatus.ReasonDelegatedToAnother, "the other cell's Publish")
 		}
+		release := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: cellPublish(id, ds[won], 11).GetAttachmentId(), VolumeId: id, Epoch: 11, Delegation: refOf(ds[won])}
+		if _, err := rts[0].Unpublish(t.Context(), release); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -134,7 +138,7 @@ func TestTwoRuntimesFenceAgainstAuthorize(t *testing.T) {
 		crossed[errs[0] == nil]++
 		if errs[0] != nil {
 			expectReason(t, errs[0], eristatus.ReasonFenced, "AuthorizeHost beside the Fence")
-		} else if credentialWorks(t, pub.GetAttachmentId(), credential) {
+		} else if credentialWorks(t, rts[0], pub.GetAttachmentId(), credential) {
 			t.Fatal("a credential of the fenced epoch works")
 		}
 		if users := usersOf(t, pub.GetAttachmentId()); len(users) != 0 {

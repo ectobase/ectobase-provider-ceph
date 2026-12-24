@@ -6,7 +6,7 @@ package rbdruntime
 import (
 	"context"
 	"errors"
-	"time"
+	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -61,10 +61,6 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if rec.Phase != phaseReady {
 			return status.Errorf(codes.FailedPrecondition, "volume %s is %s; only a READY volume can be published", id, rec.Phase)
 		}
-		if h := rec.Handoff; h.unfinished() && h.involves(att) {
-			// handoff.go: a Promote again finishes it.
-			return status.Errorf(codes.Unavailable, "a writer handoff of volume %s to attachment %s is in progress (%s): its Promote finishes it; attachment %s waits", id, h.Target, h.Step, att)
-		}
 		if err := rc.Acquire(req); err != nil {
 			return err
 		}
@@ -106,20 +102,18 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 	return &volumeruntimev1alpha1.PublishResponse{Connection: r.connection(id).Proto()}, nil
 }
 
-// Unpublish releases an attachment and revokes its credential: its user is
-// deleted and its clients are cut off (exclude). One it still has is a
-// client that was not unmapped, which may write: it is fenced until 2106, a
-// fence obligation an operator releases on evidence (ReleaseFence), like
-// a Fence's. Like every cleanup verb it succeeds for unknown volumes and
-// attachments.
+// Unpublish releases an attachment for good, on its host's word (statement.go),
+// and deletes its users. It blocklists nobody. An attachment that is fenced or
+// released already, or that no host was given a credential for, needs no
+// statement; one that comes all the same ends the obligations of the clients it
+// says are gone.
 //
-// With holder_released (core: the cell confirmed the holder's teardown,
-// after its Unstage), the writer handoff obligations that made this
-// attachment an old writer are released too (releaseHolder); without it,
-// they stand for an operator, as every other obligation does.
+// The tombstone it leaves refuses a Publish it overtook, also on a volume that
+// does not exist (yet). In a live migration the guest waits for the Promote that
+// comes next: the users are deleted after that.
 //
-// Of a base grant (ends_delegation) it ends the delegation, and every holder up
-// to its end is cut off as a Fence of the whole range does.
+// Of a base grant (ends_delegation) it ends the delegation, once every holder up
+// to its end is released or fenced.
 func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -136,68 +130,93 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
 	}
-	err := r.store.withLock(ctx, id, func(l *locked) error {
+	// A delegation is of a volume that exists.
+	delegated := req.GetDelegation() != nil || req.GetEndsDelegation() != nil
+	withLock := r.store.withRecordLock
+	if delegated {
+		withLock = r.store.withLock
+	}
+	resp := &volumeruntimev1alpha1.UnpublishResponse{}
+	err := withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
-		if rec == nil {
-			return nil
+		switch {
+		case rec != nil:
+		case delegated:
+			return errNoVolume
+		case l.unborn != nil:
+			rec = l.unborn
+		default:
+			rec = &record{Phase: phaseUnborn}
 		}
 		rc, err := rec.subject(id)
 		if err != nil {
 			return err
 		}
-		released, err := rc.Release(req)
+		ended := rc.Ended(req)
+		gone, err := rc.Release(req)
 		if err != nil {
 			return err
 		}
-		if len(released) == 0 {
+		if len(gone) == 0 {
 			return nil
 		}
-		if req.GetEndsDelegation() != nil {
-			return r.endDelegation(ctx, l, rec, rc, id, released)
+		if err := rec.fencesInEffect(id, func(att string, _ *attachment) bool { return slices.Contains(gone, att) }); err != nil {
+			return err
 		}
-		// Only this volume's attachment owns the user: an attachment id
-		// unknown here may hold a user for another volume.
-		if a := rec.Attachments[att]; a != nil {
-			a.Released = true
-			if h := rec.Handoff; h != nil && h.Target == att && h.Step == stepIntent {
-				// An abort before the handoff cut anything of the source
-				// off: the source goes on, and may be published again.
-				rec.Handoff = nil
-			}
-			if err := r.exclude(ctx, l, rec, id, att, "Unpublish", excluding{lenient: true, holderReleased: req.GetHolderReleased()}); err != nil {
+		if !ended && req.GetEndsDelegation() == nil && slices.Contains(gone, att) {
+			if err := r.letGo(ctx, l, rec, id, att, req.GetStatements()); err != nil {
 				return err
 			}
-			a.revoked()
+		} else if err := r.late(ctx, rec, id, att, req.GetStatements()); err != nil {
+			return err
+		}
+		for _, g := range gone {
+			if a := rec.Attachments[g]; a != nil && !a.Released {
+				a.Released, a.UsersLeft = true, a.Serial > 0
+			}
 		}
 		rec.setSubject(rc)
+		epoch := req.GetEpoch()
+		if a := rec.Attachments[att]; a != nil {
+			epoch = a.Epoch
+		}
+		resp.Fenced = epoch <= rec.Tracker.FencedUpTo
+		resp.Outcome = rec.Attachments[att].outcome()
 		if err := l.save(rec); err != nil {
 			return err
 		}
-		if rec.Phase == phaseReady {
-			r.reapImage(ctx, id, func() (string, error) { return imageID(l.ioctx) })
+		if err := faults.Hit("rbdruntime.release.recorded"); err != nil {
+			return err
 		}
-		return nil
+		if rec.targetWaits() {
+			return nil
+		}
+		return r.tidy(ctx, l, id)
 	})
-	if err != nil && !errors.Is(err, errNoVolume) {
+	if errors.Is(err, errNoVolume) {
+		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
+	}
+	if err != nil {
 		return nil, r.answer("Unpublish", id, req.GetDelegation(), err)
 	}
-	if req.GetHolderReleased() && req.GetEndsDelegation() == nil {
-		// The cell confirmed the holder's teardown: a writer handoff's
-		// obligations for this attachment go (releaseHolder). Failing, the
-		// Unpublish fails and core repeats it.
-		if _, err := r.releaseHolder(ctx, id, att); err != nil {
-			return nil, r.answer("Unpublish", id, req.GetDelegation(), err)
-		}
-	}
-	return &volumeruntimev1alpha1.UnpublishResponse{}, nil
+	return resp, nil
 }
 
 // Promote makes a migration target the active holder (spec §3), on the host
 // binding it is authorized for: another host, or an earlier revision, moves
-// nothing. A read-write target first takes the writer authority over from
-// the old attachments: the writer handoff (handoff.go), each step persisted
-// and idempotent, so a Promote again after a crash or a lost answer goes on
-// where the last stopped, and one of a promoted target is a no-op.
+// nothing. A read-write target's user gets its read-write caps here.
+//
+// It cuts nobody off. While an earlier holder is neither released nor fenced it
+// is RELEASE_REQUIRED, and that is the last check: who hears of it ends the
+// source, and must not do so for a Promote that fails anyway.
+//
+// A Promote can be refused after it gave the caps: for an incident, or a fence
+// on the target's host, recorded meanwhile. It takes them back, but a ticket that
+// the target's client got in between stays good until it expires. UpgradeBegun,
+// saved before the caps are given, keeps that on record for good: the target
+// counts as a writer. Only it could write then. The caps are given only once no
+// earlier holder is left, and nobody else gets write access before the target
+// itself is released, by a statement that names its client, or fenced.
 func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.PromoteRequest) (*volumeruntimev1alpha1.PromoteResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -211,6 +230,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
 	}
+	usersLeft := false
 	err := r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
@@ -230,46 +250,47 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		if a.Epoch != req.GetEpoch() {
 			return eristatus.Conflict("attachment %s is published for volume %s at epoch %d", att, id, a.Epoch)
 		}
-		before := rec.Tracker
-		if err := rc.Promote(req); err != nil {
+		// The epoch first, then the binding the caller promotes on; whether an
+		// earlier holder is left, last.
+		held := rc.Promote(req)
+		if held != nil && eristatus.Reason(held) != eristatus.ReasonReleaseRequired {
+			return held
+		}
+		if a.Released {
+			return held // it has no binding, and its Promote moves nothing
+		}
+		if err := a.checkBinding(att, req); err != nil {
 			return err
 		}
-		// The epoch first, then the binding the caller promotes on. One
-		// released has none: its Promote moves nothing (the record's answer).
-		if !a.Released {
-			if err := a.checkBinding(att, req); err != nil {
+		if err := r.checkHostFence(a.Binding.Networks); err != nil {
+			return err
+		}
+		before := rec.Tracker
+		changed := rec.setSubject(rc)
+		usersLeft = rec.usersLeft()
+		if held == nil && !changed {
+			return nil // promoted already: nothing new is granted
+		}
+		if held == nil {
+			held = rec.fencesInEffect(id, func(_ string, o *attachment) bool { return o.Epoch < a.Epoch })
+		}
+		if held != nil {
+			// The new writer would be refused while the fence integrity does not
+			// hold: said before the source is ended for it.
+			if err := r.checkFenceIntegrity(ctx, "Promote", id); err != nil {
 				return err
 			}
+			return held
 		}
-		changed := rec.setSubject(rc)
-		promoted := rec.Tracker
-		if !changed {
-			// Promoted already: nothing new is granted.
-			return nil
-		}
-		// A read-write target takes the writer authority over (handoff.go);
-		// the record is saved unpromoted until the last step.
-		rec.Tracker = before
-		// The promotion makes a new writer active: granted only while the
-		// pool's fence integrity holds (admission.go).
 		if r.beforeGrant != nil {
 			if err := r.beforeGrant(); err != nil {
 				return err
 			}
 		}
-		var h *handoff
-		if a.Mode == subject.MigrationTarget && !a.ReadOnly {
-			// Checked first: a Promote refused for the fence integrity cuts
-			// nothing of the source off, and the source runs on.
-			if err := r.checkFenceIntegrity(ctx, "Promote", id); err != nil {
-				return err
-			}
-			if h, err = r.handOff(ctx, l, rec, id, att, req.GetEpoch()); err != nil {
-				return err
-			}
-		}
+		promoted := rec.Tracker
+		upgrade := a.Mode == subject.MigrationTarget && !a.ReadOnly
 		setCaps := func(readOnly bool) error {
-			if h == nil {
+			if !upgrade {
 				return nil
 			}
 			imageID, err := imageID(l.ioctx)
@@ -278,30 +299,30 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			}
 			return r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.Networks, readOnly)
 		}
-		if err := r.grantUnderFenceIntegrity(ctx, access{verb: "Promote", volume: id, grant: func() error {
-			if err := faults.Hit("rbdruntime.handoff.granting"); err != nil {
+		if upgrade && !a.UpgradeBegun {
+			rec.Tracker = before
+			a.UpgradeBegun = true
+			if err := l.save(rec); err != nil {
 				return err
 			}
-			return setCaps(false)
-		}, undo: func() {
-			// Best effort: the caller has no answer to resume the guest on.
+			rec.Tracker = promoted
+		}
+		if err := r.grantUnderFenceIntegrity(ctx, access{verb: "Promote", volume: id, networks: a.Binding.Networks, grant: func() error { return setCaps(false) }, undo: func() {
+			// Best effort: UpgradeBegun stands either way.
 			if err := setCaps(true); err != nil {
 				r.log.Warn("putting the target's caps back after a refused Promote", "volume", id, "attachment", att, "error", err)
 			}
 		}}); err != nil {
 			return err
 		}
-		if h != nil {
-			now := time.Now().UTC()
-			a.Promoted, h.Step, h.Done = true, stepGranted, &now
-		}
-		rec.Tracker = promoted
+		a.Promoted = upgrade
 		if err := l.save(rec); err != nil {
 			return err
 		}
-		if h != nil {
-			r.log.Info("writer handoff done: the target may write", "volume", id, "target", att, "epoch", req.GetEpoch(), "old", h.Old)
+		if err := faults.Hit("rbdruntime.promote.recorded"); err != nil {
+			return err
 		}
+		r.log.Info("promoted: the target may write", "volume", id, "target", att, "epoch", req.GetEpoch())
 		return nil
 	})
 	if errors.Is(err, errNoVolume) {
@@ -309,6 +330,9 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 	}
 	if err != nil {
 		return nil, r.answer("Promote", id, req.GetDelegation(), err)
+	}
+	if usersLeft {
+		r.tidyLater(id)
 	}
 	return &volumeruntimev1alpha1.PromoteResponse{}, nil
 }

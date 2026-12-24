@@ -25,7 +25,8 @@ import (
 //     (rbdconn.Caps: each grant is `network <ip>/32`, checked by the monitors
 //     and the OSDs), and a holder without a cephx user never had a client;
 //  3. attachment.Networks has every address that any credential of the holder
-//     was ever good from: it is saved before caps that name one are set;
+//     was good from since a host last let go of it: it is saved before caps that
+//     name one are set;
 //  4. an address with a host-wide blocklist entry (a range, or ip:0/0), owed by
 //     an obligation of this Fence and listed until 2106, serves no client.
 //
@@ -35,15 +36,11 @@ import (
 //     and a migration target whose caps were never upgraded. A Fence of a
 //     migration whose source's host is lost covers its target too, on a healthy
 //     host whose address nobody names;
-//   - an old writer of a finished writer handoff: the handoff excluded it before
-//     the target could write, and the target has written on that since. The
-//     Fence for the target's host needs no more of the source's. Of a handoff
-//     that did not finish the record proves nothing;
-//   - a holder released before the Fence: it is none any more, and its Unpublish
-//     excluded it.
+//   - a holder released before the Fence, a migration's source say: its host let
+//     go of it.
 //
-// But one whose exclusion a Fence asked for in vain stays to be proved, whatever
-// happens to it later (attachment.HostPending). This
+// But one whose exclusion a Fence asked for in vain stays to be proved, and is
+// not released before it is (attachment.HostPending). This
 // is as strong as the blocklist by address itself: it cuts off a client by the
 // address the client states, as it does for host_addresses.
 //
@@ -51,17 +48,16 @@ import (
 // healthy host may have it by now, and only the caller can tell. An address that
 // is missing, or that is not to be blocklisted, therefore fails the Fence with
 // HOST_ADDRESSES_REQUIRED, until an operator vouches for the exclusion and the
-// call comes without host_exclusion_required. An attachment that was bound to
-// another address before keeps that one in Networks, so it may be asked for though
-// a healthy host has it by now: rare, and refused rather than guessed
-// (docs/operations.md).
+// call comes without host_exclusion_required. A host whose address changed keeps
+// the earlier one in Networks, so it may be asked for though another host has it
+// by now: rare, and refused rather than guessed (docs/operations.md). Until the
+// exclusion is proved, nobody gets write access to the volume (fencesInEffect).
 
 // hostCandidates are the attachments whose hosts a Fence up to upTo must
 // exclude, of the holders it fenced; before is the state it found:
 //   - those not fenced before;
 //   - the newest: an earlier Fence of the same epoch may not have asked for it;
-//   - those an earlier Fence asked for in vain (HostPending), also once released:
-//     an Unpublish in between proves nothing about the host.
+//   - those an earlier Fence asked for in vain (HostPending).
 //
 // But for the last, not those the record settles (the top of this file). Older
 // ones were settled when they were fenced, those up to the base epoch of a
@@ -85,7 +81,7 @@ func hostCandidates(rec *record, before *subject.SubjectState, fenced map[string
 		if a.Epoch > upTo || a.Epoch <= settled {
 			continue
 		}
-		if a.HostPending || fenced[att] && (a.Epoch > watermark || a.Epoch == newest) && a.couldWrite() && !rec.handedOver(att) {
+		if a.HostPending || fenced[att] && (a.Epoch > watermark || a.Epoch == newest) && a.couldWrite() {
 			out = append(out, att)
 		}
 	}
@@ -97,16 +93,6 @@ func hostCandidates(rec *record, before *subject.SubjectState, fenced map[string
 // a Promote that died in between counts.
 func (a *attachment) couldWrite() bool {
 	return !a.ReadOnly && (a.Mode == subject.Active || a.Promoted || a.UpgradeBegun)
-}
-
-// handedOver reports whether att is an old writer that the volume's last writer
-// handoff excluded, and finished.
-func (r *record) handedOver(att string) bool {
-	if r.Handoff == nil || r.Handoff.unfinished() {
-		return false
-	}
-	_, old := r.Handoff.Old[att]
-	return old
 }
 
 // excludeHosts proves the exclusion of the hosts of atts (the top of this

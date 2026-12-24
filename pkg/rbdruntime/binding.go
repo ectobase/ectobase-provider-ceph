@@ -20,6 +20,7 @@ import (
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/internal/grant"
@@ -34,8 +35,8 @@ import (
 // The attachment's record holds its newest binding, and what may still
 // work of the credentials before:
 //
-//   - revoking: a credential of an earlier binding (or of this one: its
-//     user vanished) may still work. No new one is issued;
+//   - revoking: a credential of an earlier binding may still work, though its
+//     host let go of the attachment. No new one is issued;
 //   - revoked: no credential that anyone was given works. The attachment's
 //     current user (attachment.Serial) may exist all the same, made by a
 //     call that died before it answered: nobody has its key;
@@ -46,12 +47,13 @@ import (
 // step saved before the next, so a call that dies anywhere is finished by
 // the next one:
 //
-//  1. the binding is recorded, revoking if a credential was issued before.
+//  1. the host of the binding on record let go: its statement is judged
+//     (letGo), if it was given a credential. Without one nothing changes;
+//  2. the binding is recorded, revoking if a credential was issued before.
 //     From here on an earlier binding_revision is stale, so a delayed
 //     request for it restores nothing, even if the binding is refused now
-//     for an incident, a fence of its host or a missing address;
-//  2. the earlier credential's user is deleted, and every client of it is
-//     cut off (exclude), verified on the OSD blocklist; then revoked;
+//     for an incident, a fence of its host or a missing address. The earlier
+//     credential's user is deleted; then revoked. Nobody is blocklisted;
 //  3. the serial of a user of its own is recorded (attachment.Serial): a
 //     user that comes to exist is always one the record names;
 //  4. the user is made, under the fence integrity check of every grant
@@ -88,13 +90,15 @@ type binding struct {
 	// /128s, sorted. They are no part of the binding's identity.
 	Networks []string     `json:"networks"`
 	State    bindingState `json:"state"`
+	// Given: a credential was issued for it, whatever became of it since. The
+	// host may have used it, so only its word releases it (letGo).
+	Given bool `json:"given,omitempty"`
 }
 
 // same reports whether b and o are the same binding: the addresses are no
-// part of it, and the state is the provider's.
+// part of it, and the state and Given are the provider's.
 func (b *binding) same(o *binding) bool {
 	x, y := *b, *o
-	x.Networks, y.Networks, x.State, y.State = nil, nil, "", ""
 	return x.Revision == y.Revision && x.HostName == y.HostName && x.HostUID == y.HostUID && x.CellUID == y.CellUID &&
 		x.InstanceUID == y.InstanceUID && x.MachineEpoch == y.MachineEpoch && x.ReadOnly == y.ReadOnly
 }
@@ -200,28 +204,26 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 			return eristatus.ModeConflict("attachment %s is held as %v", att, held)
 		}
 		issued := !newer && a.Binding.State == bindingIssued
-		if h := rec.Handoff; h.unfinished() && h.involves(att) && (h.Target != att || issued) {
-			// handoff.go: a Promote again finishes it. An old attachment
-			// authorized again would get a client that no fence entry cuts
-			// off. A newer binding of the target is taken, and its repeats
-			// until it has its credential: the Promote that finishes the
-			// handoff names it.
-			return status.Errorf(codes.Unavailable, "a writer handoff of volume %s to attachment %s is in progress (%s): its Promote finishes it; attachment %s waits", id, h.Target, h.Step, att)
+		if mode == subject.Active {
+			if err := rec.fencesInEffect(id, func(_ string, o *attachment) bool { return o.Epoch < a.Epoch }); err != nil {
+				return err
+			}
 		}
 		if slices.Contains(rec.StaleHosts, staleHost(want.CellUID, want.HostUID)) {
 			return refuse(eristatus.ReasonStaleHostIncarnation, "host %s (%s) was replaced by a later incarnation", want.HostName, want.HostUID)
 		}
 		if ref := req.GetDelegation(); ref != nil && newer && a.authorized() {
-			// Each rebind excludes the clients of the credential before.
+			// It is new authority, on another host.
 			if err := r.checkObligationLimit(ref.GetCellUid()); err != nil {
 				return err
 			}
 		}
 		if newer {
+			if err := r.letGo(ctx, l, rec, id, att, req.GetStatements()); err != nil {
+				return err
+			}
 			// Before the checks below: a delayed request for an earlier
 			// binding is stale from here on, also if this one is refused.
-			// That revokes nothing yet: a workload of the earlier binding
-			// runs on until this one gets its credential.
 			if err := r.recordBinding(l, rec, a, want); err != nil {
 				return err
 			}
@@ -256,10 +258,8 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 func (r *Runtime) recordBinding(l *locked, rec *record, a *attachment, want *binding) error {
 	next, prev := *want, a.Binding
 	next.State = bindingRevoked
-	if prev != nil {
-		if prev.State != bindingRevoked {
-			next.State = bindingRevoking
-		}
+	if prev != nil && prev.State != bindingRevoked {
+		next.State = bindingRevoking
 	}
 	host := want.CellUID + "/" + want.HostName
 	if uid := a.Hosts[host]; uid != "" && uid != want.HostUID && !slices.Contains(rec.StaleHosts, staleHost(want.CellUID, uid)) {
@@ -312,15 +312,25 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 			}
 			return credential(key), r.noteClients(l, rec, att)
 		}
-		// Its user is gone, though the provider recorded no revocation: one
-		// cut short, or somebody else's. Its clients may still run.
-		b.State = bindingRevoking
+		// Its user is gone, though the provider recorded no revocation: a Fence
+		// cut short, or somebody else deleted it. The attachment stays on this
+		// host, which gets another user for it; its clients so far stay on
+		// record, and its host answers for them all.
+		ss, err := r.cluster.sessions()
+		if err != nil {
+			return nil, err
+		}
+		if err := noteSessions(l, rec, att, ss); err != nil {
+			return nil, err
+		}
+		r.log.Warn("the user of an authorized host is gone; it gets another", "volume", id, "attachment", att, "user", rbdconn.User(att, a.Serial))
+		b.State = bindingRevoked
 		if err := save("vanished"); err != nil {
 			return nil, err
 		}
 	}
 	if b.State == bindingRevoking {
-		if err := r.revokeBinding(ctx, l, rec, id, att); err != nil {
+		if err := r.revokeBinding(id, att, a); err != nil {
 			r.recoverFrom(err)
 			return nil, refuse(eristatus.ReasonPreviousBindingNotRevoked, "the credential of attachment %s's earlier binding is not revoked yet: %v", att, err)
 		}
@@ -331,16 +341,9 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	}
 
 	// A user of the current serial was made by a call that died before it
-	// answered: nobody has its key, and it goes. Its name may also be the
-	// user of an attachment of that id on another volume: left alone.
-	if a.Serial > 0 {
-		batch := r.newFenceBatch(ctx, rec, id, reasonRebind, a.Epoch)
-		if _, err := r.revokeUsers(att, a, batch); err != nil {
-			return nil, r.notReady(err)
-		}
-		if err := batch.establish(); err != nil {
-			return nil, r.notReady(err)
-		}
+	// answered: nobody has its key, and it goes.
+	if err := r.deleteUsers(id, att, a); err != nil {
+		return nil, r.notReady(err)
 	}
 	a.Serial++
 	b.Networks = networks
@@ -354,17 +357,16 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 		}
 	}
 	// A user that is not issued goes at once, best effort: nobody has its key.
-	// Else the next revocation finds it (revokeUsers).
+	// Else the next call that deletes users finds it (deleteUsers).
 	drop := func() {
-		batch := r.newFenceBatch(ctx, rec, id, reasonRebind, a.Epoch)
-		if _, err := r.cluster.revokeUser(att, a.Serial, id, batch.addHolder(attachmentHolder(att))); err != nil {
+		if err := r.deleteUsers(id, att, a); err != nil {
 			r.log.Warn("deleting a user that was not issued", "volume", id, "attachment", att, "user", rbdconn.User(att, a.Serial), "error", err)
 		}
 	}
 	var key string
 	err = r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, networks: b.Networks, undo: drop, grant: func() error {
 		// A read-write MIGRATION_TARGET's user may only read until its
-		// handoff (handoff.go).
+		// Promote.
 		var err error
 		key, err = r.cluster.ensureEntity(a.entity(att), id, imageID, b.Networks, a.readOnlyCaps(), r.cfg.AttachmentKeyType)
 		return err
@@ -380,7 +382,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	if err := faults.Hit("rbdruntime.authorize.created"); err != nil {
 		return nil, err
 	}
-	b.State = bindingIssued
+	b.State, b.Given = bindingIssued, true
 	if err := save("issued"); err != nil {
 		// No other call issues this serial: had one taken the lock over, it
 		// went on to the next.
@@ -452,18 +454,23 @@ func (r *Runtime) restoreCaps(entity string, caps map[string]string) {
 }
 
 // noteClients records the client instances that have a monitor session as
-// attachment att's user, once each: a client seen once is excluded with the
-// credential, even if it has no session, watch or lock by then (a host cut
-// off, whose tickets still work). It is best effort: a session read that
-// fails is left to the next repeat.
+// attachment att's user, once each: a client seen once is excluded by a Fence,
+// even if it has no session, watch or lock by then (a host cut off, whose
+// tickets still work), and named by the statement that releases it. It is best
+// effort: a session read that fails is left to the next repeat.
 func (r *Runtime) noteClients(l *locked, rec *record, att string) error {
-	a := rec.Attachments[att]
 	ss, err := r.sessionCache.get(r.cluster.sessions)
 	if err != nil {
 		r.recoverFrom(err)
 		r.log.Warn("reading the sessions of the authorized clients; the next AuthorizeHost reads them again", "attachment", att, "error", err)
 		return nil
 	}
+	return noteSessions(l, rec, att, ss)
+}
+
+// noteSessions records the clients of ss that are attachment att's.
+func noteSessions(l *locked, rec *record, att string, ss []monSession) error {
+	a := rec.Attachments[att]
 	clients := a.Clients
 	for _, s := range ss {
 		if s.Entity == a.entity(att) {
@@ -511,26 +518,24 @@ func (c *sessionCache) forget() {
 	c.at = time.Time{}
 }
 
-// The reasons of the fence obligations a revoked credential leaves.
-const (
-	reasonRebind   = "Rebind"
-	reasonIncident = "IntegrityIncident"
-)
+// reasonIncident is the reason of the fence obligations that the revocation of an
+// unused credential leaves (revokeUnused).
+const reasonIncident = "IntegrityIncident"
 
 // errAmbiguousClient: a client of the image has no monitor session, so
 // nobody can tell whose it is, and another attachment of the volume has a
 // credential too.
 var errAmbiguousClient = errors.New("a client of the image has no monitor session to tell whose it is")
 
-// revokeBinding is step 2: the credential attachment att was given is
-// revoked, and its clients excluded.
-func (r *Runtime) revokeBinding(ctx context.Context, l *locked, rec *record, id, att string) error {
+// revokeBinding deletes the users of attachment att's earlier bindings, whose
+// hosts let go.
+func (r *Runtime) revokeBinding(id, att string, a *attachment) error {
 	if r.revoking != nil {
 		if err := r.revoking(att); err != nil {
 			return err
 		}
 	}
-	return r.exclude(ctx, l, rec, id, att, reasonRebind, excluding{})
+	return r.deleteUsers(id, att, a)
 }
 
 // revokeUsers revokes the cephx users of attachment att, 1 to a.Serial
@@ -560,12 +565,9 @@ func (r *Runtime) revokeUsers(att string, a *attachment, b *fenceBatch) ([]strin
 	return cut, nil
 }
 
-// excluding is how exclude treats the clients it cannot be sure of.
-type excluding struct{ lenient, holderReleased bool }
-
-// exclude revokes attachment att's credential and cuts every client of it
-// off, and returns once that is verified; the caller saves the record. A
-// client is
+// exclude revokes attachment att's credential for an incident (revokeUnused) and
+// cuts every client of it off, and returns once that is verified; the caller
+// saves the record. A client is
 //   - one with a monitor session as the attachment's user;
 //   - a watcher or lock owner of the image that such a session, or
 //     attachment.Clients, names; or that no session names while no other
@@ -575,24 +577,17 @@ type excluding struct{ lenient, holderReleased bool }
 //
 // Each is a fence obligation until 2106, for it may be a running kernel
 // client (obligations.go), and its lock is broken once its entry is
-// verified, so the next holder does not wait for it. The exception is the
-// last while holderReleased: the cell confirmed that the holder unstaged
-// the volume, so the client is gone, and is blocklisted only for as long as
-// its tickets could last (blocklistExpiry).
+// verified, so the next holder does not wait for it.
 //
-// lenient: a watcher or lock owner that may be the attachment's or another's
-// is logged and left alone; else it fails the call (errAmbiguousClient)
-// after Config.FenceSessionGrace.
+// A watcher or lock owner that may be the attachment's or another's fails the
+// call (errAmbiguousClient) after Config.FenceSessionGrace.
 //
 // What it cannot see is a client that had no session at any repeat of
 // AuthorizeHost, and has none, no watch and no lock now: its tickets work,
 // from the host's addresses, until they expire (docs/operations.md).
-func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att, reason string, how excluding) error {
+func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att string) error {
 	a := rec.Attachments[att]
-	b := r.newFenceBatch(ctx, rec, id, reason, 0)
-	if reason == reasonRebind {
-		b.upTo = a.Epoch
-	}
+	b := r.newFenceBatch(ctx, rec, id, reasonIncident, 0)
 	add := b.addHolder(attachmentHolder(att))
 	cut, err := r.revokeUsers(att, a, b)
 	if err != nil {
@@ -605,8 +600,9 @@ func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att, 
 	if err := faults.Hit("rbdruntime.exclude.user"); err != nil {
 		return err
 	}
+	a.Clients = mergeAddrs(a.Clients, cut)
 	known := map[string]bool{}
-	for _, c := range mergeAddrs(a.Clients, cut) {
+	for _, c := range a.Clients {
 		known[c] = true
 	}
 	header, clients, err := r.cluster.imageClients(l.ioctx)
@@ -649,31 +645,23 @@ func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att, 
 	if err := judge(clients); err != nil {
 		return err
 	}
-	if len(unknown) > 0 && !how.lenient {
+	if len(unknown) > 0 {
 		time.Sleep(r.cfg.FenceSessionGrace)
 		if err := judge(unknown); err != nil {
 			return err
 		}
 	}
 	if len(unknown) > 0 {
-		if !how.lenient {
-			return fmt.Errorf("%w, though another attachment of the volume has a credential: %s %s at %s", errAmbiguousClient, unknown[0].what, unknown[0].name(), unknown[0].addr)
-		}
-		r.log.Warn("a client of the image has no monitor session to tell whose it is; left alone: another attachment of the volume has a credential", "volume", id, "attachment", att, "client", unknown[0].name(), "addr", unknown[0].addr)
+		return fmt.Errorf("%w, though another attachment of the volume has a credential: %s %s at %s", errAmbiguousClient, unknown[0].what, unknown[0].name(), unknown[0].addr)
 	}
 	for _, c := range mine {
-		r.log.Info("blocklisting a client of a revoked credential", "volume", id, "attachment", att, "client", c.name(), "addr", c.addr, "what", c.what, "reason", reason)
+		r.log.Info("blocklisting a client of a revoked credential", "volume", id, "attachment", att, "client", c.name(), "addr", c.addr, "what", c.what)
 		if err := add(bareAddr(c.addr)); err != nil {
 			return err
 		}
 	}
-	var gone []string
 	for _, c := range a.Clients {
-		switch {
-		case b.keys["addr "+c]:
-		case how.holderReleased:
-			gone = append(gone, c)
-		default:
+		if !b.keys["addr "+c] {
 			if err := add(c); err != nil {
 				return err
 			}
@@ -682,16 +670,7 @@ func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att, 
 	if err := b.establish(); err != nil {
 		return err
 	}
-	for _, c := range gone {
-		exp, err := r.cluster.blocklistExpiry()
-		if err != nil {
-			return err
-		}
-		if err := r.cluster.blocklist(c, exp.Expire); err != nil {
-			return err
-		}
-	}
-	if err := r.cluster.blocklisted(len(b.keys) + len(gone)); err != nil {
+	if err := r.cluster.blocklisted(len(b.keys)); err != nil {
 		return err
 	}
 	if err := faults.Hit("rbdruntime.exclude.cut"); err != nil {
@@ -706,7 +685,7 @@ func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att, 
 		}
 		r.log.Info("broke the exclusive lock of a client cut off", "volume", id, "attachment", att, "owner", c.locker, "addr", c.addr)
 	}
-	a.Clients = nil
+	a.cutOff()
 	r.sessionCache.forget()
 	return nil
 }
@@ -818,7 +797,7 @@ func (r *Runtime) revokeUnused(ctx context.Context) error {
 			}
 			for _, att := range slices.Sorted(maps.Keys(rec.Attachments)) {
 				a := rec.Attachments[att]
-				if a.Released || !a.authorized() || rec.Handoff.unfinished() && rec.Handoff.involves(att) {
+				if a.Released || !a.authorized() {
 					continue
 				}
 				used, err := r.inUse(l, att)
@@ -839,10 +818,9 @@ func (r *Runtime) revokeUnused(ctx context.Context) error {
 				if err := l.save(rec); err != nil {
 					return err
 				}
-				if err := r.exclude(ctx, l, rec, id, att, reasonIncident, excluding{}); err != nil {
+				if err := r.exclude(ctx, l, rec, id, att); err != nil {
 					return err
 				}
-				a.Binding.State = bindingRevoked
 				if err := l.save(rec); err != nil {
 					return err
 				}

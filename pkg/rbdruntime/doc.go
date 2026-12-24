@@ -12,8 +12,12 @@
 // exclusive cls_lock, so updates are serialized per volume and survive
 // restarts. The RBD image's own exclusive lock is the staging's kernel
 // client's (krbd, mapped exclusive) while the volume is in use: the
-// provider breaks it only for a holder it cut off (Fence, and a live
-// migration's writer handoff, handoff.go).
+// provider breaks it only for a holder it cut off (Fence).
+//
+// A holder ends in one of two ways (statement.go). Its host lets go of the
+// volume and says so, signed: it is released, and leaves nothing behind in Ceph.
+// Or a Fence cuts it off, and what does that stays until the host's word, come
+// late, or an operator ends it. No planned operation blocklists a client.
 //
 // Every verb of an attachment is judged by the subject.Record first, with the
 // request as it was received, and the record's new state is stored in the same
@@ -30,8 +34,8 @@
 // for a lost host, every client at the host's addresses, until 2106 (the
 // latest expiry Ceph represents): each entry is a fence obligation,
 // recorded in the Ceph cluster's one fence record (home.go), checked by
-// an auditor, and removed only on an operator's release on evidence
-// (obligations.go, release.go).
+// an auditor, and removed only on evidence: the statement of the client's host,
+// or an operator's release (obligations.go, release.go).
 // DeleteVolume purges the namespace (every object, and the snapshots its
 // images' headers name) without librbd, within each call's deadline, over
 // as many calls as it takes. ectobase makes no snapshots: the provider

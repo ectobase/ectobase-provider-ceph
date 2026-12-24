@@ -349,17 +349,3 @@ func TestFenceStopsAWriterWithoutAWatch(t *testing.T) {
 	}
 	w.expectCutOff(t, "Fence")
 }
-
-// TestUnpublishStopsTheSessions: an Unpublish revokes the attachment's key
-// like Fence: a session it left open is blocklisted, not just its user
-// deleted.
-func TestUnpublishStopsTheSessions(t *testing.T) {
-	rt := newRuntime(t)
-	id := newReadyVolume(t, rt)
-	att, conn := tenant(t, rt, id)
-	w := newWriter(t, conn, id)
-	if err := unpublish(rt, att, id); err != nil {
-		t.Fatal(err)
-	}
-	w.expectCutOff(t, "Unpublish")
-}

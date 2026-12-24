@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
@@ -91,9 +92,15 @@ func TestFenceOfALostHostNeedsItsAddresses(t *testing.T) {
 			_, err := again.Publish(t.Context(), publishReq(att, id, 1, active))
 			expectReason(t, err, eristatus.ReasonFenced, "Publish of the fenced epoch after a restart")
 			fenceUnproved(t, again, lostHost(id, 1), "after a restart", []string{addr})
-			// The cell gave the attachment up: that says nothing about the host.
-			if err := unpublish(again, att, id); err != nil {
+			// The cell gives the attachment up, or its host speaks up: neither
+			// drops the exclusion that is owed.
+			word, err := letsGo(again, att, id)
+			if err != nil {
 				t.Fatal(err)
+			}
+			for _, signed := range [][]*corev1alpha1.SignedStatement{nil, word} {
+				_, err := again.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: id, Epoch: 1, Statements: signed})
+				expectCode(t, err, codes.Unavailable, "Unpublish of a holder whose Fence is not in effect")
 			}
 			fenceUnproved(t, again, lostHost(id, 1), "after an Unpublish", []string{addr})
 
@@ -103,6 +110,9 @@ func TestFenceOfALostHostNeedsItsAddresses(t *testing.T) {
 				fenceOK(t, again, req, "that an operator vouched for")
 			} else {
 				fenceOK(t, again, lostHost(id, 1, addr), "with the host's address")
+			}
+			if err := unpublish(again, att, id); err != nil {
+				t.Fatalf("Unpublish once the Fence is in effect: %v", err)
 			}
 			// Settled: the next holder's Fence asks for its host only, also
 			// once an operator released what the first left.
@@ -117,21 +127,14 @@ func TestFenceOfALostHostNeedsItsAddresses(t *testing.T) {
 // TestFenceAsksForEveryAddressOfACredential: the caps followed the host to
 // another address, and a client at the first may hold a ticket all the same.
 func TestFenceAsksForEveryAddressOfACredential(t *testing.T) {
-	for _, how := range []string{"the same binding", "a newer binding"} {
-		t.Run(how, func(t *testing.T) {
-			rt := newRuntime(t)
-			id, first, second := newReadyVolume(t, rt), lostAddr(), lostAddr()
-			releaseLater(t, rt, id)
-			bound := holderAt(t, rt, publishReq(newAttachmentID(), id, 1, active), first)
-			if how == "a newer binding" {
-				bound = rebound(bound)
-			}
-			bound.Addresses = []string{second}
-			authorize(t, rt, bound)
-			fenceUnproved(t, rt, lostHost(id, 1, second), "with the last address only", []string{first}, second)
-			fenceOK(t, rt, lostHost(id, 1, first, second), "with both")
-		})
-	}
+	rt := newRuntime(t)
+	id, first, second := newReadyVolume(t, rt), lostAddr(), lostAddr()
+	releaseLater(t, rt, id)
+	bound := holderAt(t, rt, publishReq(newAttachmentID(), id, 1, active), first)
+	bound.Addresses = []string{second}
+	authorize(t, rt, bound)
+	fenceUnproved(t, rt, lostHost(id, 1, second), "with the last address only", []string{first}, second)
+	fenceOK(t, rt, lostHost(id, 1, first, second), "with both")
 }
 
 // TestFenceOfAHolderWithoutAWriter: one that never had a user, or read-only caps
@@ -155,22 +158,36 @@ func TestFenceOfAHolderWithoutAWriter(t *testing.T) {
 	})
 }
 
+// TestFenceAfterARebind: the earlier host let go, so a lost later one is excluded
+// by its own address.
+func TestFenceAfterARebind(t *testing.T) {
+	rt := newRuntime(t)
+	id, first, second := newReadyVolume(t, rt), lostAddr(), lostAddr()
+	releaseLater(t, rt, id)
+	bound := rebound(holderAt(t, rt, publishReq(newAttachmentID(), id, 1, active), first))
+	bound.Addresses = []string{second}
+	rebind(t, rt, bound)
+	fenceUnproved(t, rt, lostHost(id, 1, first), "with the earlier host's address", []string{second}, first)
+	fenceOK(t, rt, lostHost(id, 1, second), "with the later host's")
+}
+
 // TestFenceDuringALiveMigration: a Fence covers the source and the target, of
 // which one host is lost. It asks for the address of every one that may write and
-// that no finished handoff excluded, and of no other.
+// that did not let go, and of no other.
 func TestFenceDuringALiveMigration(t *testing.T) {
 	const src, tgt = "source", "target"
 	for _, c := range []struct {
 		what string
-		// crash is the fault point the Promote dies at; "-": no Promote.
-		crash string
-		needs []string
+		// released: the source's host let go. crash is the fault point the
+		// Promote dies at; "-": no Promote.
+		released bool
+		crash    string
+		needs    []string
 	}{
-		{"before the Promote", "-", []string{src}},
-		{"the handoff died before it cut anything off", "rbdruntime.handoff.intent", []string{src}},
-		{"the handoff died before the target's upgrade", "rbdruntime.handoff.revoked", []string{src}},
-		{"the Promote died around the target's upgrade", "rbdruntime.handoff.granting", []string{src, tgt}},
-		{"after the Promote", "", []string{tgt}},
+		{"before the source is released", false, "-", []string{src}},
+		{"before the Promote", true, "-", nil},
+		{"the Promote died after the target's upgrade", true, "rbdruntime.grant.given", []string{tgt}},
+		{"after the Promote", true, "", []string{tgt}},
 	} {
 		t.Run(c.what, func(t *testing.T) {
 			// Hosts of its own each time: a fence that stands on one would
@@ -180,8 +197,14 @@ func TestFenceDuringALiveMigration(t *testing.T) {
 				rt, addrs := newRuntime(t), map[string]string{src: lostAddr(), tgt: lostAddr()}
 				id, target2 := newReadyVolume(t, rt), newAttachmentID()
 				releaseLater(t, rt, id)
-				holderAt(t, rt, publishReq(newAttachmentID(), id, 1, active), addrs[src])
+				source := newAttachmentID()
+				holderAt(t, rt, publishReq(source, id, 1, active), addrs[src])
 				holderAt(t, rt, publishReq(target2, id, 2, target), addrs[tgt])
+				if c.released {
+					if err := unpublish(rt, source, id); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if c.crash == "-" {
 					return rt, id, addrs
 				}
@@ -209,16 +232,15 @@ func TestFenceDuringALiveMigration(t *testing.T) {
 					}
 				}
 				fenceUnproved(t, rt, lostHost(id, 2, rest...), "without the "+who+"'s address", []string{addrs[who]}, rest...)
+				// An operator's word for the lost hosts ends it.
+				fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 2, Reason: "Manual"}, "without the lost hosts' exclusion")
 			}
 		})
 	}
 }
 
 // TestFenceOfARangeAfterADrain: the cell moved the machine from h1 to h2, which
-// is lost then. Central's Fence of the whole range names h2 only. The Unpublish
-// counts as the release: it excludes the clients it finds, as a Fence of a live
-// host does. What a release is worth may change with the retirement of
-// attachments, and this test with it.
+// is lost then. Central's Fence of the whole range names h2 only: h1 let go.
 func TestFenceOfARangeAfterADrain(t *testing.T) {
 	rt := newRuntimeWith(t, delegating(t))
 	drained := func(t *testing.T) (id string, d *corev1alpha1.Delegation, h1, h2 string) {
@@ -228,7 +250,12 @@ func TestFenceOfARangeAfterADrain(t *testing.T) {
 		for i, addr := range []string{h1, h2} {
 			att := cellHolder(t, rt, id, d, 11+int64(i), addr)
 			if i == 0 {
-				if _, err := rt.Unpublish(t.Context(), cellUnpublish(id, d, att)); err != nil {
+				req := cellUnpublish(id, d, att)
+				var err error
+				if req.Statements, err = letsGo(rt, att.GetAttachmentId(), id); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := rt.Unpublish(t.Context(), req); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -102,14 +102,16 @@ func TestFenceObligationLimit(t *testing.T) {
 	}
 
 	// Whatever takes authority away, past the limit.
-	if _, err := rt.Unpublish(t.Context(), cellUnpublish(running, runningD, held)); err != nil {
+	release := cellUnpublish(running, runningD, held)
+	if release.Statements, err = letsGo(rt, held.GetAttachmentId(), running); err != nil {
+		t.Fatal(err)
+	}
+	_ = img.Close()
+	if _, err := rt.Unpublish(t.Context(), release); err != nil {
 		t.Errorf("the cell's Unpublish: %v", err)
 	}
-	if tryWrite(img, 6) == nil {
-		t.Error("the unpublished writer writes")
-	}
-	if n := len(obligationsOf(t, rt, running)); n == 0 {
-		t.Error("the Unpublish of a running writer left no obligation at the limit")
+	if n := len(obligationsOf(t, rt, running)); n != 0 {
+		t.Errorf("the Unpublish on the host's word left %d obligations", n)
 	}
 	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: full}); err != nil {
 		t.Errorf("central's Unfence: %v", err)

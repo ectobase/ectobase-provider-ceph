@@ -4,6 +4,7 @@
 package rbdruntime
 
 import (
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -99,8 +100,8 @@ type Config struct {
 	// auth_service_ticket_ttl, plus 30 min. That bound serves qemu-img
 	// only: the provider kills it when the import ends, and it is a librbd
 	// client, which stays cut off once it learned it is blocklisted. An attachment's client is krbd, which does
-	// not: Fence, Unpublish and DeleteVolume blocklist it until 2106 (fence
-	// obligations, obligations.go). Raise it for options set outside the
+	// not: a Fence blocklists it until 2106 (fence obligations,
+	// obligations.go). Raise it for options set outside the
 	// configuration database (a daemon's ceph.conf). Default
 	// DefaultBlocklistDuration.
 	BlocklistDuration time.Duration
@@ -168,15 +169,18 @@ type Config struct {
 	// that exists keeps its key. The imports' users (qemu-img, librbd) keep
 	// the monitors' type.
 	AttachmentKeyType string
-	// ExperimentalWriterHandoff advertises the writer handoff
-	// (eri.ectobase.dev/volume-writer-handoff, design §4.24) when every
-	// daemon of the cluster runs a Ceph release the handoff was qualified
-	// on (QualifiedCephReleases), so central lets its volumes migrate
-	// live. Experimental: qualified by the reduced run only (plan B CW.4,
-	// reduced; docs/operations.md), with the krbd kernels documented
-	// there. Off: the handoff still runs for a target's Promote; the
-	// capability is not advertised, and core migrates no volume of the
-	// pool live.
+	// CellCA returns the CA of the ComputeCell with that UID: a certificate of
+	// it speaks for the cell's hosts when they let go of a volume
+	// (statement.go). It is the operator's configuration, asked at every
+	// release. Nil, or an error: no statement of the cell's hosts counts, and
+	// their attachments end only by a Fence.
+	CellCA func(cellUID string) (*x509.CertPool, error)
+	// ExperimentalWriterHandoff advertises live migration
+	// (eri.ectobase.dev/volume-writer-handoff) when every daemon of the cluster
+	// runs a Ceph release it was qualified on (QualifiedCephReleases).
+	// Experimental: qualified by a reduced run only (docs/operations.md), with
+	// the krbd kernels documented there. Off: a target's Promote works all the
+	// same, but core migrates no volume of the pool live.
 	ExperimentalWriterHandoff bool
 	// EnableDelegation implements Delegate and advertises the capability
 	// (eri.ectobase.dev/delegation; delegation.go). Off, Delegate is

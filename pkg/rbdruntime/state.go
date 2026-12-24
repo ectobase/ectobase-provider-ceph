@@ -40,13 +40,15 @@ const (
 	// lockRetry is how often a busy lock is tried again.
 	lockRetry = 50 * time.Millisecond
 	// recordVersion is the record format.
-	recordVersion = 2
+	recordVersion = 3
 )
 
 // phase is a volume's import, or deletion, state.
 type phase string
 
 const (
+	// phaseUnborn: the volume was not created yet (locked.unborn).
+	phaseUnborn       phase = "UNBORN"
 	phaseProvisioning phase = "PROVISIONING"
 	phaseReady        phase = "READY"
 	phaseFailed       phase = "FAILED"
@@ -89,8 +91,7 @@ type record struct {
 	Tracker *subject.SubjectState `json:"tracker,omitempty"`
 	// Attachments are the attachments ever published, by id.
 	Attachments map[string]*attachment `json:"attachments,omitempty"`
-	// Handoff is the volume's last writer handoff (handoff.go).
-	Handoff *handoff `json:"handoff,omitempty"`
+
 	// StaleHosts are the host incarnations ("cell/UID") that a newer binding
 	// of an attachment replaced by a later one of the same name and cell
 	// (binding.go). They are a cell's: another cell cannot make one stale.
@@ -118,11 +119,11 @@ type attachment struct {
 	Mode     subject.Mode `json:"mode"`
 	ReadOnly bool         `json:"readOnly,omitempty"`
 	Released bool         `json:"released,omitempty"`
-	// Promoted: a read-write MIGRATION_TARGET whose handoff is done: its
-	// user has read-write caps (handoff.go); until then, read-only.
+	// Promoted: a read-write MIGRATION_TARGET whose Promote is done: its
+	// user has read-write caps; until then, read-only.
 	Promoted bool `json:"promoted,omitempty"`
-	// UpgradeBegun: the handoff of a target reached the step after which its
-	// caps are upgraded to read-write; saved before they are.
+	// UpgradeBegun: a Promote may have given the target's user read-write
+	// caps; saved before it does, and never taken back (Promote).
 	UpgradeBegun bool `json:"upgradeBegun,omitempty"`
 	// Binding is the newest host binding, nil before the first
 	// AuthorizeHost (binding.go).
@@ -133,13 +134,22 @@ type attachment struct {
 	// Serial numbers the attachment's last cephx user (rbdconn.User);
 	// 0: it never had one. It is saved before that user is made.
 	Serial int64 `json:"serial,omitempty"`
-	// Clients are the client instances (ip:port/nonce) seen with a session
-	// of the attachment's user since the last exclusion (noteClients).
-	Clients []string `json:"clients,omitempty"`
+	// Clients are the client instances (rbdconn.ClientName) seen with a session
+	// of the attachment's user (noteSessions), and Excluded those that a Fence,
+	// or an incident, blocklisted since: both until its host let go of them.
+	Clients  []string `json:"clients,omitempty"`
+	Excluded []string `json:"excluded,omitempty"`
 	// Networks are all the addresses that a credential of the attachment was
-	// ever good from, as /32s and /128s, sorted. They are saved before the
-	// caps that name them are set, and none is ever dropped (hostexclusion.go).
+	// good from, as /32s and /128s, sorted. They are saved before the caps that
+	// name them are set, and dropped only once the host let go (letGo;
+	// hostexclusion.go).
 	Networks []string `json:"networks,omitempty"`
+	// Outcome is what the attachment's host said when it let go: a
+	// core.ReleaseOutcome's name.
+	Outcome string `json:"outcome,omitempty"`
+	// UsersLeft: the attachment is released, and its users are not deleted yet
+	// (tidy).
+	UsersLeft bool `json:"usersLeft,omitempty"`
 	// HostPending: a Fence asked for the exclusion of the attachment's host
 	// (host_exclusion_required), and it is not established yet.
 	HostPending bool `json:"hostPending,omitempty"`
@@ -163,16 +173,17 @@ func (a *attachment) owned(att, entity string) bool {
 // still work.
 func (a *attachment) authorized() bool { return a.Binding != nil && a.Binding.State != bindingRevoked }
 
-// revoked records that no credential a's attachment was given works.
-func (a *attachment) revoked() {
-	a.Clients = nil
+// cutOff records that a's clients are blocklisted, and that no credential it was
+// given works.
+func (a *attachment) cutOff() {
+	a.Excluded, a.Clients = mergeAddrs(a.Excluded, a.Clients), nil
 	if a.Binding != nil {
 		a.Binding.State = bindingRevoked
 	}
 }
 
 // readOnlyCaps reports whether a's user gets read-only caps: a read-only
-// attachment's, and a read-write migration target's until its handoff.
+// attachment's, and a read-write migration target's until its Promote.
 func (a *attachment) readOnlyCaps() bool {
 	return a.ReadOnly || (a.Mode == subject.MigrationTarget && !a.Promoted)
 }
@@ -180,7 +191,7 @@ func (a *attachment) readOnlyCaps() bool {
 // subject returns volume id's epochs, holders and delegation, which judge every
 // request before it has an effect.
 func (r *record) subject(id string) (*subject.Record, error) {
-	rc, err := subject.LoadRecord(id, r.Tracker)
+	rc, err := subject.LoadWriterRecord(id, r.Tracker)
 	if err != nil {
 		return nil, fmt.Errorf("volume %s's subject state: %w", id, err)
 	}
@@ -218,9 +229,11 @@ type locked struct {
 	// sys and oid are the record object: sys is on systemNamespace.
 	sys *rados.IOContext
 	oid string
-	// rec is nil when the volume has no record.
-	rec     *record
-	dropped bool
+	// rec is nil when the volume has no record. unborn is then what an Unpublish
+	// recorded for a volume that was never created here: its tombstones, which
+	// CreateVolume takes over.
+	rec, unborn *record
+	dropped     bool
 
 	// mu orders writes and lock renewals; ver is the object version this
 	// call last read or wrote (renewing the lock writes the object too).
@@ -347,6 +360,9 @@ func (s *store) withRecordLock(ctx context.Context, id string, fn func(*locked) 
 	}()
 	if l.rec, l.ver, err = readRecord(sys.IOContext, oid); err != nil {
 		return err
+	}
+	if l.rec != nil && l.rec.Phase == phaseUnborn {
+		l.rec, l.unborn = nil, l.rec
 	}
 	stop, err := s.keepRenewing(l, cookie, duration, func() (*ioContext, error) { return s.c.ioctx(systemNamespace) })
 	if err != nil {

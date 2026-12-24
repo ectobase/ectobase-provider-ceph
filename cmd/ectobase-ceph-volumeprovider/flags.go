@@ -4,6 +4,7 @@
 package main
 
 import (
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
@@ -51,6 +53,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	c := &config{}
 	var capacity, poolLabels, reachableFrom, cells string
 	var leaderElect bool
+	var cellCAs providercell.CAs
 
 	// Core's volumeprovider flags, as cmd/ectobase-volumeprovider names them.
 	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Kubeconfig of central; empty uses the in-cluster config or $KUBECONFIG.")
@@ -65,6 +68,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs.StringVar(&c.options.LeaderElectionNamespace, "leader-election-namespace", runtimev1alpha1.ProviderNamespace, "Namespace of the leader-election Lease in central: the providers' namespace, which the provider runs in.")
 	fs.StringVar(&c.options.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Namespace of the provider Lease in central (volume-pool.<pool>), which the provider renews while it assesses the hosts.")
 	fs.StringVar(&c.options.MetricsBindAddress, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
+	fs.Var(&cellCAs, "cell-ca", "The CA of a cell, <ComputeCell UID>=<PEM file>; repeatable, once per cell. A certificate of it speaks for the cell's hosts when they let go of a volume; without it their attachments end only by a Fence. The file is read again at every release.")
 	fs.StringVar(&cells, "cells-config", "", "File with the cells this volumeprovider serves directly (YAML: cells: [{name, uid, kubeconfig, hostRanges}]); empty serves central alone. With cells the provider also starts, and goes on, while central is unreachable.")
 
 	// The Ceph backend.
@@ -86,7 +90,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		c.ceph.AllowedRegistries = append(c.ceph.AllowedRegistries, v)
 		return nil
 	})
-	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "The least time a revoked import user's qemu-img (a librbd client) stays on the OSD blocklist; the time is read from the cluster: the OSDs' ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl, plus 30m (logged at startup as \"blocklist expiry\"). Fence, Unpublish and DeleteVolume blocklist an attachment's (krbd) client until 2106, the latest expiry Ceph represents, until an operator releases it (fence release).")
+	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "The least time a revoked import user's qemu-img (a librbd client) stays on the OSD blocklist; the time is read from the cluster: the OSDs' ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl, plus 30m (logged at startup as \"blocklist expiry\"). A Fence blocklists an attachment's (krbd) client until 2106, the latest expiry Ceph represents, until its host says it is gone or an operator releases it (fence release).")
 	fs.BoolVar(&c.ceph.FenceBlocklistsHosts, "fence-blocklists-hosts", false, "Fence also blocklists each fenced client's whole IP (ip:0/0), cutting off every client of that host, for every fence reason (a lost host's addresses from core are blocklisted without it).")
 	fs.Func("storage-cidr", "A storage network (CIDR) of the hosts; repeatable. When set, a lost host's Fence blocklists only its addresses inside one; others are logged and skipped. None: any single address.", func(v string) error {
 		p, err := netip.ParsePrefix(v)
@@ -110,7 +114,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		return nil
 	})
 	fs.StringVar(&c.ceph.AttachmentKeyType, "attachment-key-type", "", "cephx key type of the attachments' users (client.ecto-*): aes or aes256k; empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must allow it (auth_allowed_ciphers).")
-	fs.BoolVar(&c.ceph.ExperimentalWriterHandoff, "experimental-volume-writer-handoff", false, "Advertise the writer handoff of a live migration (eri.ectobase.dev/volume-writer-handoff), experimental: only on a Ceph release it was qualified on (20.2), with the hosts' kernels docs/operations.md lists. Off: core migrates no volume of the pool live.")
+	fs.BoolVar(&c.ceph.ExperimentalWriterHandoff, "experimental-volume-writer-handoff", false, "Advertise live migration (eri.ectobase.dev/volume-writer-handoff), experimental: only on a Ceph release it was qualified on (20.2), with the hosts' kernels docs/operations.md lists. Off: core migrates no volume of the pool live.")
 	fs.BoolVar(&c.ceph.EnableDelegation, "enable-delegation", false, "Advertise delegation (eri.ectobase.dev/delegation): central may give a cell a range of a volume's epochs. Off: every call is central's. Before it is turned off, or the provider goes back to a version without it, every delegation must have ended (docs/operations.md).")
 	fs.IntVar(&c.ceph.FenceObligationLimit, "fence-obligation-limit", rbdruntime.DefaultFenceObligationLimit, "How many fence obligations may be outstanding for one cell, over every pool of the Ceph cluster, before the cell gets no new authority (docs/operations.md).")
 	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumeprovider dials it.")
@@ -127,6 +131,12 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		}
 		if c.ceph.FenceObligationLimit < 1 {
 			return nil, fmt.Errorf("--fence-obligation-limit %d: must be at least 1", c.ceph.FenceObligationLimit)
+		}
+		if err := cellCAs.Check(); err != nil {
+			return nil, fmt.Errorf("--cell-ca: %w", err)
+		}
+		if cellCAs.String() != "" {
+			c.ceph.CellCA = func(uid string) (*x509.CertPool, error) { return cellCAs.Roots(types.UID(uid)) }
 		}
 		if cells != "" {
 			var err error

@@ -55,6 +55,7 @@ func testConfig(t testing.TB) Config {
 		// The fence obligations are audited only when a test asks: an
 		// audit reinstalls every test's entries.
 		FenceAuditInterval: -1,
+		CellCA:             cellCAs.roots,
 		Log:                slog.New(slog.DiscardHandler),
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -67,6 +68,37 @@ func AttachmentOfUser(user string) (string, bool) {
 		return "", false
 	}
 	return rest[:i], true
+}
+
+// ClientName is Ceph's name of a client instance: its address, ip:port/nonce
+// ([ip]:port/nonce for IPv6), from any form Ceph or the kernel prints it in
+// ([type:]ip:port/nonce). The provider records an attachment's clients by it, and
+// a release statement names them so.
+func ClientName(addr string) (string, error) {
+	hp, nonce, ok := strings.Cut(BareAddr(addr), "/")
+	if !ok {
+		return "", fmt.Errorf("client address %q has no nonce", addr)
+	}
+	ap, err := netip.ParseAddrPort(hp)
+	if err != nil {
+		return "", fmt.Errorf("client address %q: %w", addr, err)
+	}
+	n, err := strconv.ParseUint(nonce, 10, 32)
+	if err != nil {
+		return "", fmt.Errorf("client address %q: nonce: %w", addr, err)
+	}
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String() + "/" + strconv.FormatUint(n, 10), nil
+}
+
+// BareAddr strips an address's messenger type: a lock owner's is
+// "v1:ip:port/nonce", a watcher's "ip:port/nonce".
+func BareAddr(addr string) string {
+	for _, p := range []string{"v1:", "v2:", "any:"} {
+		if a, ok := strings.CutPrefix(addr, p); ok {
+			return a
+		}
+	}
+	return addr
 }
 
 // Connection is a decoded ceph-rbd VolumeConnection.

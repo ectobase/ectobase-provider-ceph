@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,9 +15,11 @@ import (
 
 	"github.com/ectobase/ectobase/eri/conformance"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 )
 
@@ -28,6 +31,9 @@ func TestConformance(t *testing.T) { conform(t, true) }
 // TestConformanceWithoutDelegation runs it as the provider is by default: it
 // does not advertise delegation, and Delegate is Unimplemented.
 func TestConformanceWithoutDelegation(t *testing.T) { conform(t, false) }
+
+// restartedConn is a connection to the provider that runs now.
+type restartedConn struct{ grpc.ClientConnInterface }
 
 func conform(t *testing.T, delegation bool) {
 	raw := ocitest.Pattern(1<<20, 41)
@@ -68,7 +74,8 @@ func conform(t *testing.T, delegation bool) {
 	cfg := testConfig(t)
 	cfg.EnableDelegation = delegation
 	var rt *Runtime
-	var conn grpc.ClientConnInterface
+	// The rows go on, and clean up, with the client they had before a restart.
+	conn := &restartedConn{}
 	start := func() {
 		if rt != nil {
 			rt.Close()
@@ -77,7 +84,7 @@ func conform(t *testing.T, delegation bool) {
 		if rt, err = New(cfg); err != nil {
 			t.Fatal(err)
 		}
-		conn = eritest.Serve(t, rt.Register)
+		conn.ClientConnInterface = eritest.Serve(t, rt.Register)
 	}
 	start()
 	t.Cleanup(func() { rt.Close() })
@@ -105,7 +112,40 @@ func conform(t *testing.T, delegation bool) {
 			}
 			return func() { rt.revoking = nil }
 		},
-		CredentialWorks: func(t *testing.T, att string, credential []byte) bool { return credentialWorks(t, att, credential) },
+		CredentialWorks: func(t *testing.T, att string, credential []byte) bool { return credentialWorks(t, rt, att, credential) },
+		Release: &conformance.ReleaseFixture{
+			Sign: func(t *testing.T, cellUID string, st *corev1alpha1.ReleaseStatement) *corev1alpha1.SignedStatement {
+				signed, err := cellCAs.sign(cellUID, st)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return signed
+			},
+			Connect: func(t *testing.T, req *volumeruntimev1alpha1.AuthorizeHostRequest, credential []byte) string {
+				return connectAs(t, rt, string(credential), req.GetVolumeId())
+			},
+			Exclusions: func(t *testing.T, volumeID string) []string {
+				listed := blocklisted(t)
+				var clients []string
+				for _, o := range obligationsOf(t, rt, volumeID) {
+					client, ok := strings.CutPrefix(o.Entry, "addr ")
+					if ok && slices.Contains(clients, client) {
+						continue
+					}
+					if !ok || !slices.Contains(listed, client) {
+						t.Fatalf("obligation %+v: want a blocklisted client", o)
+					}
+					clients = append(clients, client)
+				}
+				return clients
+			},
+			// A Fence records the epoch only once the exclusion is in effect, so
+			// here it stops before both (TestNobodyWritesBesideAnUnfinishedFence
+			// has the other steps).
+			HoldExclusion: func(*testing.T, string) func() {
+				return faults.Set("rbdruntime.entries.recorded", func() error { return errors.New("held by the test") })
+			},
+		},
 	})
 
 	listed := blocklistedRanges(t)

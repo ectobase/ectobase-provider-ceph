@@ -22,5 +22,5 @@ func TestChartFlags(t *testing.T) {
 		"pool", "provisioner", "capacity", "ceph-pool", "ceph-conf", "ceph-keyring")
 	fs, _ := newFlagSet()
 	charttest.EveryFlagIsAValue(t, fs, charttest.Flags(t, chart+"/values.yaml", "volumeprovider"), "ceph-conf", "ceph-keyring",
-		"cells-config", "enable-delegation")
+		"cells-config", "enable-delegation", "cell-ca")
 }

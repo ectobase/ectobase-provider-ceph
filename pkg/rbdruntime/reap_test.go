@@ -77,9 +77,9 @@ func TestPublishUnpublishAndFenceReapSnapshots(t *testing.T) {
 	tio := tenantIOContext(t, conn, id)
 
 	ids, oid := snapshotsOf(t, tio, id, 20)
-	targetAtt := newAttachmentID()
-	resp, err := publish(t, rt, publishReq(targetAtt, id, 2, active))
-	if err != nil {
+	next := publishReq(newAttachmentID(), id, 2, active)
+	t.Cleanup(func() { _ = unpublish(rt, next.GetAttachmentId(), id) })
+	if _, err := rt.Publish(t.Context(), next); err != nil {
 		t.Fatal(err)
 	}
 	expectNoSnapshots(t, id, oid, ids, 0, "a Publish")
@@ -88,13 +88,9 @@ func TestPublishUnpublishAndFenceReapSnapshots(t *testing.T) {
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatal(err)
 	}
-	expectNoSnapshots(t, id, oid, ids, 0, "an Unpublish")
+	expectNoSnapshots(t, id, oid, ids, 5*time.Second, "an Unpublish")
 
-	c, err := rbdconn.Parse(resp.GetConnection())
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn, err = cephtest.Shared(t).ConnectAs(rbdconn.User(targetAtt, 1), c.Key)
+	conn, err := cephtest.Shared(t).ConnectAs(rbdconn.User(next.GetAttachmentId(), 1), secretOf(authorize(t, rt, bindReq(next))))
 	if err != nil {
 		t.Fatal(err)
 	}

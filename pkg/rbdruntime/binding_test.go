@@ -33,7 +33,7 @@ import (
 
 // credentialWorks reports whether the monitors let a client in with
 // credential, of attachment att.
-func credentialWorks(t testing.TB, att string, credential []byte) bool {
+func credentialWorks(t testing.TB, rt *Runtime, att string, credential []byte) bool {
 	t.Helper()
 	user, key, ok := strings.Cut(string(credential), ":")
 	if owner, mine := rbdconn.AttachmentOfUser(user); !ok || !mine || owner != att {
@@ -43,7 +43,10 @@ func credentialWorks(t testing.TB, att string, credential []byte) bool {
 	if err != nil {
 		return false
 	}
+	gid := int64(conn.GetInstanceID()) //nolint:gosec // A global id.
 	conn.Shutdown()
+	// Else a later call may put this client on record, whose name no host knows.
+	waitSession(t, rt, gid, func(s *monSession) bool { return s == nil })
 	return true
 }
 
@@ -249,7 +252,7 @@ func TestNoCredentialBeforeAuthorizeHost(t *testing.T) {
 	if users := usersOf(t, f.att); !slices.Equal(users, []string{rbdconn.User(f.att, 1)}) {
 		t.Fatalf("users after AuthorizeHost: %v, want one", users)
 	}
-	next := authorize(t, rt, rebound(f.req))
+	next := rebind(t, rt, rebound(f.req))
 	for _, c := range []string{credential, next} {
 		if strings.Contains(logs.String(), secretOf(c)) {
 			t.Fatal("the provider logged a key")
@@ -308,39 +311,30 @@ func TestCredentialWorksFromTheHostsAddressesOnly(t *testing.T) {
 	}
 }
 
-// TestNewerBindingCutsTheEarlierOff: AuthorizeHost of a newer binding
-// answers only once the earlier credential is useless: its user is gone, a
-// client that writes without a watch is cut off, and so is the one that
-// holds the image's lock, whose lock the new host's client takes at once.
-// A delayed request of the earlier binding, and one for the earlier
-// incarnation of a host at any later revision, change and restore nothing.
-func TestNewerBindingCutsTheEarlierOff(t *testing.T) {
+// TestNewerBindingEndsTheEarlier: AuthorizeHost of a newer binding answers only
+// once the earlier credential is useless: its user is gone. The new host's client
+// takes the image's lock. A delayed request of the earlier binding, and one for
+// the earlier incarnation of a host at any later revision, change and restore
+// nothing.
+func TestNewerBindingEndsTheEarlier(t *testing.T) {
 	rt := newRuntime(t)
 	f := newBoundFixture(t, rt)
-	releaseLater(t, rt, f.vol)
 	old := authorize(t, rt, f.req)
-	img, w := lockerWriter(t, old, f.vol), writerAs(t, old, f.vol)
+	img := lockerWriter(t, old, f.vol)
 
 	// The same host, made anew: another incarnation at the same address.
 	next := proto.CloneOf(f.req)
 	next.BindingRevision, next.Host.Uid = 2, "host-a-uid-2"
+	next = letGoFor(t, rt, next)
+	_ = img.Close()
 	fresh := authorize(t, rt, next)
 	if fresh == old {
 		t.Fatal("the newer binding got the earlier credential")
 	}
-	w.expectCutOff(t, "a newer binding")
-	if err := tryWrite(img, 2); err == nil {
-		t.Fatal("the earlier binding's lock owner still writes")
-	}
-	if credentialWorks(t, f.att, []byte(old)) {
+	if credentialWorks(t, rt, f.att, []byte(old)) {
 		t.Fatal("the earlier credential still lets a client in")
 	}
 	lockerWriter(t, fresh, f.vol)
-	for _, o := range obligationsOf(t, rt, f.vol) {
-		if o.Reason != reasonRebind || o.Holder != attachmentHolder(f.att) || !o.Installed {
-			t.Fatalf("obligation %+v, want the earlier clients', installed", o)
-		}
-	}
 
 	f.refused(t, f.req, eristatus.ReasonStaleBindingRevision, "a delayed AuthorizeHost of the earlier binding")
 	stale := proto.CloneOf(f.req)
@@ -353,7 +347,7 @@ func TestNewerBindingCutsTheEarlierOff(t *testing.T) {
 		t.Fatal("the refused requests changed the credential")
 	}
 	// Nor for another attachment of the volume.
-	other := publishReq(newAttachmentID(), f.vol, 2, active)
+	other := publishReq(newAttachmentID(), f.vol, 2, target)
 	t.Cleanup(func() { _ = unpublish(rt, other.GetAttachmentId(), f.vol) })
 	if _, err := rt.Publish(t.Context(), other); err != nil {
 		t.Fatal(err)
@@ -363,9 +357,9 @@ func TestNewerBindingCutsTheEarlierOff(t *testing.T) {
 }
 
 // TestARefusedBindingIsRecorded: a newer binding refused for an incident or
-// a missing address makes the earlier one stale all the same, so a delayed
-// request for it restores nothing once the reason is gone. The refusal cuts
-// off no running client; the binding's own repeat does.
+// a missing address, once the earlier host let go, makes the earlier one stale
+// all the same, so a delayed request for it restores nothing once the reason is
+// gone. The repeat needs the host's word no more.
 func TestARefusedBindingIsRecorded(t *testing.T) {
 	rt := newRuntime(t)
 	for what, c := range map[string]struct {
@@ -383,57 +377,62 @@ func TestARefusedBindingIsRecorded(t *testing.T) {
 	} {
 		t.Run(what, func(t *testing.T) {
 			f := newBoundFixture(t, rt)
-			releaseLater(t, rt, f.vol)
-			w := writerAs(t, authorize(t, rt, f.req), f.vol)
-			next := rebound(f.req)
+			img := lockerWriter(t, authorize(t, rt, f.req), f.vol)
+			next := letGoFor(t, rt, rebound(f.req))
+			_ = img.Close()
 			end := c.refuse(t, f, next)
 			f.refused(t, next, c.reason, "the newer binding")
 			end()
 			f.refused(t, f.req, eristatus.ReasonStaleBindingRevision, "a delayed AuthorizeHost of the earlier binding")
-			if err := w.write(); err != nil {
-				t.Fatalf("the refusal cut the running client off: %v", err)
-			}
+			next.Statements = nil
 			authorize(t, rt, next)
-			w.expectCutOff(t, "the newer binding")
 		})
 	}
 }
 
-// TestReleaseOfARebindObligation: an earlier binding's obligation is
-// released on evidence while the attachment has its newer credential,
-// which is another user.
-func TestReleaseOfARebindObligation(t *testing.T) {
-	rt := newRuntime(t)
+// TestReleaseOfAnIncidentsObligation: the obligation for a client whose
+// credential an incident revoked is released on evidence while the attachment has
+// its next credential, which is another user.
+func TestReleaseOfAnIncidentsObligation(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.FenceSessionGrace = time.Second
+	rt := newRuntimeWith(t, cfg)
 	f := newBoundFixture(t, rt)
 	releaseLater(t, rt, f.vol)
-	openClient(t, rt, authorize(t, rt, f.req), f.vol)
-	authorize(t, rt, rebound(f.req))
+	seenOnce(t, rt, f.req)
+	end := openIncident(rt)(t, "Volume", f.vol, nil)
+	_, err := rt.AuditFences(t.Context())
+	end()
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorize(t, rt, f.req)
 	o := obligationOf(t, rt, f.vol, attachmentHolder(f.att))
 	_, seq, err := rt.FenceObligations(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rt.ReleaseFence(t.Context(), FenceRelease{Obligations: []string{o.ID}, AsOf: seq, Evidence: EvidenceUnmapped, Note: "test"}); err != nil {
-		t.Fatalf("the release of the earlier binding's obligation: %v", err)
+		t.Fatalf("the release of the earlier credential's obligation: %v", err)
 	}
 }
 
 // TestAuthorizeAfterACrash: a provider that dies between any two steps of a
 // newer binding's authorization leaves what a new provider completes. Until
 // then no answer holds a credential; after it the earlier one is useless,
-// its lock broken, exactly one user is left, and a delayed request of the
-// earlier binding is stale.
+// exactly one user is left, and a delayed request of the earlier binding is
+// stale.
 func TestAuthorizeAfterACrash(t *testing.T) {
 	for _, point := range []string{
-		"rbdruntime.authorize.recorded", "rbdruntime.revoke.deleted", "rbdruntime.exclude.user", "rbdruntime.exclude.cut",
-		"rbdruntime.authorize.revoked", "rbdruntime.authorize.numbered", "rbdruntime.authorize.created", "rbdruntime.authorize.issued",
+		"rbdruntime.authorize.recorded", "rbdruntime.release.deleted", "rbdruntime.authorize.revoked",
+		"rbdruntime.authorize.numbered", "rbdruntime.grant.given", "rbdruntime.authorize.created", "rbdruntime.authorize.issued",
 	} {
 		t.Run(point, func(t *testing.T) {
 			f := newBoundFixture(t, newRuntime(t))
-			releaseLater(t, f.rt, f.vol)
 			old := authorize(t, f.rt, f.req)
-			img, w := lockerWriter(t, old, f.vol), writerAs(t, old, f.vol)
-			next := rebound(f.req)
+			img := lockerWriter(t, old, f.vol)
+			next := letGoFor(t, f.rt, rebound(f.req))
+			_ = img.Close()
 			hit := false
 			reset := faults.Set(point, func() error { hit = true; return errors.New("crash") })
 			resp, err := f.rt.AuthorizeHost(t.Context(), next)
@@ -443,12 +442,10 @@ func TestAuthorizeAfterACrash(t *testing.T) {
 			}
 			f.rt = newRuntime(t)
 			f.refused(t, f.req, eristatus.ReasonStaleBindingRevision, "a delayed AuthorizeHost of the earlier binding after the crash")
+			// The host's word is on record.
+			next.Statements = nil
 			fresh := authorize(t, f.rt, next)
-			w.expectCutOff(t, "the newer binding")
-			if err := tryWrite(img, 2); err == nil {
-				t.Fatal("the earlier binding's lock owner still writes")
-			}
-			if credentialWorks(t, f.att, []byte(old)) {
+			if credentialWorks(t, f.rt, f.att, []byte(old)) {
 				t.Fatal("the earlier credential still lets a client in")
 			}
 			if users := usersOf(t, f.att); len(users) != 1 || !strings.HasPrefix(fresh, users[0]+":") {
@@ -573,7 +570,7 @@ func TestAnIncidentRevokesUnusedCredentials(t *testing.T) {
 		if _, err := rt.AuditFences(t.Context()); err != nil {
 			t.Fatal(err)
 		}
-		if users := usersOf(t, unused.att); len(users) != 0 || credentialWorks(t, unused.att, []byte(before)) {
+		if users := usersOf(t, unused.att); len(users) != 0 || credentialWorks(t, rt, unused.att, []byte(before)) {
 			t.Fatalf("an incident of scope %s left the unused credential working (users %v)", scope, users)
 		}
 		unused.refused(t, unused.req, eristatus.ReasonIntegrityIncident, "AuthorizeHost under an incident of scope "+scope)
@@ -619,7 +616,7 @@ func TestAnIncidentsRevocationAfterACrash(t *testing.T) {
 	if rec, _ := recordOf(t, rt, f.vol); rec.Attachments[f.att].Binding.State != bindingRevoked {
 		t.Fatalf("the record after the next sweep: %+v, want it revoked", rec.Attachments[f.att].Binding)
 	}
-	if credentialWorks(t, f.att, []byte(credential)) {
+	if credentialWorks(t, rt, f.att, []byte(credential)) {
 		t.Fatal("the credential still works")
 	}
 }
@@ -659,56 +656,45 @@ func seenOnce(t *testing.T, rt *Runtime, req *volumeruntimev1alpha1.AuthorizeHos
 	}
 }
 
-// TestUnpublishExcludesAClientSeenOnce: a client that a repeat saw, and
-// that shows no sign of life at the Unpublish, is blocklisted. When the
-// cell confirmed that the holder unstaged the volume, it is for as long as
-// the client's tickets may work, without an obligation: after a clean
-// detach an operator has nothing to release. Else the client may be on a
-// host that is cut off, and it is an obligation until 2106.
-func TestUnpublishExcludesAClientSeenOnce(t *testing.T) {
-	for _, released := range []bool{true, false} {
-		t.Run(fmt.Sprintf("holder released %v", released), func(t *testing.T) { unpublishAfterAClientSeenOnce(t, released) })
-	}
-}
-
-func unpublishAfterAClientSeenOnce(t *testing.T, released bool) {
+// TestAReleaseNamesAClientSeenOnce: a client that a repeat saw, and that shows no
+// sign of life at the Unpublish, may be on a host that is cut off, its tickets
+// good: a statement that leaves it out releases nothing. One that names it does,
+// and blocklists nobody.
+func TestAReleaseNamesAClientSeenOnce(t *testing.T) {
 	rt := newRuntime(t)
 	f := newBoundFixture(t, rt)
-	releaseLater(t, rt, f.vol)
+	listed := blocklistOf(t)
 	clients := seenOnce(t, rt, f.req)
-	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1, HolderReleased: released}); err != nil {
-		t.Fatal(err)
-	}
-	if obs := obligationsOf(t, rt, f.vol); released != (len(obs) == 0) {
-		t.Fatalf("obligations after the Unpublish: %+v", obs)
-	}
-	exp, err := rt.cluster.blocklistExpiry()
-	if err != nil {
-		t.Fatal(err)
-	}
-	listed := listedUntil(t)
-	for _, c := range clients {
-		if until := time.Until(listed[c]); !released {
-			if !untilCephLatest(listed[c]) {
-				t.Fatalf("%s is listed until %v, want 2106", c, listed[c])
-			}
-		} else if until < exp.Expire-time.Minute || until > exp.Expire+time.Minute {
-			t.Fatalf("%s is listed for %v, want %v", c, until, exp.Expire)
+	unpublish := func(named ...string) error {
+		signed, err := says(rt, f.att, f.vol, flushed, true, named...)
+		if err != nil {
+			t.Fatal(err)
 		}
+		_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1, Statements: signed})
+		return err
+	}
+	expectReason(t, unpublish(), eristatus.ReasonReleaseRequired, "Unpublish with a statement that names no client")
+	if users := usersOf(t, f.att); len(users) != 1 {
+		t.Fatalf("users after the refused Unpublish: %v, want the holder's", users)
+	}
+	if err := unpublish(clients...); err != nil {
+		t.Fatal(err)
 	}
 	if users := usersOf(t, f.att); len(users) != 0 {
 		t.Fatalf("users after the Unpublish: %v", users)
 	}
+	if again := blocklistOf(t); !slices.Equal(again, listed) || len(obligationsOf(t, rt, f.vol)) != 0 {
+		t.Fatalf("the Unpublish blocklisted: %v, was %v", again, listed)
+	}
 }
 
-// TestARevocationFencesAClientSeenOnce: a newer binding, an incident, a
-// Fence and a writer handoff each fence such a client until 2106.
+// TestARevocationFencesAClientSeenOnce: an incident and a Fence each fence
+// such a client until 2106.
 func TestARevocationFencesAClientSeenOnce(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.FenceSessionGrace = time.Second
 	rt := newRuntimeWith(t, cfg)
 	for what, revoke := range map[string]func(t *testing.T, f *boundFixture){
-		"a newer binding": func(t *testing.T, f *boundFixture) { authorize(t, rt, rebound(f.req)) },
 		"an incident": func(t *testing.T, f *boundFixture) {
 			defer openIncident(rt)(t, "Volume", f.vol, nil)()
 			if _, err := rt.AuditFences(t.Context()); err != nil {
@@ -716,16 +702,6 @@ func TestARevocationFencesAClientSeenOnce(t *testing.T) {
 			}
 		},
 		"a Fence": func(t *testing.T, f *boundFixture) { fence(t, rt, f.vol, "Manual") },
-		"a writer handoff": func(t *testing.T, f *boundFixture) {
-			tgt := publishReq(newAttachmentID(), f.vol, 2, target)
-			t.Cleanup(func() { _ = unpublish(rt, tgt.GetAttachmentId(), f.vol) })
-			if _, err := publishBound(rt, tgt); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := rt.Promote(t.Context(), promoteReq(tgt.GetAttachmentId(), f.vol, 2)); err != nil {
-				t.Fatal(err)
-			}
-		},
 	} {
 		t.Run(what, func(t *testing.T) {
 			f := newBoundFixture(t, rt)
@@ -749,7 +725,7 @@ func TestARevocationFencesAClientSeenOnce(t *testing.T) {
 // authorized for moves nothing: the source writes on, the target only
 // reads. The epoch is checked before the binding.
 func TestPromoteNamesTheBinding(t *testing.T) {
-	f := newHandoffFixture(t)
+	f := newHandoverFixture(t)
 	for _, c := range []struct {
 		what, reason string
 		change       func(*volumeruntimev1alpha1.PromoteRequest)
@@ -768,32 +744,24 @@ func TestPromoteNamesTheBinding(t *testing.T) {
 		t.Fatal("a refused Promote revoked the source or upgraded the target")
 	}
 	f.write(t, f.srcImg, "the source", 5)
-	if rec, _ := recordOf(t, f.rt, f.vol); rec.Handoff != nil {
-		t.Fatalf("a refused Promote began a handoff: %+v", rec.Handoff)
-	}
 }
 
-// TestRebindOfATargetDuringItsHandoff: a target bound to another host while
-// its handoff is unfinished gets a credential that only reads; the Promote
+// TestRebindOfATargetAfterAnUnfinishedPromote: a target bound to another host
+// while its Promote is unfinished gets a credential that only reads; the Promote
 // on the earlier binding is stale, and the one on the newer finishes the
-// handoff.
-func TestRebindOfATargetDuringItsHandoff(t *testing.T) {
-	f := newHandoffFixture(t)
-	reset := faults.Set("rbdruntime.handoff.unlocked", func() error { return errors.New("crash") })
-	if err := f.promote(t, f.rt); err == nil {
+// handover.
+func TestRebindOfATargetAfterAnUnfinishedPromote(t *testing.T) {
+	f := newHandoverFixture(t)
+	if _, err := f.letGo(t, f.rt); err != nil {
+		t.Fatal(err)
+	}
+	reset := faults.Set("rbdruntime.grant.given", func() error { return errors.New("crash") })
+	err := f.promote(t, f.rt)
+	reset()
+	if err == nil {
 		t.Fatal("Promote passed its fault")
 	}
-	reset()
-	bound := bindReq(publishReq(f.tgt, f.vol, 2, target))
-	_, err := f.rt.AuthorizeHost(t.Context(), bound)
-	expectCode(t, err, codes.Unavailable, "AuthorizeHost of the target's binding during its handoff")
-	next := rebound(bound)
-	// The newer binding is recorded and its call dies: a repeat goes on.
-	reset = faults.Set("rbdruntime.authorize.recorded", func() error { return errors.New("crash") })
-	if _, err := f.rt.AuthorizeHost(t.Context(), next); err == nil {
-		t.Fatal("AuthorizeHost passed its fault")
-	}
-	reset()
+	next := letGoFor(t, f.rt, rebound(bindReq(publishReq(f.tgt, f.vol, 2, target))))
 	f.tgtKey = authorize(t, f.rt, next)
 	if caps := osdCapsOf(t, rbdconn.User(f.tgt, 2)); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow r class-read") {
 		t.Fatalf("the rebound target's caps: %s, want read-only", caps)
@@ -802,11 +770,9 @@ func TestRebindOfATargetDuringItsHandoff(t *testing.T) {
 	if _, err := f.rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: f.tgt, VolumeId: f.vol, Epoch: 2, Host: next.GetHost(), BindingRevision: 2}); err != nil {
 		t.Fatalf("Promote on the newer binding: %v", err)
 	}
-	if err := tryWrite(f.srcImg, 2); err == nil {
-		t.Fatal("the source still writes after the handoff")
-	}
 	lockerWriter(t, f.tgtKey, f.vol)
-	if users := append(usersOf(t, f.src), usersOf(t, f.tgt)...); !slices.Equal(users, []string{rbdconn.User(f.tgt, 2)}) {
+	waitNoUser(t, f.src)
+	if users := usersOf(t, f.tgt); !slices.Equal(users, []string{rbdconn.User(f.tgt, 2)}) {
 		t.Fatalf("users %v, want the target's newer one only", users)
 	}
 }

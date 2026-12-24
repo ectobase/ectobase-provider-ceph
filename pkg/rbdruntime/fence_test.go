@@ -363,6 +363,9 @@ func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
 	rt := newRuntimeWith(t, cfg)
 	id := newReadyVolume(t, rt)
 	publishKey(t, rt, id, 1)
+	// The next epoch's holder is authorized once this one is fenced; core may
+	// repeat the Fence.
+	fence(t, rt, id, "Manual")
 	live, key := newAttachmentID(), ""
 	resp, err := publish(t, rt, publishReq(live, id, 2, active))
 	if err != nil {
@@ -381,13 +384,12 @@ func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
 	if _, err := img.WriteAt([]byte("target"), 0); err != nil {
 		t.Fatal(err)
 	}
-	// The fenced user's revocation reads the sessions twice, Fence once
-	// more: the target's session is hidden from those three reads, and
-	// shown from the fourth on (after the grace).
+	// The target's session is hidden from the Fence's first read of them, and
+	// shown from the second on (after the grace).
 	reads := 0
 	entity := "client." + rbdconn.User(live, 1)
 	rt.cluster.monSessionsHook = func(_ string, ss []monSession) []monSession {
-		if reads++; reads > 3 {
+		if reads++; reads > 1 {
 			return ss
 		}
 		return slices.DeleteFunc(ss, func(s monSession) bool { return s.Entity == entity })
@@ -401,7 +403,7 @@ func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if reads < 4 {
-		t.Fatalf("Fence read the sessions %d times; the test hides the target from the first 3", reads)
+	if reads < 2 {
+		t.Fatalf("Fence read the sessions %d times; the test hides the target from the first", reads)
 	}
 }

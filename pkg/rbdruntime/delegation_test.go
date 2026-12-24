@@ -28,7 +28,11 @@ func delegate(t testing.TB, rt *Runtime, id, cell string) *corev1alpha1.Delegati
 	if _, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: id, Delegation: d}); err != nil {
 		t.Fatalf("Delegate: %v", err)
 	}
-	t.Cleanup(func() { _, _ = rt.Unpublish(context.Background(), baseRelease(id, d)) })
+	t.Cleanup(func() {
+		// Whatever the cell holds: a volume of a test ends with it.
+		_, _ = rt.Fence(context.Background(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, d))
+		_, _ = rt.Unpublish(context.Background(), baseRelease(id, d))
+	})
 	return d
 }
 
@@ -94,18 +98,16 @@ func delegating(t testing.TB) Config {
 	return cfg
 }
 
-// TestReleaseOfABaseGrantCutsTheCellOff: central's release of the base grant
-// stops the cell's running writer, in the same strength as a Fence, and leaves
-// the obligations of writers before it.
-func TestReleaseOfABaseGrantCutsTheCellOff(t *testing.T) {
+// TestReleaseOfABaseGrantNeedsTheCellsHosts: central's release of the base grant
+// is refused, and cuts nobody off, while a host holds an attachment of the range.
+// The cell releases it, or central's Fence of the range ends it; the obligations
+// of writers fenced before stay.
+func TestReleaseOfABaseGrantNeedsTheCellsHosts(t *testing.T) {
 	rt := newRuntimeWith(t, delegating(t))
-	cell := "cell-" + randHex(4)
-	id, d := newDelegated(t, rt, cell)
+	id, d := newDelegated(t, rt, "cell-"+randHex(4))
 	first := cellHolder(t, rt, id, d, 11, testHostAddr)
 	img := lockerWriter(t, authorizeAgain(t, rt, first), id)
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "Manual", Delegation: refOf(d)}); err != nil {
-		t.Fatal(err)
-	}
+	fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "Manual", Delegation: refOf(d)}, "of the cell")
 	if tryWrite(img, 2) == nil {
 		t.Fatal("the fenced writer writes")
 	}
@@ -116,26 +118,28 @@ func TestReleaseOfABaseGrantCutsTheCellOff(t *testing.T) {
 	second := cellHolder(t, rt, id, d, 12, testHostAddr)
 	img = lockerWriter(t, authorizeAgain(t, rt, second), id)
 
+	_, err := rt.Unpublish(t.Context(), baseRelease(id, d))
+	expectReason(t, err, eristatus.ReasonReleaseRequired, "the release of the base grant beside the cell's writer")
+	if err := tryWrite(img, 3); err != nil {
+		t.Fatalf("the cell's writer after the refused release: %v", err)
+	}
+	letGo := cellUnpublish(id, d, second)
+	if letGo.Statements, err = letsGo(rt, second.GetAttachmentId(), id); err != nil {
+		t.Fatal(err)
+	}
+	_ = img.Close()
+	if _, err := rt.Unpublish(t.Context(), letGo); err != nil {
+		t.Fatalf("the cell's Unpublish: %v", err)
+	}
 	for range 2 {
 		if _, err := rt.Unpublish(t.Context(), baseRelease(id, d)); err != nil {
 			t.Fatalf("the release of the base grant: %v", err)
 		}
 	}
-	if tryWrite(img, 3) == nil {
-		t.Fatal("the cell's writer writes after the base grant's release")
+	if now := obligationsOf(t, rt, id); !slices.EqualFunc(now, old, func(a, b FenceObligation) bool { return a.ID == b.ID }) {
+		t.Errorf("obligations after the release %+v, want the first writer's %+v", now, old)
 	}
-	now := obligationsOf(t, rt, id)
-	for _, o := range old {
-		if !slices.ContainsFunc(now, func(n FenceObligation) bool { return n.ID == o.ID }) {
-			t.Errorf("the release dropped the old writer's obligation %+v", o)
-		}
-	}
-	if !slices.ContainsFunc(now, func(o FenceObligation) bool {
-		return o.Reason == reasonDelegationEnded && o.Holder == "attachment/"+second.GetAttachmentId() && o.Cell == cell && o.UpTo == d.GetUpToEpoch()
-	}) {
-		t.Errorf("no obligation of the cut off writer, for its cell: %+v", now)
-	}
-	_, err := rt.Publish(t.Context(), cellPublish(id, d, 13))
+	_, err = rt.Publish(t.Context(), cellPublish(id, d, 13))
 	expectReason(t, err, eristatus.ReasonDelegationEnded, "the cell's Publish after the release")
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
 		t.Fatalf("DeleteVolume after the release: %v", err)
@@ -201,7 +205,10 @@ func TestAStaleHostIsItsCells(t *testing.T) {
 	replaced := proto.CloneOf(bound.GetHost())
 	next := rebound(bound)
 	next.Host = &corev1alpha1.HostIncarnation{Name: replaced.GetName(), Uid: "host-a-uid-2"}
-	authorize(t, rt, next)
+	rebind(t, rt, next)
+	if err := unpublish(rt, bound.GetAttachmentId(), id); err != nil {
+		t.Fatal(err)
+	}
 
 	pub := publishReq(newAttachmentID(), id, 2, active)
 	t.Cleanup(func() { _ = unpublish(rt, pub.GetAttachmentId(), id) })

@@ -21,6 +21,7 @@ import (
 
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
@@ -29,16 +30,24 @@ import (
 // blocklisted, and the image's exclusive lock is broken if one of them
 // owns it (spec §3). A lost host's addresses (host_addresses) are
 // blocklisted first, as ranges: every client there is cut off
-// (fenceHosts).
+// (fenceHosts). Nothing else cuts a holder off, but for an incident
+// (revokeUnused).
 //
 // Every entry it adds is a fence obligation (obligations.go): recorded
 // durably before it is added, added until 2106, and checked listed
 // so before Fence answers. A krbd client has no blocklist latch, and
 // writes again once its entry is gone; so the entries stay until an
 // operator releases them on evidence (ReleaseFence), whatever Unfence,
-// Unpublish, DeleteVolume or a restart do. A Fence that cannot record or
+// DeleteVolume or a restart do, or the host says that the client is gone
+// (releaseClients). A Fence that cannot record or
 // establish an entry fails: never does it answer OK for an exclusion
 // that may lapse.
+//
+// Fenced means in effect. The watermark is recorded once the clients are cut
+// off and their entries read back, so a Fence that dies before leaves the holder
+// one, and every later one RELEASE_REQUIRED. Only the proof that a lost host is
+// excluded comes after it: until then HostPending, in the same write, keeps
+// everybody else from write access (fencesInEffect).
 //
 // The volume's record judges the call first (subject.Record.Fence): one that it
 // refuses, or that changes nothing, cuts nothing off, host_addresses included.
@@ -99,6 +108,9 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if rec.Phase == phaseReady {
 			r.reapImage(ctx, id, func() (string, error) { return imageID(l.ioctx) })
 		}
+		if err := faults.Hit("rbdruntime.fence.recorded"); err != nil {
+			return err
+		}
 		if !req.GetHostExclusionRequired() {
 			return nil
 		}
@@ -122,7 +134,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 }
 
 // cutOff cuts the attachments in set off (fence), verifies every entry of b, and
-// marks their credentials revoked in rec, which the caller saves.
+// records in rec, which the caller saves, that they are cut off.
 func (r *Runtime) cutOff(b *fenceBatch, l *locked, rec *record, set map[string]bool) ([]string, error) {
 	blocked, err := r.fence(b, l.ioctx, rec, set)
 	if err != nil {
@@ -133,7 +145,7 @@ func (r *Runtime) cutOff(b *fenceBatch, l *locked, rec *record, set map[string]b
 	}
 	for att := range set {
 		if a := rec.Attachments[att]; a != nil {
-			a.revoked()
+			a.cutOff()
 		}
 	}
 	return blocked, nil
@@ -180,6 +192,7 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenc
 		for _, addr := range addrs {
 			done[bareAddr(addr)] = true
 		}
+		a.Clients = mergeAddrs(a.Clients, addrs)
 		for _, addr := range a.Clients {
 			if done[addr] {
 				continue
@@ -260,6 +273,10 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenc
 	for _, c := range cut {
 		if err := block(c.addr, c.holder, c.what+": "+c.why); err != nil {
 			return nil, err
+		}
+		if att, ok := strings.CutPrefix(c.holder, attachmentHolder("")); ok {
+			a := rec.Attachments[att]
+			a.Clients = mergeAddrs(a.Clients, []string{c.addr})
 		}
 		if c.cookie == "" {
 			continue
@@ -397,13 +414,5 @@ func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.Unfenc
 	return &volumeruntimev1alpha1.UnfenceResponse{}, nil
 }
 
-// bareAddr strips an address's messenger type (a lock owner's address is
-// "v1:ip:port/nonce", a watcher's "ip:port/nonce").
-func bareAddr(addr string) string {
-	for _, p := range []string{"v1:", "v2:", "any:"} {
-		if a, ok := strings.CutPrefix(addr, p); ok {
-			return a
-		}
-	}
-	return addr
-}
+// bareAddr strips an address's messenger type (rbdconn.BareAddr).
+func bareAddr(addr string) string { return rbdconn.BareAddr(addr) }

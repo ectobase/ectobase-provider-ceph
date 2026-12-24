@@ -149,9 +149,8 @@ var errRelease = errors.New("refusing the release")
 // Evidence, without a note, an evidence that does not fit an obligation
 // (unmapped is an attachment's), and an attachment's obligation while its
 // user exists: its credentials are not revoked. Nothing else releases an
-// obligation: not Unfence, an Unpublish, a DeleteVolume, nor time; but an
-// Unpublish with core's holder_released releases its attachment's writer
-// handoff obligations (releaseHolder).
+// obligation, not Unfence, a DeleteVolume, nor time, but the word of the
+// client's host (releaseClients).
 func (r *Runtime) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceReleased, error) {
 	var out FenceReleased
 	if !slices.Contains(Evidences, rel.Evidence) {
@@ -210,27 +209,7 @@ func (r *Runtime) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceRele
 			}
 		}
 		out.Obligations = slices.Sorted(maps.Keys(found))
-		for _, key := range slices.Sorted(maps.Keys(tx.o.Entries)) {
-			e := tx.o.Entries[key]
-			n := len(e.Refs)
-			for id := range named {
-				delete(e.Refs, id)
-			}
-			switch {
-			case len(e.Refs) == n:
-			case len(e.Refs) == 0:
-				drop = append(drop, key)
-			default:
-				out.Kept = append(out.Kept, key)
-			}
-		}
-		tx.o.Released = append(tx.o.Released, releaseRecord{At: time.Now().UTC(), Obligations: out.Obligations, AsOf: rel.AsOf, Evidence: rel.Evidence, Note: rel.Note, Removed: drop})
-		if len(tx.o.Released) > releaseHistory {
-			tx.o.Released = tx.o.Released[len(tx.o.Released)-releaseHistory:]
-		}
-		// The entries without an obligation are saved first: a crash
-		// before they are removed leaves them to the auditor, never an
-		// entry whose obligation stands unlisted.
+		drop, out.Kept = tx.o.release(releaseRecord{At: time.Now().UTC(), Obligations: out.Obligations, AsOf: rel.AsOf, Evidence: rel.Evidence, Note: rel.Note})
 		return tx.save()
 	})
 	if err == nil {
@@ -243,6 +222,34 @@ func (r *Runtime) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceRele
 	}
 	r.log.Warn("released fence obligations on an operator's evidence", "obligations", out.Obligations, "asOf", rel.AsOf, "evidence", rel.Evidence, "note", rel.Note, "removed", out.Removed, "kept", out.Kept)
 	return out, nil
+}
+
+// release takes the obligations rel names off their entries and records it. It
+// returns the entries that no obligation needs any more, and those that stay
+// for another. The caller saves the record, and then removes the former
+// (finishRelease): a crash in between leaves them to the auditor, never an
+// entry whose obligation stands unlisted.
+func (o *obligations) release(rel releaseRecord) (drop, kept []string) {
+	for _, key := range slices.Sorted(maps.Keys(o.Entries)) {
+		e := o.Entries[key]
+		n := len(e.Refs)
+		for _, id := range rel.Obligations {
+			delete(e.Refs, id)
+		}
+		switch {
+		case len(e.Refs) == n:
+		case len(e.Refs) == 0:
+			drop = append(drop, key)
+		default:
+			kept = append(kept, key)
+		}
+	}
+	rel.Removed = drop
+	o.Released = append(o.Released, rel)
+	if len(o.Released) > releaseHistory {
+		o.Released = o.Released[len(o.Released)-releaseHistory:]
+	}
+	return drop, kept
 }
 
 // releasable checks that evidence fits the obligation ref.
@@ -265,9 +272,8 @@ func (r *Runtime) releasable(ref *fenceRef, evidence Evidence) error {
 
 // credentialExists reports whether the credential that an obligation of
 // attachment att of volume, for reason, was made for may still exist: the
-// attachment has a cephx user. One for a credential that was replaced
-// (exclude) concerns no later one: the attachment's user since is
-// another. A volume without a record has no user left (DeleteVolume).
+// attachment has a cephx user. One for a credential that an incident revoked
+// (exclude) concerns no later one: the attachment's user since is another. A volume without a record has no user left (DeleteVolume).
 func (r *Runtime) credentialExists(volume, att, reason string) (bool, error) {
 	ns, oid := recordRef(volume)
 	sys, err := r.cluster.ioctx(ns)
@@ -280,7 +286,7 @@ func (r *Runtime) credentialExists(volume, att, reason string) (bool, error) {
 		return false, err
 	}
 	a := rec.Attachments[att]
-	if (reason == reasonRebind || reason == reasonIncident) && a.Binding != nil && a.Binding.State != bindingRevoking {
+	if reason == reasonIncident && a.Binding != nil && a.Binding.State != bindingRevoking {
 		return false, nil
 	}
 	exists, on, err := r.cluster.userOn(a.entity(att), volume)
@@ -463,88 +469,4 @@ func (a *Admin) ResolveVolumeIntegrity(ctx context.Context, res VolumeResolve) (
 // VolumeRestrictions: see Runtime.VolumeRestrictions.
 func (a *Admin) VolumeRestrictions(ctx context.Context) ([]VolumeRestriction, error) {
 	return a.r.VolumeRestrictions(ctx)
-}
-
-// EvidenceHolderReleased is not an operator's: core's Unpublish of the
-// attachment carried holder_released. The cell that held it confirmed its
-// teardown: its host deleted the machine, its VolumePlugin answered
-// Unstage (which retires the staging: error table, unmap), and the cell
-// let the grant go only after that. Core never sets it when it let the
-// grant go in the cell's place (a lost host or cell, a Fence).
-const EvidenceHolderReleased Evidence = "holder-released"
-
-// releaseHolder releases, on core's holder_released (live-migration plan
-// LM5), the obligations a writer handoff left for the attachment att of
-// volume, as an old writer of a migration's source (handOff): those of
-// this pool's volume, holder attachment/<att>, reason WriterHandoff, and
-// no other: a Fence's obligations, whatever its reason, and an
-// Unpublish's own, stay for an operator's evidence. It is atomic (one
-// record transaction) and idempotent (a repeat finds none). The
-// attachment's user must be gone (its credentials revoked, as Unpublish
-// did before): while it exists, nothing is released (logged; an operator
-// releases them). It returns what it released; the release is recorded in
-// the record's release history with EvidenceHolderReleased.
-func (r *Runtime) releaseHolder(ctx context.Context, volume, att string) (FenceReleased, error) {
-	var out FenceReleased
-	holder := attachmentHolder(att)
-	ok, err := r.credentialExists(volume, att, handoffReason)
-	if err != nil {
-		return out, err
-	}
-	if ok {
-		r.log.Warn("not releasing a writer handoff's fence obligations on holder_released: the attachment's user exists, its credentials are not revoked",
-			"volume", volume, "attachment", att)
-		return out, nil
-	}
-	var drop []string
-	err = r.store.withObligations(ctx, func(tx *obligationTx) error {
-		named := map[string]bool{}
-		for _, e := range tx.o.Entries {
-			for id, ref := range e.Refs {
-				if ref.Pool == r.cfg.Pool && ref.Volume == volume && ref.Holder == holder && ref.Reason == handoffReason {
-					named[id] = true
-				}
-			}
-		}
-		if len(named) == 0 {
-			return nil
-		}
-		out.Obligations = slices.Sorted(maps.Keys(named))
-		for _, key := range slices.Sorted(maps.Keys(tx.o.Entries)) {
-			e := tx.o.Entries[key]
-			n := len(e.Refs)
-			for id := range named {
-				delete(e.Refs, id)
-			}
-			switch {
-			case len(e.Refs) == n:
-			case len(e.Refs) == 0:
-				drop = append(drop, key)
-			default:
-				out.Kept = append(out.Kept, key)
-			}
-		}
-		tx.o.Released = append(tx.o.Released, releaseRecord{At: time.Now().UTC(), Obligations: out.Obligations, AsOf: tx.o.Seq,
-			Evidence: EvidenceHolderReleased, Note: fmt.Sprintf("holder-released by core: the Unpublish of attachment %s of volume %s", att, volume), Removed: drop})
-		if len(tx.o.Released) > releaseHistory {
-			tx.o.Released = tx.o.Released[len(tx.o.Released)-releaseHistory:]
-		}
-		// As ReleaseFence: the entries without an obligation are saved
-		// first, so a crash before their removal leaves them to the
-		// auditor, never an owed entry unlisted.
-		return tx.save()
-	})
-	if err == nil {
-		var kept []string
-		out.Removed, kept, err = r.finishRelease(drop)
-		out.Kept = append(out.Kept, kept...)
-	}
-	if err != nil {
-		return FenceReleased{}, err
-	}
-	if len(out.Obligations) > 0 {
-		r.log.Info("released a writer handoff's fence obligations: holder-released by core", "volume", volume, "attachment", att,
-			"obligations", out.Obligations, "removed", out.Removed, "kept", out.Kept)
-	}
-	return out, nil
 }

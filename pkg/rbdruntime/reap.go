@@ -93,7 +93,7 @@ func (rp *reaper) stop() {
 }
 
 // reapAll is one round: every volume with a record, its snapshots removed
-// and its image checked against the record (checkImage). It takes no
+// and its image checked against the record (checkImage). For that it takes no
 // record lock: it changes only the image's header, which a concurrent
 // purge or import removes or recreates at worst.
 func (r *Runtime) reapAll(ctx context.Context) {
@@ -118,7 +118,17 @@ func (r *Runtime) reapAll(ctx context.Context) {
 			return
 		}
 		rec, _, err := readRecord(sys.IOContext, recordPrefix+id)
-		if err != nil || rec == nil || rec.Phase != phaseReady {
+		if err != nil || rec == nil {
+			continue
+		}
+		if rec.usersLeft() {
+			// What tidyLater did not finish.
+			if err := r.tidyVolume(ctx, id); err != nil {
+				r.recoverFrom(err)
+				r.log.Warn("deleting the users of released attachments", "volume", id, "error", err)
+			}
+		}
+		if rec.Phase != phaseReady {
 			continue
 		}
 		if ok, err := r.cluster.namespaceExists(id); err != nil || !ok {

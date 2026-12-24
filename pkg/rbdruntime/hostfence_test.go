@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
@@ -430,14 +431,7 @@ func TestFenceCutsOffALostHostsZombie(t *testing.T) {
 			t.Logf("the zombie's write: %v", err)
 		}
 	})
-	t.Run("a zombie that a repeated AuthorizeHost saw is cut off by a newer binding", func(t *testing.T) {
-		t.Parallel()
-		if err := zombie(t, preload, "127.0.0.5", zombieRebound); err == nil {
-			t.Fatal("the zombie of the earlier binding wrote after the newer one was authorized")
-		} else {
-			t.Logf("the zombie's write: %v", err)
-		}
-	})
+
 	t.Run("with host_addresses the zombie is cut off", func(t *testing.T) {
 		t.Parallel()
 		if err := zombie(t, preload, "127.0.0.2", zombieHostFenced); err == nil {
@@ -459,9 +453,6 @@ const (
 	// zombieSeen: a Fence without them, but AuthorizeHost was repeated
 	// while the zombie was connected, as core does at every resync.
 	zombieSeen
-	// zombieRebound: likewise, and no Fence: the attachment is bound to
-	// another host.
-	zombieRebound
 )
 
 // zombie runs the scenario with the zombie on ip, and returns nil if its
@@ -509,7 +500,7 @@ func zombie(t *testing.T, preload, ip string, recovery zombieRecovery) error {
 		t.Fatalf("the zombie's monitor session is not from %s: %v", ip, ss)
 	}
 
-	if recovery == zombieSeen || recovery == zombieRebound {
+	if recovery == zombieSeen {
 		rt.sessionCache.forget()
 		if again, err := rt.AuthorizeHost(t.Context(), bound); err != nil || string(again.GetCredential()) != key {
 			t.Fatalf("a repeated AuthorizeHost beside the running client: %v, want the same credential", err)
@@ -542,27 +533,21 @@ func zombie(t *testing.T, preload, ip string, recovery zombieRecovery) error {
 		time.Sleep(time.Second)
 	}
 
-	// The recovery.
-	var nkey string
-	if recovery == zombieRebound {
-		next := proto.CloneOf(bound)
-		next.Host, next.Addresses, next.BindingRevision = &corev1alpha1.HostIncarnation{Name: "host-b", Uid: "host-b-uid"}, []string{testHostAddr}, 2
-		auth, err := rt.AuthorizeHost(t.Context(), next)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nkey = string(auth.GetCredential())
-	} else {
-		req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}
-		if recovery == zombieHostFenced {
-			req.HostAddresses = []string{ip}
-			removeRangesLater(t, ip+"/32")
-		}
-		if _, err := rt.Fence(t.Context(), req); err != nil {
-			t.Fatal(err)
-		}
-		_, nkey = publishKey(t, rt, id, 2)
+	// The recovery: a newer binding or attachment gets nothing without the word
+	// of the frozen host.
+	next := proto.CloneOf(bound)
+	next.Host, next.Addresses, next.BindingRevision = &corev1alpha1.HostIncarnation{Name: "host-b", Uid: "host-b-uid"}, []string{testHostAddr}, 2
+	_, err = rt.AuthorizeHost(t.Context(), next)
+	expectReason(t, err, eristatus.ReasonReleaseRequired, "a newer binding beside a frozen host")
+	req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}
+	if recovery == zombieHostFenced {
+		req.HostAddresses = []string{ip}
+		removeRangesLater(t, ip+"/32")
 	}
+	if _, err := rt.Fence(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	_, nkey := publishKey(t, rt, id, 2)
 	img, err := openAs(t, nkey, id)
 	if err != nil {
 		t.Fatal(err)

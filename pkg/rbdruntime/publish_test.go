@@ -91,11 +91,6 @@ func publish(t testing.TB, rt *Runtime, req *volumeruntimev1alpha1.PublishReques
 	return publishBound(rt, req)
 }
 
-func unpublish(rt *Runtime, att, id string) error {
-	_, err := rt.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: id})
-	return err
-}
-
 // openAs opens volume id's image read-write with credential.
 func openAs(t testing.TB, credential, id string) (*rbd.Image, error) {
 	t.Helper()
@@ -214,13 +209,17 @@ func TestPromote(t *testing.T) {
 		_, err := rt.Promote(t.Context(), promoteReq(att, id, epoch))
 		return err
 	}
+	expectReason(t, promote(b, 2), eristatus.ReasonReleaseRequired, "Promote beside the source")
+	if err := unpublish(rt, a, id); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
 		if err := promote(b, 2); err != nil {
 			t.Fatalf("Promote (idempotent): %v", err)
 		}
 	}
 	_, err := rt.Publish(t.Context(), publishReq(a, id, 1, active))
-	expectReason(t, err, eristatus.ReasonStaleEpoch, "the superseded holder's re-Publish")
+	expectReason(t, err, eristatus.ReasonStaleEpoch, "the released source's re-Publish")
 	expectReason(t, promote(b, 3), eristatus.ReasonConflict, "Promote at another epoch than published")
 	expectCode(t, promote(newAttachmentID(), 2), codes.NotFound, "Promote of an unknown attachment")
 }

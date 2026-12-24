@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 )
 
 // New access and fence integrity. A Fence keeps a fenced client cut off
@@ -59,8 +61,7 @@ var errAccessRefused = errors.New("new access refused")
 type access struct {
 	// verb names the call.
 	verb, volume string
-	// networks are the addresses it is given to; none for a Promote, whose
-	// attachment has its credential.
+	// networks are the addresses it is given to.
 	networks []string
 	// grant gives it; undo takes it back when it is refused after all.
 	grant func() error
@@ -81,6 +82,9 @@ func (r *Runtime) grantUnderFenceIntegrity(ctx context.Context, a access) error 
 	if err := a.grant(); err != nil {
 		return err
 	}
+	if err := faults.Hit("rbdruntime.grant.given"); err != nil {
+		return err
+	}
 	if err := r.checkAdmission(a.verb, a.volume, a.networks); err != nil {
 		a.undo()
 		return err
@@ -89,9 +93,8 @@ func (r *Runtime) grantUnderFenceIntegrity(ctx context.Context, a access) error 
 }
 
 // checkFenceIntegrity checks that new access to volume could be granted now:
-// before a grant, and before a verb that takes irreversible steps first (a
-// Promote's writer handoff cuts the source off), so that one refused for fence
-// integrity cuts nothing off.
+// before a grant, and before a Promote answers that the source must end first,
+// so that nobody ends it for a Promote that would be refused.
 func (r *Runtime) checkFenceIntegrity(ctx context.Context, verb, volume string) error {
 	err := r.verifyIntegrity(ctx, verb, volume)
 	if errors.Is(err, errRecordLost) {
@@ -203,14 +206,31 @@ func (r *Runtime) checkAdmission(verb, volume string, networks []string) error {
 	if err != nil {
 		return err
 	}
-	if key := o.fencedHost(networks); key != "" {
-		return refuse(eristatus.ReasonHostNotAuthorized, "a host-wide fence stands on the host (%s): an operator releases it on evidence (fence release)", key)
+	if err := o.checkHostFence(networks); err != nil {
+		return err
 	}
 	if fi := integrityOf(o, r.cfg.Pool); !fi.Healthy {
 		return fmt.Errorf("%w: %s of volume %s: FenceIntegrityHealthy=False (%s): %s", errAccessRefused, verb, volume, fi.Reason, fi.Message)
 	}
 	if err := volumeAdmissible(o, r.cfg.Pool, volume); err != nil {
 		return fmt.Errorf("%s of volume %s: %w", verb, volume, err)
+	}
+	return nil
+}
+
+// checkHostFence refuses with HOST_NOT_AUTHORIZED while a host-wide fence stands
+// on one of networks.
+func (r *Runtime) checkHostFence(networks []string) error {
+	o, err := r.readFenceRecord()
+	if err != nil {
+		return err
+	}
+	return o.checkHostFence(networks)
+}
+
+func (o *obligations) checkHostFence(networks []string) error {
+	if key := o.fencedHost(networks); key != "" {
+		return refuse(eristatus.ReasonHostNotAuthorized, "a host-wide fence stands on the host (%s): an operator releases it on evidence (fence release)", key)
 	}
 	return nil
 }

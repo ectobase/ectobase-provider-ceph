@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -32,6 +34,7 @@ import (
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 	storageac "github.com/ectobase/ectobase/client-go/applyconfigurations/storage/v1alpha1"
+	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/centraltest"
@@ -393,6 +396,16 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	lease := &coordinationv1.Lease{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.DefaultProviderLeaseNamespace, Name: runtimev1alpha1.VolumeProviderLeaseName(pool)}, lease); err != nil {
 		t.Fatalf("the provider Lease: %v", err)
+	}
+	// The host has a credential, and nobody carries its statement here: a Fence
+	// ends the attachment.
+	conn, err := grpc.NewClient("unix://"+filepath.Join(dir, "rt.sock"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := volumeruntimev1alpha1.NewVolumeRuntimeClient(conn).Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: string(vol.UID), UpToEpoch: 1, Reason: "Manual"}); err != nil {
+		t.Fatal(err)
 	}
 	if err := c.Delete(ctx, va); err != nil {
 		t.Fatal(err)

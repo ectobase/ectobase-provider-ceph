@@ -7,9 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
-	"slices"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -79,42 +77,6 @@ func (r *Runtime) Delegate(ctx context.Context, req *volumeruntimev1alpha1.Deleg
 	}
 	r.log.Info("delegated", "volume", id, "cell", d.GetCellUid(), "assignment", d.GetAssignmentUid(), "baseEpoch", d.GetBaseEpoch(), "upToEpoch", d.GetUpToEpoch())
 	return &volumeruntimev1alpha1.DelegateResponse{}, nil
-}
-
-// reasonDelegationEnded is the reason of the fence obligations that the
-// release of a base grant leaves.
-const reasonDelegationEnded = "DelegationEnded"
-
-// endDelegation cuts off every holder up to the epoch that rc, the release of
-// a base grant, fenced, as a Fence up to it does, and saves the record.
-// released are the attachments given up. No obligation of an earlier holder
-// goes with it.
-func (r *Runtime) endDelegation(ctx context.Context, l *locked, rec *record, rc *subject.Record, id string, released []string) error {
-	upTo := rc.State().FencedUpTo
-	set := holdersUpTo(rec.Tracker, upTo)
-	for _, att := range released {
-		set[att] = true
-	}
-	blocked, err := r.cutOff(r.newFenceBatch(ctx, rec, id, reasonDelegationEnded, upTo), l, rec, set)
-	if err != nil {
-		return err
-	}
-	for _, att := range released {
-		if a := rec.Attachments[att]; a != nil {
-			a.Released = true
-		}
-	}
-	if !rec.setSubject(rc) {
-		return nil
-	}
-	if err := l.save(rec); err != nil {
-		return err
-	}
-	if rec.Phase == phaseReady {
-		r.reapImage(ctx, id, func() (string, error) { return imageID(l.ioctx) })
-	}
-	r.log.Info("the delegation ended", "volume", id, "fencedUpTo", upTo, "holders", slices.Sorted(maps.Keys(set)), "blocklisted", blocked)
-	return nil
 }
 
 // holdersUpTo are the holders in st at an epoch up to upTo.

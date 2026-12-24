@@ -5,6 +5,10 @@ package rbdruntime
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/ectobase/ectobase/eri/capability"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -23,7 +27,7 @@ func (r *Runtime) identity() *identity.Server {
 		identity.CapabilityVolumeSources: identity.SourceOCIDisk,
 	}
 	if r.writerHandoff {
-		// Experimental (Config.ExperimentalWriterHandoff; handoff.go).
+		// Experimental (Config.ExperimentalWriterHandoff).
 		caps[capability.VolumeWriterHandoff] = "true"
 	}
 	if r.cfg.EnableDelegation {
@@ -45,4 +49,40 @@ func (r *Runtime) identity() *identity.Server {
 			return err
 		},
 	}
+}
+
+// QualifiedCephReleases are the Ceph releases ("major.minor") live migration was
+// qualified on (Config.ExperimentalWriterHandoff).
+var QualifiedCephReleases = []string{"20.2"}
+
+// writerHandoffQualified reports whether every daemon of the cluster runs
+// a qualified release (QualifiedCephReleases), and the versions it found.
+func (c *cluster) writerHandoffQualified() (bool, []string, error) {
+	out, err := c.mon(map[string]any{"prefix": "versions", "format": "json"})
+	if err != nil {
+		return false, nil, err
+	}
+	var v struct {
+		Overall map[string]int `json:"overall"`
+	}
+	if err := json.Unmarshal(out, &v); err != nil {
+		return false, nil, fmt.Errorf("decoding the cluster's versions: %w", err)
+	}
+	ok := len(v.Overall) > 0
+	var seen []string
+	for ver := range v.Overall {
+		// "ceph version 20.2.4 (<sha>) tentacle (stable)"
+		seen = append(seen, ver)
+		f := strings.Fields(ver)
+		if len(f) < 3 {
+			ok = false
+			continue
+		}
+		parts := strings.SplitN(f[2], ".", 3)
+		if len(parts) < 2 || !slices.Contains(QualifiedCephReleases, parts[0]+"."+parts[1]) {
+			ok = false
+		}
+	}
+	slices.Sort(seen)
+	return ok, seen, nil
 }

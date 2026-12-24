@@ -608,33 +608,6 @@ func TestFenceFailsWhenTheEntryWouldExpire(t *testing.T) {
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence whose entry expires")
 }
 
-// TestUnpublishOfAConnectedClientIsAnObligation: an Unpublish whose user
-// still has a session (a client not unmapped) fences it until 2106; one
-// without leaves no obligation.
-func TestUnpublishOfAConnectedClientIsAnObligation(t *testing.T) {
-	rt := newRuntime(t)
-	id := newReadyVolume(t, rt)
-	releaseLater(t, rt, id)
-	att, key := publishKey(t, rt, id, 1)
-	addr := openClient(t, rt, key, id)
-	if err := unpublish(rt, att, id); err != nil {
-		t.Fatal(err)
-	}
-	if obs := obligationsOf(t, rt, id); len(obs) != 1 || obs[0].Holder != attachmentHolder(att) || obs[0].Reason != "Unpublish" {
-		t.Fatalf("obligations %+v, want the connected attachment's", obs)
-	}
-	if until := listedUntil(t)[bareAddr(addr)]; until.Unix() != cephLatest.Unix() {
-		t.Fatalf("%s is listed until %v, want %v", addr, until, cephLatest)
-	}
-	other, _ := publishKey(t, rt, id, 2)
-	if err := unpublish(rt, other, id); err != nil {
-		t.Fatal(err)
-	}
-	if obs := obligationsOf(t, rt, id); len(obs) != 1 {
-		t.Fatalf("an Unpublish without a session left an obligation: %+v", obs)
-	}
-}
-
 // TestManualFenceSparesTheHostsOtherVolumes: a Manual Fence cuts off the
 // fenced holder's client only: another volume's client on the same host
 // (here: this process) still writes.

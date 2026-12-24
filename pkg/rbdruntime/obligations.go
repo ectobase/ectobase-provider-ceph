@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 // Fence obligations. A kernel client (krbd) has no blocklist latch: once
@@ -225,23 +227,8 @@ func entryKey(isRange bool, s string) (string, error) {
 	return "addr " + a, nil
 }
 
-// canonAddr parses a client address, [type:]ip:port/nonce, into
-// ip:port/nonce ([ip]:port/nonce for IPv6).
-func canonAddr(s string) (string, error) {
-	hp, nonce, ok := strings.Cut(bareAddr(s), "/")
-	if !ok {
-		return "", fmt.Errorf("blocklist address %q has no nonce", s)
-	}
-	ap, err := netip.ParseAddrPort(hp)
-	if err != nil {
-		return "", fmt.Errorf("blocklist address %q: %w", s, err)
-	}
-	n, err := strconv.ParseUint(nonce, 10, 32)
-	if err != nil {
-		return "", fmt.Errorf("blocklist address %q: nonce: %w", s, err)
-	}
-	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()).String() + "/" + strconv.FormatUint(n, 10), nil
-}
+// canonAddr is the canonical form of a client address (rbdconn.ClientName).
+func canonAddr(s string) (string, error) { return rbdconn.ClientName(s) }
 
 // parseRange parses a range as the provider adds it (ip/bits) or as Ceph
 // lists it (ip:0/bits, [ip]:0/bits).

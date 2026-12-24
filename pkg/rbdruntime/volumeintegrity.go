@@ -196,8 +196,14 @@ func (r *Runtime) enumerate(tx *obligationTx) error {
 	return tx.save()
 }
 
-// volumeIDs lists the volumes of the provider's pool: those with a record.
+// volumeIDs lists the volumes of the provider's pool: those with a record and
+// a namespace. A record alone is of one that was never created (phaseUnborn), or
+// that an Unpublish named after it was deleted.
 func (r *Runtime) volumeIDs() ([]string, error) {
+	created, err := r.cluster.namespaces()
+	if err != nil {
+		return nil, err
+	}
 	sys, err := r.cluster.ioctx(systemNamespace)
 	if err != nil {
 		return nil, err
@@ -205,7 +211,7 @@ func (r *Runtime) volumeIDs() ([]string, error) {
 	defer sys.Destroy()
 	ids := []string{}
 	err = sys.ListObjects(func(oid string) {
-		if id, ok := strings.CutPrefix(oid, recordPrefix); ok {
+		if id, ok := strings.CutPrefix(oid, recordPrefix); ok && slices.Contains(created, id) {
 			ids = append(ids, id)
 		}
 	})
