@@ -73,8 +73,15 @@ func TestHandoverTimes(t *testing.T) {
 func report(t *testing.T, steps []string, times map[string][]time.Duration) {
 	t.Helper()
 	for _, s := range steps {
-		ds := slices.Sorted(slices.Values(times[s]))
-		t.Logf("TIME %-24s median %8.1f ms  p95 %8.1f ms  max %8.1f ms  (%d)", s, ms(ds[len(ds)/2]), ms(ds[len(ds)*95/100]), ms(ds[len(ds)-1]), len(ds))
+		all := times[s]
+		// The halves show whether the machine drifted.
+		for n, ds := range [][]time.Duration{all, all[:len(all)/2], all[len(all)/2:]} {
+			if len(ds) == 0 {
+				continue
+			}
+			ds = slices.Sorted(slices.Values(ds))
+			t.Logf("TIME %-24s %-8s median %8.1f ms  p95 %8.1f ms  max %8.1f ms  (%d)", s, []string{"", "1st half", "2nd half"}[n], ms(ds[len(ds)/2]), ms(ds[len(ds)*95/100]), ms(ds[len(ds)-1]), len(ds))
+		}
 	}
 }
 

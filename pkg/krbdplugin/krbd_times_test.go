@@ -153,8 +153,15 @@ func TestKrbdStepTimes(t *testing.T) {
 		}
 	}
 	for _, name := range s.names {
-		ds := slices.Sorted(slices.Values(s.took[name]))
-		at := func(p int) float64 { return float64(ds[(len(ds)-1)*p/100].Microseconds()) / 1000 }
-		t.Logf("TIME %-45s median %7.1f ms  p95 %7.1f ms  max %7.1f ms  (%d)", name, at(50), at(95), at(100), len(ds))
+		all := s.took[name]
+		// The halves show whether the machine drifted.
+		for n, ds := range [][]time.Duration{all, all[:len(all)/2], all[len(all)/2:]} {
+			if len(ds) == 0 {
+				continue
+			}
+			ds = slices.Sorted(slices.Values(ds))
+			at := func(p int) float64 { return float64(ds[(len(ds)-1)*p/100].Microseconds()) / 1000 }
+			t.Logf("TIME %-45s %-8s median %7.1f ms  p95 %7.1f ms  max %7.1f ms  (%d)", name, []string{"", "1st half", "2nd half"}[n], at(50), at(95), at(100), len(ds))
+		}
 	}
 }
