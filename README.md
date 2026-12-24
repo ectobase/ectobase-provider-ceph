@@ -7,7 +7,7 @@ Ceph RBD storage for [ectobase](../ectobase):
   (raw or qcow2, optionally gzip or zstd), expands, deletes, publishes a cephx
   user per attachment and host binding, promotes and fences.
 - **`pkg/krbdplugin`**, an ERI **VolumePlugin**: stages a published volume on a host
-  as a kernel RBD (krbd) block device, `/dev/rbd<N>`, mapped as the
+  as a kernel RBD (krbd) block device under a device-mapper device, mapped as the
   attachment's own cephx user, for cloud-hypervisor (`block_path`).
 - **`cmd/ectobase-ceph-volumeprovider`**: core's volumeprovider with the
   rbdruntime in-process. **`cmd/ectobase-ceph-volumeplugin`**: the host agent;
@@ -40,8 +40,8 @@ client keeps it, so a compromised host has it. So there is no key until the
 attachment's cell bound it to a host: `Publish` prepares the attachment and
 gives no access, and `AuthorizeHost` issues the credential (the user's name
 and key) for exactly that host incarnation and binding. A newer binding gets
-another user, and only once the earlier one is deleted and its clients are
-cut off; an incident revokes every credential nobody uses yet
+another user, and only once the earlier host let go of the volume and said so,
+signed; an incident revokes every credential nobody uses yet
 ([docs/operations.md](docs/operations.md), *Host bindings*). The key is
 scoped to one image, and to the host's storage addresses:
 
@@ -64,9 +64,9 @@ watches its image; it cannot create images, raw objects of other names,
 reach the record, another volume, or any monitor command that changes the
 cluster (no `osd blocklist`: `profile rbd` would let it blocklist any
 address, `IP:0/0` too). Every read-write mapping is exclusive: a second
-one fails until the first is unmapped or fenced, and a live migration
-moves the writer authority at its Promote (the writer handoff; see
-docs/operations.md); a client that finds a dead owner's lock cannot
+one fails until the first is unmapped or fenced, and a live migration's target
+gets write access at its Promote, after the source let go (docs/operations.md,
+*Live migration*); a client that finds a dead owner's lock cannot
 blocklist it (its map fails until the provider's Fence blocklists the
 owner and breaks the lock).
 
@@ -105,10 +105,15 @@ snapshot, a second each). A call purges for at most `--purge-budget`
 next call goes on. A `DELETING` volume can be neither published nor
 created again until the delete succeeded.
 
-**Fence, Unpublish and a newer binding revoke a key**: they blocklist the address of every
-monitor session of the user, delete the user, and blocklist any session
-opened in between (deleting a user ends no session: a client keeps its
-connections and the service tickets it holds, which carry its caps). The
+**A holder ends by its host's word or by a Fence.** Deleting a user ends no
+session: a client keeps its connections and the service tickets it holds, which
+carry its caps. So Unpublish and a newer binding need the statement of the host's
+volume plugin, signed with a certificate of the cell's CA, that it let go of the
+volume; then they delete the user, and blocklist nobody
+([docs/operations.md](docs/operations.md), *How a holder ends*). **Fence** needs
+nobody's word: it blocklists the address of every
+monitor session of the user, deletes the user, and blocklists any session
+opened in between. The
 sessions are those of the monitors in quorum: a monitor down fails no
 revocation (a monitor still counted in quorum that does not answer is asked
 again until it answers or leaves the quorum, for at most a minute). Fence
@@ -148,15 +153,16 @@ daemon's) for every reason, or fence at the network.
 **Fence entries last until 2106.** A krbd client has no blocklist latch:
 once its entry expires or is removed, a fenced krbd client writes again,
 even after its user was deleted and while another client holds the image's
-lock. So every entry Fence adds (and Unpublish or DeleteVolume, for a
-client still connected) is a fence obligation with an immutable id,
+lock. So every entry Fence adds is a fence obligation with an immutable id,
 recorded before it is added in the Ceph cluster's one fence record (shared
 by every VolumePool's provider on the cluster, as the blocklist is), added
 until 2106-02-07T06:28:15Z (the latest expiry Ceph represents) and checked
 listed so before Fence answers; a Fence that cannot do so fails. The
 provider never removes an entry an obligation needs, not even to lengthen
-a shorter one (that would unfence its client for an OSD map epoch). Only an
-operator removes one, by releasing its obligations by id on evidence that
+a shorter one (that would unfence its client for an OSD map epoch). An obligation
+ends when the client's host says, signed, that the client is gone and Ceph has
+answered all it had sent, or when an
+operator releases it by id on evidence that
 the client can no longer write (the device unmapped, the host rebooted or
 fenced physically): `ectobase-ceph-volumeprovider fence release`, refused
 when the entry gained a newer obligation since the operator listed it.
@@ -266,7 +272,7 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   downloads, manifests never answered, redirects.
 - `pkg/rbdruntime/security_test.go` attacks the provider with a tenant's
   attachment key: the record, other images and objects, the blocklist, a
-  writer without a watch after Fence and Unpublish.
+  writer without a watch after a Fence.
 - `pkg/rbdruntime/hostfence_test.go` runs the lost host's zombie: a
   qemu-io that read its volume, then froze (SIGSTOP) until its monitor
   session (`mon_session_timeout`, lowered to 20 s for the test) and its
@@ -299,8 +305,8 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   (`TestConformance`; krbdplugin's also on a fake kernel,
   `TestConformanceFake`, in `make test`); `test/endtoend` imports a
   qcow2+zstd disk, publishes, stages and reads it through krbd, and runs the
-  writer handoff of a live migration across simulated hosts (A→B→C→A with
-  a writing guest, crashes of the provider and of the agent mid-handoff,
+  storage side of a live migration across simulated hosts (A→B→C→A with
+  a writing guest, crashes of the provider and of the agent in the middle,
   an abort, the target dying after it), and an incident between a host's
   binding and its Stage, which leaves the host no backend access, under
   `make test-vm`.
@@ -327,8 +333,7 @@ provider's cephx caps, host requirements, Fencing and egress.
 
 - No encryption, no QoS (QoS design: spec §7, client-side librbd
   `rbd_qos_*` settings), no snapshots or clones, no image cache across volumes.
-- Delegation to cells is off (`--enable-delegation`): when an attachment that
-  was released or fenced counts as retired is not settled yet.
+- Delegation to cells is off (`--enable-delegation`).
 - The VolumePlugin needs root and the `rbd` module: krbd, unlike the earlier
   qemu-storage-daemon node, cannot run unprivileged.
 - A mapping that meets a dead owner's lock fails until the provider's
@@ -336,9 +341,10 @@ provider's cephx caps, host requirements, Fencing and egress.
 - A volume mapped read-write does not grow: ExpandVolume is `CONFLICT`
   until it is unstaged (its exclusive owner keeps the lock, and Ceph grows
   an image only under it).
-- The writer handoff of a live migration is experimental
-  (`--experimental-volume-writer-handoff`): qualified by a reduced run
-  only (docs/operations.md, *Live migration: the writer handoff*).
+- Live migration is experimental (`--experimental-volume-writer-handoff`): see
+  what was tested in docs/operations.md, *Live migration*.
+- A host that rebooted, or whose fenced client lost its connection to Ceph, cannot
+  say that its volumes are flushed: they need a Fence, and an operator releases it.
 - Live migration of a staged volume needs a hypervisor that drains
   in-flight requests before the switchover (cloud-hypervisor's virtio-blk
   does); the earlier qemu-storage-daemon vhost-user-blk node lost them.
@@ -378,8 +384,8 @@ provider's cephx caps, host requirements, Fencing and egress.
 - Nothing is migrated from an earlier layout (the record moved out of the
   volume's namespace): nothing was deployed.
 - Record updates are serialized per volume by its `cls_lock`.
-- The volume plugin's tombstones and active epochs reset on a host reboot
-  (its state is on `/run`); until then they are never pruned.
+- The volume plugin keeps a few hundred bytes for every attachment ever staged on
+  its host, and never prunes them.
 - Without `--device-group` the hypervisor must run as root (the staged
   devices are root's, mode 0600).
 - The images are not published yet (`make images` builds and loads them);

@@ -39,22 +39,34 @@ Both are supported, for each part.
     it, logging the `forbidden` error, until its namespace is listed.
     Listing only the tenant namespaces that import from private registries
     keeps a compromised volumeprovider from reading every Secret of central.
-  - `volumeplugin`: a DaemonSet on the hosts, next to core's computelet:
-    privileged (mapping needs `CAP_SYS_ADMIN` and a writable
-    `/sys/bus/rbd`), host network (krbd reaches the monitors and OSDs on
-    the host's routes), the host's `/dev`, `/sys` and `/run/ectobase` (the
-    socket and the state). Core's computelet finds its socket
+    `volumePools[].cellCAs[]` names the CA of each cell whose hosts use the pool
+    (*How a holder ends*): the cell's UID, and a Secret of
+    `ectobase-providers` with the CA as `ca.crt`.
+  - `volumeplugin` (off by default): on a cell's hosts, next to core's
+    computelets, one Deployment per entry of `volumeplugin.hosts`, pinned to its
+    node (`{name: <host>, node: <node name>}`, as in core's `cell.hosts`). Each
+    mounts only its own Secret, `ectobase-volumeplugin-<host>` (`tls.crt`,
+    `tls.key`): the certificate of that host's volume plugin, which the cell's CA
+    issues (core's `docs/deployment.md`, *Release statements*). The Secret must
+    exist before the pod starts. Its key can release the host's volumes to another
+    writer: let nothing else read it. A renewed certificate needs no restart. A
+    host is added or removed in the values; its state stays on its disk.
+    The pod is privileged (mapping needs `CAP_SYS_ADMIN` and a writable
+    `/sys/bus/rbd`), in the host network (krbd reaches the monitors and OSDs on
+    the host's routes), with the host's `/dev`, `/sys`, `/run/ectobase` (the
+    socket) and `volumeplugin.flags.state-dir` (the state, which must survive a
+    reboot). Core's computelet finds its socket
     (`volumeplugin.flags.endpoint`) in its `--plugin-dir`,
     `/run/ectobase/plugins`; nothing else belongs in that directory.
-  - Loading `rbd`: an init container (`files/load-modules.sh`) runs
-    `modprobe rbd` with the host's module tree (`volumeplugin.modulesPath`,
-    default `/lib/modules`, read-only), unless `/sys/module/rbd` exists.
+  - Loading `rbd` and `dm_mod`: an init container (`files/load-modules.sh`) runs
+    `modprobe` with the host's module tree (`volumeplugin.modulesPath`,
+    default `/lib/modules`, read-only), unless `/sys/module/` has them.
     On NixOS `/lib/modules` is empty: set `modulesPath` to
     `/run/booted-system/kernel-modules/lib/modules` and `hostNixStore:
     true` (the tree is symlinks into `/nix/store`, mounted read-only in the
     init container only; its `sh` and `modprobe` are static copies in
-    `/opt/ectobase/bin`, outside the store), or load `rbd` at boot
-    (`boot.kernelModules = [ "rbd" ]`) and set `volumeplugin.loadModules:
+    `/opt/ectobase/bin`, outside the store), or load them at boot
+    (`boot.kernelModules = [ "rbd" "dm_mod" ]`) and set `volumeplugin.loadModules:
     false`, which drops the init container and its volumes.
   - Probes: exec probes run `<binary> probe --endpoint=<its socket>`.
     Readiness calls the ERI Identity Probe and wants it ready: the
@@ -264,16 +276,16 @@ lose access. The provider must see the addresses the hosts connect from: a
 NAT between the hosts and the OSDs breaks this.
 
 **A newer binding** (`binding_revision`) takes the place of the earlier one
-in this order, each step recorded in the volume's record before the next, so
-a provider that dies anywhere goes on at the next call:
+once the earlier host let go: the request carries its release statement (*How a
+holder ends*). Without one that counts it is `RELEASE_REQUIRED`, and the earlier
+binding stays the one on record, with its credential. Nobody is blocklisted for
+it. Then, each step recorded in the volume's record before the next, so a provider
+that dies anywhere goes on at the next call:
 1. the newer binding is recorded: from here on a request for the earlier one
    is `STALE_BINDING_REVISION`, however late it arrives, also when the newer
    one is itself refused for now (an incident, a fence of its host, no
-   address). A refusal cuts nothing off;
-2. the earlier user is deleted, and its clients are blocklisted, verified on
-   the OSD blocklist, and lose the image's lock. Each is a fence obligation
-   (reason `Rebind`). Until that is done AuthorizeHost answers
-   `PREVIOUS_BINDING_NOT_REVOKED`, and core repeats it;
+   address);
+2. the earlier user is deleted;
 3. the next serial is recorded, then its user made, then the credential
    recorded as issued, and only then answered.
 
@@ -284,7 +296,8 @@ then on (`STALE_HOST_INCARNATION`).
 | Refusal | Meaning, and what to do |
 |---|---|
 | `STALE_BINDING_REVISION`, `BINDING_REVISION_CONFLICT`, `STALE_HOST_INCARNATION` | another binding is recorded; core goes on with its current one |
-| `PREVIOUS_BINDING_NOT_REVOKED` | the earlier credential is not proven useless; the message says why (a monitor in quorum that does not answer; a client of the image without a session while another attachment has a credential). It is tried again |
+| `RELEASE_REQUIRED` | an earlier holder, or the earlier binding's host, did not let go; the message says which and why its statement does not count. Unstage it there, or fence it |
+| `RELEASE_UNSURE` | the earlier host let go, but writes may be missing: fence it, and recover |
 | `HOST_NOT_AUTHORIZED` | an address of the host is under a host-wide fence: release it once the host is verified (*Releasing a fence*) |
 | `PROVIDER_NOT_READY` | the user could not be made, or the host reports no storage address |
 | `INTEGRITY_INCIDENT` | new access is refused (*Fence obligations*) |
@@ -295,14 +308,12 @@ of Ceph takes no authorization away.
 
 **What the provider remembers of a credential's clients.** Each repeat
 records the client instances (`ip:port/nonce`) that have a monitor session
-as the user. A revocation blocklists them all, also one that shows no sign
-of life by then: its host may be cut off, with tickets that still work.
-When the cell confirmed the teardown (`holder_released`), such a client is
-blocklisted for the derived expiry (2 h 45 min by default) and leaves no
-obligation; else until 2106.
+as the user. A release statement must name them all, and a Fence blocklists them
+all, also one that shows no sign of life by then: its host may be cut off, with
+tickets that still work.
 
 **The limit.** A client that had no session at any repeat, and has no
-session, watch or lock at the revocation, is not seen. A kernel client
+session, watch or lock at the Fence, is not seen. A kernel client
 mapping a volume is: it keeps a session as long as it reaches the monitors.
 A hand-written one with the key on the authorized host, that drops its
 session between two repeats, keeps its tickets, from that host's addresses,
@@ -359,7 +370,8 @@ instance).
 | `--import-min-throughput` | `1048576` | bytes per second a layer download must average over each window, else the attempt fails (retried); negative: no floor |
 | `--import-throughput-window`, `--import-throughput-grace` | `1m`, `1m` | the window the floor is averaged over, and how long after the download's start it applies |
 | `--attachment-key-type` | none (the monitors' `auth_preferred_cipher`) | the key type of the attachments' users, `aes` or `aes256k`: `aes` for hosts whose kernel cannot use `aes256k` keys (*Key types and the hosts' kernel*) |
-| `--experimental-volume-writer-handoff` | off | advertise the writer handoff of a live migration (`eri.ectobase.dev/volume-writer-handoff`) on Ceph 20.2: experimental (*Live migration: the writer handoff*) |
+| `--experimental-volume-writer-handoff` | off | let core migrate the pool's volumes live (advertises `eri.ectobase.dev/volume-writer-handoff`) on Ceph 20.2: experimental (*Live migration*) |
+| `--cell-ca` | none | the CA of a cell whose hosts use the pool, `<ComputeCell UID>=<PEM file>` (repeatable, once per cell; no two cells may share a CA). Without it no release statement of the cell's hosts counts, and their volumes leave them only by a Fence (*How a holder ends*). The file is read at every use |
 | `--runtime-endpoint` | `unix:///run/ectobase/ceph-volume-runtime.sock` | the in-process VolumeRuntime's socket, mode 0600 |
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |
 | `--cells-config` | none | file with the cells the provider serves directly (*Cells and delegation*) |
@@ -461,14 +473,17 @@ own import's.
 One per host, next to core's computelet, which finds its `--endpoint` in
 its `--plugin-dir`. It maps each staged volume with kernel RBD (krbd), as
 the cephx user of the credential the host was given, and hands the
-hypervisor the block device (`VolumeDevice.block_path`, `/dev/rbd<N>`; a
-live migration's target gets `/dev/mapper/ectobase-<attachment>`, *Live
-migration: the writer handoff*).
+hypervisor the block device (`VolumeDevice.block_path`):
+`/dev/mapper/ectobase-<attachment>`, a device-mapper device over the mapping
+`/dev/rbd<N>`; for a read-only volume `/dev/rbd<N>` itself. The dm device is what
+lets the plugin wait for the volume's last request (*How a holder ends*) and swap
+the mapping under a migrated guest (*Live migration*).
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--endpoint` | `unix:///run/ectobase/plugins/ceph-volume-plugin.sock` | the VolumePlugin socket, mode 0600 |
-| `--state-dir` | `/run/ectobase/ceph-volumeplugin` | node state (`node.json`) |
+| `--state-dir` | `/var/lib/ectobase/ceph-volumeplugin` | node state (`node.json`), which must survive a reboot: a directory in memory is refused. One plugin at a time: a second one waits for the first one's end |
+| `--cert-file`, `--key-file` | none | the certificate of this host's volume plugin and its key (PEM), which sign its release statements; read at every use. Without them volumes leave the host only by a Fence |
 | `--device-group` | none | group that may open the staged devices (mode 0660); none: root's, 0600 |
 | `--map-timeout` | `30s` | how long a mapping may take: the kernel client's `mount_timeout` (whole seconds; the add to `add_single_major` fails after it when no monitor answers) and the wait for `/dev/rbd<N>` |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
@@ -505,7 +520,7 @@ Requirements:
   the goroutine locked to its OS thread), and is invalidated as soon as
   that write returns, with a 5 s timeout as a backstop: no file, command
   line or `config_info` holds it.
-- **Device access.** The hypervisor opens `/dev/rbd<N>`: as root, or in
+- **Device access.** The hypervisor opens the device as root, or in
   `--device-group`. The agent sets the group and mode right after the map
   (and on adopting a mapping); they survive `udevadm settle` and the change
   event of a close after a write (verified). Belt and braces, a udev rule
@@ -516,9 +531,13 @@ Requirements:
   ```
   ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="rbd[0-9]*", ENV{DEVTYPE}=="disk", ATTRS{config_info}=="* name=ecto-*", GROUP="kvm", MODE="0660"
   ```
-- **Reboot.** The state directory is on `/run`, a tmpfs: a reboot clears
-  the node's tombstones, active epochs and released stagings together with
-  the mappings. The central tier keeps its fencing.
+- **Reboot.** The mappings go, the state directory stays. The plugin notices by
+  the kernel's boot id, and says from then on of each volume that was mapped
+  read-write that writes may be missing (`UNSURE`, not settled). Core
+  recovers such a volume with a Fence.
+- **The state grows** by a few hundred bytes for each attachment ever staged on
+  the host, and is written anew at every Stage, Promote and Unstage: nothing
+  prunes it yet.
 
 Restart: a restarted agent re-adopts each staging's mapping, found in
 sysfs by pool, namespace, image, the client name of its `config_info`
@@ -536,9 +555,10 @@ for its credential (an incident revoked the first, say) maps the volume
 again as the new user when the device is not open, and is `CONFLICT` while
 it is: a kernel client's key cannot change.
 
-Unstage unmaps without force: a device still open (the hypervisor has not
+Unstage never unmaps by force: a device still open (the hypervisor has not
 let go yet) is `Unavailable`, and the computelet retries. udev opens a new
-device for a moment to probe it; the agent retries `EBUSY` for 3 s.
+device for a moment to probe it; the agent waits 3 s for that. What else Unstage
+does: *How a holder ends*.
 
 Locks: **every read-write mapping is exclusive** (krbd's `exclusive`
 option): it takes the image's exclusive lock when it is made, and never
@@ -546,9 +566,8 @@ gives it up on request. A second read-write mapping of a mapped image, on
 any host, fails at once (`EROFS`): Stage reports it as `CONFLICT`
 (`another client holds the image's exclusive lock`) and does not try
 again; the computelet retries after its resync interval. So a volume
-moves to another host only once its mapping is gone (Unstage: an offline
-migration), its holder is fenced (the provider breaks its lock), or by a
-live migration's writer handoff (*Live migration: the writer handoff*).
+moves to another host only once its mapping is gone (Unstage), or its holder is
+fenced (the provider breaks its lock).
 On one host, too, a volume has one read-write holder at a time: a newer
 epoch's Stage of a volume an older one still maps read-write is
 `CONFLICT` until the older is unstaged. The attachment's caps (`mon
@@ -557,149 +576,152 @@ lock (its host lost, its watch expired) cannot break it, and fails, until
 the provider's Fence blocklists the owner and breaks its lock. Core fences
 a lost host's epoch before the next epoch runs.
 
-## Live migration: the writer handoff (experimental)
+## How a holder ends
 
-A live migration holds a volume from two hosts: the source runs the guest,
-the target receives it. With krbd, the image's exclusive lock alone
-excludes nothing (two read-write mappings hand it back and forth on every
-write), and a fenced kernel client has no blocklist latch. So the provider
-moves the **writer authority** itself, at the storage `Promote` (design
-§4.24): at most one client may write the volume at any time, and the
-source never writes again once the target may.
+A kernel client writes on after its cephx user is deleted, until its tickets
+expire. So the end of a credential ends no writer, and an attachment that a host
+had a credential for ends in one of two ways:
 
-**Staged without writer authority.** `AuthorizeHost` of a read-write
+- **Released.** Its host's volume plugin lets go of the volume and says so in a
+  **release statement**, signed with its certificate: which kernel clients it
+  had, and whether every write the guest was told is done is in Ceph. `Unstage`
+  answers it, core carries it to `Unpublish` (or, for another binding of the same
+  attachment, to `AuthorizeHost`). The provider checks it, forgets the holder and
+  deletes the users. Nothing is blocklisted, and nothing is left to release.
+- **Fenced.** `Fence` cuts the clients off on the OSD blocklist (*Fencing*). Each
+  entry stays until the host says that the client is gone, or an operator does.
+
+`Unpublish`, `AuthorizeHost` and `Promote` blocklist nobody. While a holder
+before them is neither released nor fenced they answer `RELEASE_REQUIRED`, and
+nothing has changed.
+
+**What a statement has to be.** Signed with a certificate of the CA of the
+holder's cell (`--cell-ca`; core's `docs/deployment.md`, *Release statements*),
+about exactly this attachment, epoch, host and binding, and it names every client
+that the provider has on record: those with a monitor session at a repeated
+`AuthorizeHost`, or right now. One that leaves out a client does not count. It
+says how the writes ended:
+
+| Outcome | Meaning |
+|---|---|
+| `FLUSHED` | every write the guest was told is done is in Ceph |
+| `NEVER_STAGED` | the volume never was on this host |
+| `UNSURE` | writes may be missing: a flush failed, Ceph had cut the client off, or the host went down |
+
+`UNSURE` of a holder that is not fenced is `RELEASE_UNSURE`: only a Fence goes
+on from there, so that central decides it as a recovery. The provider stores the
+outcome with the attachment and answers it to core.
+
+**A statement that comes after the Fence** (the host is back) releases the fence
+obligations of this attachment for exactly the clients that it names, if it says
+too that Ceph has answered all they had sent (`settled`). It is recorded in the
+release history with the evidence `host-statement`. Not released by it: the
+obligation of another attachment or volume on the same entry, one for a host's
+address (`host/…`), and one for a client that the provider could not attribute
+(`client/<gid>`). An operator releases those (*Releasing a fence*).
+
+**A client the plugin does not know of** can only be fenced. The provider sees a
+client as soon as it has a monitor session, the plugin once its mapping exists: a
+mapping that failed in between (another client had the lock, say) leaves a client
+on record that no statement names, if an `AuthorizeHost` was repeated just then.
+The release is then `RELEASE_REQUIRED` until a Fence.
+
+**How the plugin lets go** (`Unstage` of a volume mapped read-write):
+1. the device must be closed, else `Unavailable`;
+2. it reads one block: a client that Ceph cut off gets an error, and the outcome
+   is `UNSURE` even if nothing was left to write;
+3. it notes on disk that the attachment has ended, and that the flush began;
+4. it flushes the device;
+5. it suspends the dm device, which waits for the answer to every request under
+   way. That makes the statement settled;
+6. it notes on disk how that went. From here on the answer is final, and a
+   repeated `Unstage` gives it again;
+7. it removes the dm device and unmaps, which gives the image's lock back;
+8. it signs, with the certificate files as they are now.
+
+| What happens | `Unstage` |
+|---|---|
+| Ceph does not answer | `Unavailable` after about 10 s, the device stays and runs. Goes on once Ceph answers |
+| the client is blocklisted, and still connected | `UNSURE`, settled: Ceph answered every request with an error |
+| the client was fenced, and its connection to Ceph was lost since | Ceph answers it nothing, as its user is gone: `Unavailable` until the host reboots, or somebody unmaps the device by force (`echo '<id> force' > /sys/bus/rbd/remove_single_major`). Then `UNSURE`, not settled |
+| the host rebooted with the volume mapped | `UNSURE`, not settled: what the guest had written last may never have left the host. This stays so if the volume is staged again |
+| the plugin dies during the flush | `UNSURE`: the kernel reports a failed write once |
+| the state directory was lost | for a device that is still there `UNSURE`; for one that is gone the plugin cannot know, and says `NEVER_STAGED`. **Never delete the state directory of a host that had volumes** |
+
+A volume that is read-only, or a migration target before its `Promote`, had no
+writes: it is `FLUSHED` in any case, also after a reboot.
+
+## Live migration (experimental)
+
+A live migration has a volume on two hosts: the source runs the guest,
+the target receives it. The image's exclusive lock alone excludes nothing (two
+read-write mappings that are not exclusive hand it back and forth on every
+write), so the provider decides who may write: at most one client at any time,
+and the source never again once the target may.
+
+**Staged without write access.** `AuthorizeHost` of a read-write
 `MIGRATION_TARGET` attachment makes its cephx user with **read-only
 caps**. The target host's `Stage` maps the image **read-only** (which takes
 no lock and registers no watch, so the source keeps its exclusive mapping)
-and makes a device-mapper device over it, `ectobase-<attachment>` (UUID
-`ectobase-krbd-<attachment>`), with a **read-write** linear table: its
-node, `/dev/mapper/ectobase-<attachment>`, is the `block_path` the
+and makes the dm device over it, `/dev/mapper/ectobase-<attachment>`, which the
 hypervisor opens as it receives the guest. A write to it fails (the
 mapping is read-only, and so are the caps). The agent holds the target's
 key in the kernel's keyring (root's user keyring, a `ceph` key, which
 cannot be read back) until the Promote: `PromoteRequest` carries no
 credential, and the agent writes none to disk.
 
-**The storage `Promote`** (the volumeprovider), each step persisted in the
-volume's record before the next, so that a Promote again (after a crash, a
-lost answer) goes on where the last stopped:
-1. the handoff's intent: the target, its epoch, the old attachments (every
-   other one published below the target's epoch and not released);
-2. every client instance of the old attachments (their users' monitor
-   sessions, and the watchers and lock owners those sessions name) is
-   blocklisted **per instance** (`addr ip:port/nonce`, never the host),
-   a fence obligation until 2106 (reason `WriterHandoff`, holder
-   `attachment/<old>`), and read back from the OSD blocklist. A lock owner
-   no old attachment's session names fails the Promote (`Unavailable`)
-   before any credential is revoked;
-3. the old attachments' users are revoked (sessions blocklisted again, the
-   users deleted);
-4. the image's lock is broken, only when its owner is a client step 2 cut
-   off; a lock held by anyone else fails the Promote
-   (`FAILED_PRECONDITION`);
-5. the target's caps are upgraded to read-write, under the fence integrity
-   check of every grant, with the epoch's promotion.
+**In the pause of the guest,** in this order:
+1. the source's `Unstage`: flushed, settled, unmapped, signed (*How a holder
+   ends*);
+2. the source's `Unpublish` with that statement: it is released. Its users are
+   deleted after the target's `Promote`, as nobody needs to wait for it;
+3. the provider's `Promote`: it checks the fence integrity, the target's host
+   (`HOST_NOT_AUTHORIZED` under a host-wide fence) and last that no earlier holder
+   is left (`RELEASE_REQUIRED`), notes on record that the target may write from
+   now on, and widens its caps;
+4. the target plugin's `Promote`: it maps the image read-write and `exclusive`
+   with the held key, notes that, and swaps the dm device onto the new mapping
+   (`load`, `suspend`, `resume`). The hypervisor's file descriptor never changes.
+   Unmapping the read-only mapping and dropping the key come after its answer.
 
-The fence integrity is checked before step 2 too: a Promote refused for it
-cuts nothing off. While a handoff is unfinished, `Publish` of the target
-or of an old attachment is `Unavailable` (an old attachment published again
-would get a new user, and a new client no entry cuts off). Unpublishing the
-target before step 2 (an abort before the handoff) forgets the intent: the
-source runs on, its user and lock untouched. From step 2 on the source is
-cut off for good, whatever happens to the target: a handoff that fails
-after it leaves the volume to recovery (a Fence of the target's epoch),
-never to the source.
+**A Promote that is refused after it widened the caps** (an incident, or a fence
+of the target's host, recorded at that moment) makes them read-only again. But a
+ticket that the target's client got in between stays good until it expires. So
+the target counts as a writer from the moment before its caps are widened, for
+good: only its host's statement, which names its client, or a Fence ends it, and
+nobody else may write before.
 
-**The node's `Promote`** maps the image read-write and `exclusive` with the
-held key (the map takes the lock; it fails while the caps are read-only or
-another client holds the lock: the storage `Promote` has not run, and the
-node's answers `Unavailable`), then swaps the dm device onto it:
-`suspend` (I/O queues), `load` the linear table over the read-write
-mapping, `resume`; the hypervisor's file descriptor never changes. Every
-step checks the kernel's state first (each mapping by pool, namespace,
-image, client name, `ro` and `exclusive` from sysfs; the dm device by name
-and UUID; its live and inactive tables): it resumes only onto a table it
-verified to be the read-write mapping of the attachment's image, and never
-swaps out a live table that is not the staged one. Then it unmaps the
-read-only mapping and drops the held key. A crash anywhere is finished by
-the next Promote.
+**A crash** of the provider or of the plugin anywhere is finished by the same
+call repeated. Before the source's `Unpublish` the migration can be given up: the
+target is unpublished, and the source runs on. After its `Unstage` the source is
+over, whatever happens to the target; the volume then goes on by a recovery.
 
-**The source's retirement.** The source host's `Unstage` loads an error
-table into a dm device (a promoted target of an earlier hop: whatever still
-holds it gets errors, and its mappings are let go), unmaps every mapping,
-and removes the device (deferred while open). It records and logs the
-kernel clients it unmapped (`retired the staging: its kernel clients are
-unmapped`, with their addresses). That is the evidence the source's
-`WriterHandoff` obligations are released on.
-
-**Automatically, when core confirms the source's teardown.** Core sends
-the source's `Unpublish` with `holder_released` only when the cell that
-held the attachment confirmed its teardown: its host deleted the machine
-and its VolumePlugin answered `Unstage`, and the cell let the grant go after
-that. The provider then releases that attachment's `WriterHandoff`
-obligations (holder `attachment/<source>`, this pool's volume) in one record
-transaction, recorded in the release history with evidence
-`holder-released` and the note `holder-released by core: the Unpublish of
-attachment <source> of volume <volume>`; a repeat finds none. Nothing else
-goes with them: a Fence's obligations, whatever its reason, an
-`Unpublish`'s own, and every obligation of another attachment stay. While
-the attachment's cephx user exists (its credentials not revoked), nothing is
-released (logged).
-
-**Otherwise by an operator.** Core never sends `holder_released` when it
-let the grant go in the cell's place (a lost host or cell, a Fence), nor
-for a release that did not unstage: those obligations stay until an
-operator releases them on the source's evidence:
-
-```
-ectobase-ceph-volumeprovider fence list ...      # the obligations of attachment/<source>
-ectobase-ceph-volumeprovider fence release ... --obligation=<id>... --as-of=<seq> \
-  --evidence=unmapped --note='<host>: unstaged, clients <addr>... unmapped at <time>'
-```
-
-Each address released must be one the source's Unstage unmapped. Until
-released, each hop leaves its entries listed (until 2106): nothing else
-removes them.
+**The node's checks.** The swap checks the kernel's state first (each mapping by
+pool, namespace, image, client name, `ro` and `exclusive` from sysfs; the dm
+device by name and UUID; its live and inactive tables): it resumes only onto a
+table it verified to be the read-write mapping of the attachment's image.
 
 **Enabling it.** `--experimental-volume-writer-handoff` advertises
 `eri.ectobase.dev/volume-writer-handoff` (the VolumePool's
 `writer-handoff` capability) when every daemon of the cluster runs Ceph
 20.2 (logged at startup; otherwise not advertised, with a warning). Without
-it the handoff still runs for a target's Promote, but core migrates no
-volume of the pool live. The hosts need `dm_mod` (the chart's init
-container and the example unit load it) and `/dev/mapper/control`; the
-agent makes `/dev/mapper/ectobase-<attachment>` itself (no udev needed)
-and gives it `--device-group`.
+it core migrates no volume of the pool live. The hosts need `dm_mod` (the chart's
+init container and the example unit load it) and `/dev/mapper/control`, also
+without live migration, for every read-write volume; the agent makes
+`/dev/mapper/ectobase-<attachment>` itself (no udev needed) and gives it
+`--device-group`.
 
-**Qualified (reduced run), experimental.** Revisions: this provider's
-commit, Ceph 20.2.4, Linux 6.18.66 on the hosts (the NixOS VM tests'),
-krbd. The run (`make test-vm`; `test/endtoend/handoff_test.go`, simulated
-hosts as separate agents and kernel clients on one VM): a guest writing
-on, moved A→B→C→A; at each hop the target staged without writer authority
-while the source writes on (its lock unchanged), the source's late write
-refused and never on the image, a lost answer repeated (no-op on both
-tiers), the source retired and its fence released on its evidence; at
-B→C the provider dies mid-handoff (after revoking) and the target's agent
-with its dm device suspended and the new table loaded, a guest write
-queued in it, which lands after the resume; every guest block on the
-image at the end, nothing left over (fence entries, mappings, dm devices,
-held keys); six volumes of other workloads on the same hosts writing
-throughout. Also: an abort before the transfer, and the target dying after
-its handoff (recovery fences it; the volume never goes back to the source).
-Handoff latency per volume (both Promotes): 1.4 s without faults, 2.0 s
-with the agent's crash after its map, 3.6 s with both crashes. Not yet
-run: the full qualification matrix (§4.24 tests 1–19 and spec #58), in
-particular separate kernels per host, a real network partition (11), a
-provider outage past an old expiry (12), a reused host (13), multiple
-volumes with partial promotion (9, 16), and the handoff under Cloud
-Hypervisor.
+**Tested** by `make test-vm` (`test/endtoend/handover_test.go`; Ceph 20.2, Linux
+6.18; the hosts are separate agents and kernel clients on one VM): a guest that
+writes on is moved A→B→C→A, with the provider and the target's agent dying in the
+middle; a migration given up; the target dying after its Promote. Every block the
+guest wrote is on the image, and no blocklist entry, mapping, dm device or key is
+left. `ECTOBASE_HANDOVER_TIMES=<n> make test-vm` measures the steps. Not tested:
+a kernel per host, a real network partition, and Cloud Hypervisor.
 
-**Compatibility of the exclusive mappings.** Attach, detach, a restart of
-the agent, an offline migration, an import and many volumes on one host
-are unchanged (the VM tests). **ExpandVolume of a volume mapped read-write
-is `CONFLICT`**: its exclusive owner never gives the lock up, and Ceph
-grows an image only under it. Core retries after its resync interval: the
-volume grows once its writer has unstaged it.
+**ExpandVolume of a volume mapped read-write is `CONFLICT`**: its exclusive owner
+never gives the lock up, and Ceph grows an image only under it. Core retries after
+its resync interval: the volume grows once its writer has unstaged it.
 
 ## Fencing
 
@@ -726,14 +748,15 @@ listed until 2106-02-07T06:28:15Z, the latest expiry Ceph represents.
 **The guarantee:** when Fence returns, every client of a fenced user that
 has a monitor session, was seen with one (*Host bindings*), watches the
 image or owns its lock is cut off: its I/O fails with `-108`; each OSD refuses it once it has the new OSD map,
-which the next holder's operations carry. It stays cut off until an
+which the next holder's operations carry. It stays cut off until its host says,
+signed, that the client is gone (*How a holder ends*), or an
 operator releases the obligation on evidence that it can no longer write:
-not until a time, a restart of the provider, Unfence, Unpublish or
-DeleteVolume. Unpublish revokes the same way, so a released key's open
-sessions end too; a session it still finds (a client not unmapped) is
-fenced until 2106 like a Fence's, and so is one DeleteVolume finds. After a
-Fence or a writer handoff revoked the key, neither looks for its clients
-again: the obligations made then stand until they are released.
+not until a time, a restart of the provider, Unfence, an Unpublish without a
+statement, or DeleteVolume.
+
+**Fence is the only operation that blocklists a client,** besides an incident's
+repair of an entry. Unpublish, a newer host binding, Promote and DeleteVolume
+delete users and nothing else.
 
 **A lost host**: for the Fence of a host it knows to be lost, whatever the
 reason (`HostLost`, `CellLost`, or a `Manual` fence of such a host), core
@@ -787,8 +810,11 @@ names what is missing:
 - an address of the Fence that the provider refused (the list above).
 
 Not asked for are holders that could never write (never authorized, read-only, or
-a migration target before its upgrade), the old writer of a finished writer
-handoff, which excluded it, and holders released before the Fence.
+a migration target before its upgrade), and holders released before the Fence.
+
+Until the Fence has succeeded, or was repeated without the requirement (below),
+it is on record but not in effect: `Promote`, `AuthorizeHost` for a writer and the
+`Unpublish` of the fenced attachment are `Unavailable`.
 
 The way out is one of these:
 - have core name the address, if the lost host still has it;
@@ -919,7 +945,7 @@ repeated call with the same volume, holder, reason and `up_to` records it
 once, and any other fence of the same entry records one of its own. An
 entry goes only with its last obligation. The record survives the
 providers' restarts, Unfence, Unpublish, DeleteVolume and the attachment's
-and volume's deletion. A Fence (or Unpublish, or DeleteVolume) that cannot
+and volume's deletion. A Fence that cannot
 record an obligation, add its entry, or see it listed until 2106 fails with
 the non-transient `UNSUPPORTED` (the record locked elsewhere, its claim
 not this provider's, a monitor error, an entry listed to lapse), which
@@ -1090,8 +1116,8 @@ own assessment of a host names no cell, so it cannot show that.
 
 Whatever takes authority away never waits for the limit: every `Unpublish`, and
 central's `Fence`, `Unfence` and release of a base grant. A cell can pass its
-limit through these. Other cells are not affected, nor are Machines that are not
-delegated.
+limit through central's Fences. Other cells are not affected, nor are Machines that
+are not delegated.
 
 The default is room for about three lost hosts with 100 volumes and two storage
 addresses each. Measured on the test cluster (one OSD, local), by the number of
@@ -1145,9 +1171,9 @@ never writes it anew, not even on a restart:
   every pool of the cluster (the gauge is 0, a `FenceIntegrityUnhealthy`
   event and an error in the log follow every audit; `fence audit` and
   `fence incidents` print it and exit 3);
-- every `Fence` fails (`UNSUPPORTED`), and so does an `Unpublish` or
-  `DeleteVolume` that must fence a client still connected: no obligation
-  can be recorded;
+- every `Fence` fails (`UNSUPPORTED`): no obligation can be recorded. So does an
+  `Unpublish` with a statement, as the record says whether there is an obligation
+  to release;
 - every new access (`Publish`, `AuthorizeHost`, `Promote`) is refused.
 
 The condition lasts as long as the claim and the broken object do: it is
@@ -1194,11 +1220,12 @@ both the claim and the record hides the loss).
 
 ### Releasing a fence
 
-Only an operator releases an obligation, on evidence that its fenced
-client can no longer write. The one exception is a live migration's
-retired source: core's `Unpublish` with `holder_released` releases that
-attachment's `WriterHandoff` obligations (*Live migration: the writer
-handoff*, the source's retirement).
+An obligation is released only on evidence that its fenced client can no longer
+write. For the clients of an attachment that its host names in a settled release
+statement the provider does it by itself, as soon as the statement comes (*How a
+holder ends*; the release history has it as `host-statement`). All others are an
+operator's: a host's address, a client that could not be attributed, and a host
+that rebooted, whose statement cannot be settled.
 
 | Evidence | Releases? |
 |---|---|
@@ -1207,6 +1234,7 @@ handoff*, the source's retirement).
 | the Host's Lease expired | no |
 | the blocklist duration elapsed | no |
 | the Host Ready again | no |
+| the host's settled release statement | yes, by the provider: that attachment's, for the clients it names |
 | `unmapped`: the old attachment's device verified unmapped on its host, its credentials revoked, and none of its operations outstanding | yes (an `attachment/` obligation only) |
 | `rebooted`: a verified reboot that eliminated the old kernel client, its credentials revoked | yes |
 | `physically-fenced`: the host fenced independently (power, network), with a controlled restart | yes |
