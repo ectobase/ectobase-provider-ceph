@@ -86,13 +86,17 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 			}
 		}
 		b := r.newFenceBatch(ctx, rec, id, req.GetReason(), upTo)
-		// A lost host first: every client at its addresses, whatever it
-		// holds (fenceHosts).
-		var refused []refusal
-		if ranges, refused, err = r.fenceHosts(b, req.GetHostAddresses()); err != nil {
+		set := holdersUpTo(rc.State(), upTo)
+		known, err := r.knownClients(rec, id, set)
+		if err != nil {
 			return err
 		}
-		set := holdersUpTo(rc.State(), upTo)
+		// First, at once, what is known now: the clients seen, and every client at a
+		// lost host's addresses, whatever it holds (fenceHosts).
+		var refused []refusal
+		if ranges, refused, err = r.fenceHosts(b, req.GetHostAddresses(), known); err != nil {
+			return err
+		}
 		if blocked, err = r.cutOff(b, l, rec, set); err != nil {
 			return err
 		}
@@ -134,6 +138,46 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 	}
 	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "blocklisted", blocked, "hostRanges", ranges, "reason", req.GetReason())
 	return &volumeruntimev1alpha1.FenceResponse{}, nil
+}
+
+// knownClients returns the clients of the attachments in set of volume id: those on
+// record, and those with a monitor session, which it adds. A Fence blocklists them
+// in one pass, before it looks for more (fence).
+func (r *Runtime) knownClients(rec *record, id string, set map[string]bool) ([]exclusion, error) {
+	users := map[string]*attachment{}
+	for att := range set {
+		a := rec.Attachments[att]
+		if a == nil || a.Serial == 0 || !a.authorized() {
+			continue
+		}
+		_, on, err := r.cluster.userOn(a.entity(att), id)
+		if err != nil {
+			return nil, err
+		}
+		if on {
+			users[a.entity(att)] = a
+		}
+	}
+	if len(users) > 0 {
+		ss, err := r.cluster.sessions()
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range ss {
+			if a := users[s.Entity]; a != nil {
+				a.Clients = mergeAddrs(a.Clients, s.Addrs)
+			}
+		}
+	}
+	var known []exclusion
+	for att := range set {
+		if a := rec.Attachments[att]; a != nil && a.Serial > 0 {
+			for _, addr := range a.Clients {
+				known = append(known, exclusion{holder: attachmentHolder(att), addr: addr})
+			}
+		}
+	}
+	return known, nil
 }
 
 // cutOff cuts the attachments in set off (fence), verifies every entry of b, and
@@ -187,7 +231,6 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenc
 			// Never authorized: it has no user, nor a client.
 			continue
 		}
-		add := b.addHolder(attachmentHolder(att))
 		addrs, err := r.revokeUsers(att, a, b, func(entity string) error {
 			image, err := imageID(ioctx)
 			if errors.Is(err, rbd.ErrNotFound) {
@@ -204,29 +247,25 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenc
 		for _, addr := range addrs {
 			done[bareAddr(addr)] = true
 		}
+		// The rest of them are blocklisted: knownClients.
 		a.Clients = mergeAddrs(a.Clients, addrs)
 		for _, addr := range a.Clients {
-			if done[addr] {
-				continue
-			}
-			if err := add(addr); err != nil {
-				return nil, err
-			}
 			done[addr] = true
 		}
 	}
 	r.sessionCache.forget()
-	block := func(addr, holder, why string) error {
-		addr = bareAddr(addr)
-		if done[addr] {
-			return nil
+	var late []exclusion
+	block := func(addr, holder, why string) {
+		if addr = bareAddr(addr); done[addr] {
+			return
 		}
 		r.log.Info("blocklisting a fenced client", "volume", id, "addr", addr, "why", why)
-		if err := b.add(holder, false, addr); err != nil {
-			return err
-		}
+		late = append(late, exclusion{holder: holder, addr: addr})
 		done[addr] = true
-		return nil
+	}
+	added := func() error {
+		defer func() { late = nil }()
+		return errors.Join(b.addAll(late)...)
 	}
 
 	// The image's watchers and lock owners, by global id.
@@ -283,9 +322,12 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenc
 		judge(entities, again, true)
 	}
 	for _, c := range cut {
-		if err := block(c.addr, c.holder, c.what+": "+c.why); err != nil {
-			return nil, err
-		}
+		block(c.addr, c.holder, c.what+": "+c.why)
+	}
+	if err := added(); err != nil {
+		return nil, err
+	}
+	for _, c := range cut {
 		if att, ok := strings.CutPrefix(c.holder, attachmentHolder("")); ok {
 			a := rec.Attachments[att]
 			a.Clients = mergeAddrs(a.Clients, []string{c.addr})
@@ -310,9 +352,10 @@ func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenc
 				continue
 			}
 			ip, _ := addrIP(addr)
-			if err := block(host, hostHolder(ip), "the host of "+addr); err != nil {
-				return nil, err
-			}
+			block(host, hostHolder(ip), "the host of "+addr)
+		}
+		if err := added(); err != nil {
+			return nil, err
 		}
 	}
 	if err := r.cluster.blocklisted(len(done)); err != nil {

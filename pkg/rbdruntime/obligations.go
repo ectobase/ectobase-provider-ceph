@@ -451,15 +451,22 @@ type fenceBatch struct {
 	volume string
 	reason string
 	upTo   int64
-	// mu guards keys: adds may run at once.
-	mu   sync.Mutex
+	// keys are the entries the batch obliged, held the holders and entries.
 	keys map[string]bool
+	held map[string]bool
 	// rec is the volume's record, which names the cells (record.cellOf).
 	rec *record
 }
 
 func (r *Runtime) newFenceBatch(ctx context.Context, rec *record, volume, reason string, upTo int64) *fenceBatch {
-	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}, rec: rec}
+	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}, held: map[string]bool{}, rec: rec}
+}
+
+// exclusion is an address, or a range, that holder has to be blocklisted at.
+type exclusion struct {
+	holder  string
+	isRange bool
+	addr    string
 }
 
 // ref is the obligation of holder for b's fence.
@@ -490,25 +497,52 @@ func (tx *obligationTx) owe(e *fenceEntry, ref *fenceRef) string {
 // volume, holder, reason and up_to) records its obligation once; another
 // fence of the same entry records one of its own, with an id of its own.
 func (b *fenceBatch) add(holder string, isRange bool, addr string) error {
-	key, err := entryKey(isRange, addr)
-	if err != nil {
-		return err
-	}
-	o := &owing{key: key, isRange: isRange, addr: addr, ref: b.ref(holder)}
-	p := &pass{owed: []*owing{o}}
-	b.r.settle(p)
-	if err := errors.Join(o.err, p.err); err != nil {
-		return fmt.Errorf("%w: recording or adding %s: %w", errFenceNotKept, key, err)
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.keys[key] = true
-	return nil
+	return b.addAll([]exclusion{{holder, isRange, addr}})[0]
 }
 
-// addHolder is add for one client's address, of holder.
-func (b *fenceBatch) addHolder(holder string) func(addr string) error {
-	return func(addr string) error { return b.add(holder, false, addr) }
+// addAll is add for each of es, in one pass: the monitors make about one OSD map a
+// second, and what they get at once is in one. It returns the error of each. What
+// the batch added before is left out.
+func (b *fenceBatch) addAll(es []exclusion) []error {
+	errs, owed, p := make([]error, len(es)), make([]*owing, len(es)), &pass{}
+	for i, e := range es {
+		key, err := entryKey(e.isRange, e.addr)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
+		if b.held[e.holder+" "+key] {
+			continue
+		}
+		owed[i] = &owing{key: key, isRange: e.isRange, addr: e.addr, ref: b.ref(e.holder)}
+		p.owed = append(p.owed, owed[i])
+	}
+	if len(p.owed) == 0 {
+		return errs
+	}
+	b.r.settle(p)
+	for i, o := range owed {
+		if o == nil {
+			continue
+		}
+		if err := errors.Join(o.err, p.err); err != nil {
+			errs[i] = fmt.Errorf("%w: recording or adding %s: %w", errFenceNotKept, o.key, err)
+			continue
+		}
+		b.keys[o.key], b.held[es[i].holder+" "+o.key] = true, true
+	}
+	return errs
+}
+
+// addHolder is addAll for clients of holder.
+func (b *fenceBatch) addHolder(holder string) func(addrs []string) error {
+	return func(addrs []string) error {
+		es := make([]exclusion, len(addrs))
+		for i, addr := range addrs {
+			es[i] = exclusion{holder: holder, addr: bareAddr(addr)}
+		}
+		return errors.Join(b.addAll(es)...)
+	}
 }
 
 // establish checks that every entry the batch obliged is listed until

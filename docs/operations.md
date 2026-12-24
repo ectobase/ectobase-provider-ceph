@@ -1135,6 +1135,27 @@ the configuration database at most once a minute and logged at startup
 and when it changes (`blocklist expiry`, with `expire`,
 `ms_connection_idle_timeout`, `auth_service_ticket_ttl` and `floor`).
 
+### A fenced host that cannot let go
+
+A fenced host needs its cephx user to hear that it is excluded, if its client has to
+log in again. The user is gone after an incident, and after a Fence that found an
+unfinished `Promote` or `AuthorizeHost` of the attachment (*Fencing*). A client that
+kept its connections still hears it. Of another the operator sees:
+
+- the volume plugin of the host answers every `Unstage` of the attachment with
+  `Unavailable`: `unstaging <attachment>: the device is not read within 10s: does the
+  cluster answer?` (or an error of the read), while the host's other volumes work;
+- `fence list` keeps the obligation `attachment/<attachment>`, as no statement comes;
+- `ceph auth ls` has no `client.ecto-<attachment>.<n>`, and the provider logged
+  `the fenced user is deleted, not kept`.
+
+No data is at risk: the entry excludes the client as long as it stands, and the volume
+may run on another host. Only the device on the old host is stuck. The plugin does not
+remove it by force, as requests of it may still wait. Restart the host (a shutdown may
+wait for the device: then reset it), check that it did restart, and release the
+obligation with `--evidence=rebooted` (*Releasing a fence*). Do not make the user anew:
+it would have another key than the host's.
+
 ### A cell's limit
 
 Every obligation of every cell is in the cluster's one fence record, and an

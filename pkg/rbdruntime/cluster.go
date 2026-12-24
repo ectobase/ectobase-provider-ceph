@@ -299,7 +299,7 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, networks []string, re
 // until 2106 (fenceBatch.addHolder). It returns the addresses it
 // blocklisted. Without the user, a session it left is blocklisted all the
 // same: a revocation cut short after the user was deleted is finished.
-func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, end func(entity string) error, block func(addr string) error) ([]string, error) {
+func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, end func(entity string) error, block func(addrs []string) error) ([]string, error) {
 	return c.revokeEntity("client."+rbdconn.User(attachmentID, serial), ns, end, block)
 }
 
@@ -308,12 +308,12 @@ func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, end f
 // stays cut off once it learned it is blocklisted, and the provider kills
 // it.
 func (c *cluster) revokeImport(user, ns string) ([]string, error) {
-	return c.revokeEntity("client."+user, ns, c.deleteUser, func(addr string) error {
+	return c.revokeEntity("client."+user, ns, c.deleteUser, func(addrs []string) error {
 		exp, err := c.blocklistExpiry()
 		if err != nil {
 			return err
 		}
-		return c.blocklist(addr, exp.Expire)
+		return errors.Join(inParallel(len(addrs), func(i int) error { return c.blocklist(addrs[i], exp.Expire) })...)
 	})
 }
 
@@ -364,7 +364,7 @@ func mergeAddrs(have, addrs []string) []string {
 }
 
 // revokeEntity is revokeUser for any entity name.
-func (c *cluster) revokeEntity(entity, ns string, end func(entity string) error, block func(addr string) error) ([]string, error) {
+func (c *cluster) revokeEntity(entity, ns string, end func(entity string) error, block func(addrs []string) error) ([]string, error) {
 	exists, on, err := c.userOn(entity, ns)
 	if err != nil {
 		return nil, err
@@ -390,9 +390,12 @@ func (c *cluster) revokeEntity(entity, ns string, end func(entity string) error,
 				}
 			}
 		}
+		if len(addrs) == 0 {
+			return nil
+		}
 		// All at once: the monitors commit them together. A failure fails
 		// the call, so done counts only when all are blocklisted.
-		return errors.Join(inParallel(len(addrs), func(i int) error { return block(addrs[i]) })...)
+		return block(addrs)
 	}
 	if err := blocklistSessions(); err != nil {
 		return nil, err

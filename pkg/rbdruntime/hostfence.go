@@ -35,9 +35,11 @@ import (
 // an operator's release on evidence (ReleaseFence) removes them. Several
 // volumes' Fences share one range: each is an obligation of its own, and
 // the range goes with the last. It returns the ranges it blocklisted, too.
-func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string) ([]string, []refusal, error) {
+//
+// known are the fenced holders' clients (knownClients), blocklisted with the ranges.
+func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string, known []exclusion) ([]string, []refusal, error) {
 	if len(addrs) == 0 {
-		return nil, nil, nil
+		return nil, nil, errors.Join(b.addAll(known)...)
 	}
 	id := b.volume
 	protected, err := r.cluster.protectedIPs()
@@ -48,11 +50,15 @@ func (r *Runtime) fenceHosts(b *fenceBatch, addrs []string) ([]string, []refusal
 	for _, ref := range refused {
 		r.log.Error("not blocklisting a lost host's address", "volume", id, "addr", ref.addr, "why", ref.why)
 	}
-	// All at once, so that they share a pass (entries.go).
-	errs := inParallel(len(ranges), func(i int) error {
-		r.log.Info("blocklisting a lost host's address", "volume", id, "range", ranges[i])
-		return b.add(hostHolder(netip.MustParsePrefix(ranges[i]).Addr()), true, ranges[i])
-	})
+	all := make([]exclusion, 0, len(ranges)+len(known))
+	for _, cidr := range ranges {
+		r.log.Info("blocklisting a lost host's address", "volume", id, "range", cidr)
+		all = append(all, exclusion{hostHolder(netip.MustParsePrefix(cidr).Addr()), true, cidr})
+	}
+	errs := b.addAll(append(all, known...))
+	if err := errors.Join(errs[len(ranges):]...); err != nil {
+		return nil, nil, err
+	}
 	done, skipped, err := blocklistHostRanges(ranges, func(cidr string) error { return errs[slices.Index(ranges, cidr)] })
 	for _, s := range skipped {
 		r.log.Error("not blocklisting a lost host's address: Ceph refused it", "volume", id, "range", s.addr, "why", s.why)

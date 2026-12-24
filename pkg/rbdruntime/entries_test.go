@@ -6,13 +6,16 @@ package rbdruntime
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 )
 
@@ -310,5 +313,49 @@ func TestManyFencesShareTheirPasses(t *testing.T) {
 	}
 	if n := passes.Load(); n > each/2 {
 		t.Fatalf("%d obligations took %d passes", 2*each, n)
+	}
+}
+
+// TestAFenceAddsItsEntriesAtOnce: the monitors make about one OSD map a second. The
+// clients of a Fence, of several holders and with and without a session, and the
+// lost host's address go out in one pass.
+func TestAFenceAddsItsEntriesAtOnce(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	releaseLater(t, rt, id)
+	var clients []string
+	for i, mode := range []corev1alpha1.GrantMode{active, target} {
+		req := publishReq("att-"+randHex(6), id, int64(i+1), mode)
+		bound := holderAt(t, rt, req, testHostAddr)
+		user, key, _ := strings.Cut(authorize(t, rt, bound), ":")
+		for range 2 { // As a read-only and a read-write mapping.
+			conn, err := cephtest.Shared(t).ConnectAs(user, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Shutdown()
+		}
+		cs, err := clientsOf(rt, req.GetAttachmentId(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients = append(clients, cs...)
+	}
+	if len(clients) != 4 {
+		t.Fatalf("clients %v, want 4", clients)
+	}
+	passes := 0
+	defer faults.Set("rbdruntime.entries.recorded", func() error { passes++; return nil })()
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 2, Reason: "HostLost", HostAddresses: []string{"192.0.2.177"}}); err != nil {
+		t.Fatal(err)
+	}
+	l := listedUntil(t)
+	for _, addr := range append(clients, "192.0.2.177:0/32") {
+		if _, ok := l[addr]; !ok {
+			t.Errorf("%s is not blocklisted", addr)
+		}
+	}
+	if passes != 1 {
+		t.Fatalf("the entries went out in %d passes, want 1", passes)
 	}
 }

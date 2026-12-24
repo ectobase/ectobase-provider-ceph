@@ -586,6 +586,8 @@ func (r *Runtime) revokeUsers(att string, a *attachment, b *fenceBatch, keep fun
 		if keep != nil && last && a.given() && a.Binding.State == bindingIssued && !a.RaisePending {
 			end = keep
 			a.UserKept = true
+		} else if keep != nil {
+			r.log.Warn("the fenced user is deleted, not kept: a call may still be giving it caps. Its host cannot let go of the volume if its client has to log in again", "volume", ns, "attachment", att, "user", rbdconn.User(att, s))
 		}
 		addrs, err := r.cluster.revokeUser(att, s, ns, end, b.addHolder(holder))
 		if err != nil {
@@ -685,18 +687,13 @@ func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att s
 	if len(unknown) > 0 {
 		return fmt.Errorf("%w, though another attachment of the volume has a credential: %s %s at %s", errAmbiguousClient, unknown[0].what, unknown[0].name(), unknown[0].addr)
 	}
+	last := a.Clients
 	for _, c := range mine {
 		r.log.Info("blocklisting a client of a revoked credential", "volume", id, "attachment", att, "client", c.name(), "addr", c.addr, "what", c.what)
-		if err := add(bareAddr(c.addr)); err != nil {
-			return err
-		}
+		last = mergeAddrs(last, []string{c.addr})
 	}
-	for _, c := range a.Clients {
-		if !b.keys["addr "+c] {
-			if err := add(c); err != nil {
-				return err
-			}
-		}
+	if err := add(last); err != nil {
+		return err
 	}
 	if err := b.establish(); err != nil {
 		return err
