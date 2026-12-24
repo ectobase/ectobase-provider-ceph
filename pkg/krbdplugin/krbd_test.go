@@ -14,6 +14,8 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"math/rand/v2"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -95,6 +97,12 @@ func newVolume(t testing.TB, data []byte) string {
 	return vol
 }
 
+// ownAddress is an address for the clients of one credential, as the provider makes them up.
+func ownAddress() netip.Addr {
+	n := rand.Uint32()
+	return netip.AddrFrom4([4]byte{240 | byte(n>>24), byte(n >> 16), byte(n >> 8), byte(n)})
+}
+
 // stageReq is a Stage request for attachment att of vol, with a fresh user.
 func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.GrantMode, readOnly bool) *volumepluginv1alpha1.StageRequest {
 	t.Helper()
@@ -105,7 +113,7 @@ func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.Gran
 	} else {
 		key = c.NewUser(t, rbdconn.User(att, 1), vol)
 	}
-	conn := rbdconn.Connection{Pool: c.Pool, Namespace: vol, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(att, 1), Key: key}
+	conn := rbdconn.Connection{Pool: c.Pool, Namespace: vol, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(att, 1), Key: key, Address: ownAddress()}
 	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto(), ReadOnly: readOnly}
 }
 
@@ -458,18 +466,35 @@ func (m *undrainedMapper) Suspend(name string, timeout time.Duration) error {
 	return m.devMapper.Suspend(name, timeout)
 }
 
+// lossyKernel is the kernel with a flush that reports what it could not write back.
+type lossyKernel struct {
+	kernel
+	lose atomic.Bool
+}
+
+func (k *lossyKernel) Flush(dev string) error {
+	if err := k.kernel.Flush(dev); err != nil || !k.lose.Load() {
+		return err
+	}
+	return syscall.EIO
+}
+
 func TestConformance(t *testing.T) {
 	requireKrbd(t)
 	c := cephtest.Shared(t)
 	host, dir, boot, dm := newTestHost(t), newStateDir(t), "boot-0", &undrainedMapper{devMapper: &ioctlMapper{dev: "/dev", mknod: mknod}}
 	var n *Plugin
 	var conn grpc.ClientConnInterface
+	unpause := func() {} // Ends the pause of HangFlush, if one is on.
+	var lose *lossyKernel
 	start := func(*testing.T) { // Its rows' own tests end before the next row.
 		var err error
 		if n, err = New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), CertFile: host.certFile, KeyFile: host.keyFile,
 			dm: dm, bootID: func() (string, error) { return boot, nil }, drainTimeout: 3 * time.Second}); err != nil {
 			t.Fatal(err)
 		}
+		lose = &lossyKernel{kernel: n.k}
+		n.k = lose
 		conn = eritest.Serve(t, n.Register)
 	}
 	start(t)
@@ -481,6 +506,7 @@ func TestConformance(t *testing.T) {
 			Restart: start,
 			// The devices of the whole host go, and its boot id is another.
 			Reboot: func(t *testing.T) {
+				unpause() // The devices go by an unmap here, which waits for Ceph.
 				for _, att := range slices.Collect(maps.Keys(n.stagings)) {
 					rebootKrbd(t, n, att)
 				}
@@ -488,6 +514,15 @@ func TestConformance(t *testing.T) {
 				start(t)
 			},
 			FailFlush: func(t *testing.T, _ string) func() { return pauseOSDs(t) },
+			// Made up: Ceph refuses no write of a client that it serves.
+			LoseFlush: func(*testing.T, string) func() {
+				lose.lose.Store(true)
+				return func() { lose.lose.Store(false) }
+			},
+			HangFlush: func(t *testing.T, _ string) (<-chan struct{}, func()) {
+				unpause = pauseOSDs(t)
+				return nil, unpause
+			},
 			CutOff: func(t *testing.T, att string, answered bool) {
 				m := oneMapping(t, n, att)
 				blocklistAddr(t, m.ClientAddr)
@@ -503,7 +538,7 @@ func TestConformance(t *testing.T) {
 				c.NewVolume(t, volumeID, 16<<20)
 			}
 			key := c.NewUser(t, rbdconn.User(attachmentID, 1), volumeID)
-			return rbdconn.Connection{Pool: c.Pool, Namespace: volumeID, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(attachmentID, 1), Key: key}.Proto()
+			return rbdconn.Connection{Pool: c.Pool, Namespace: volumeID, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(attachmentID, 1), Key: key, Address: ownAddress()}.Proto()
 		},
 	})
 }
@@ -533,12 +568,11 @@ func TestKrbdFencedClientStaysCutOff(t *testing.T) {
 }
 
 // fencedClientStaysCutOff is TestKrbdFencedClientStaysCutOff for a Fence
-// of reason. A HostLost Fence names the host's address too, which the
-// provider refuses here: the kernel client runs on the provider's own host.
+// of reason.
 func fencedClientStaysCutOff(t *testing.T, reason string) {
 	c := cephtest.Shared(t)
 	hostB := newTestHost(t)
-	hostB.incarnation = &corev1alpha1.HostIncarnation{Name: "host-B", Uid: "host-B-uid"} // eritest.Bind's.
+	hostB.incarnation = &corev1alpha1.HostIncarnation{Name: "host-B", Uid: "host-B-uid", Generation: "host-B-gen"} // eritest.Bind's.
 	hostB.issue(t)
 	cfg := rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
 		CellCA: func(string) (*x509.CertPool, error) { return hostB.cell.Roots, nil }}
@@ -568,17 +602,14 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	})
 	path := device(t, resp)
 	devID, addr := verifyDevice(t, path, c.Pool, vol, cephtest.Image)
+	addr, _, _ = strings.Cut(addr, "/")
+	addr += "/0" // Its entry: every client that states the address.
 	d := openDev(t, path, false)
 	if _, err := d.WriteAt(pattern(1), 0); err != nil {
 		t.Fatal(err)
 	}
 
-	freq := &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 1, Reason: reason}
-	if reason == "HostLost" {
-		ip, _, _ := strings.Cut(addr, ":")
-		freq.HostAddresses = []string{ip}
-	}
-	if _, err := vr.Fence(ctx, freq); err != nil {
+	if _, err := vr.Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 1, Reason: reason}); err != nil {
 		t.Fatal(err)
 	}
 	// A fenced client's write fails, or, once it has no OSD map to send it

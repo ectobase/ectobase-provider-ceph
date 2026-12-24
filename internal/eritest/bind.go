@@ -16,11 +16,20 @@ import (
 // v4 is an IPv4 address with its port, as a mon_host lists it.
 var v4 = regexp.MustCompile(`\d+\.\d+\.\d+\.\d+:\d+`)
 
+var v6 = regexp.MustCompile(`\[[0-9a-f:]+\]:\d+`)
+
+func firstAddr(monHost string) string {
+	if a := v4.FindString(monHost); a != "" {
+		return a
+	}
+	return v6.FindString(monHost)
+}
+
 // HostAddr is the address this host reaches the cluster of monHost from:
 // the storage address its kernel's and its processes' clients have.
 func HostAddr(t testing.TB, monHost string) string {
 	t.Helper()
-	conn, err := net.Dial("udp4", v4.FindString(monHost)) // sends nothing
+	conn, err := net.Dial("udp", firstAddr(monHost)) // sends nothing
 	if err != nil {
 		t.Fatalf("finding the address toward %s: %v", monHost, err)
 	}
@@ -33,7 +42,7 @@ func HostAddr(t testing.TB, monHost string) string {
 func Bind(pub *volumeruntimev1alpha1.PublishRequest, host, addr string) *volumeruntimev1alpha1.AuthorizeHostRequest {
 	return &volumeruntimev1alpha1.AuthorizeHostRequest{
 		AttachmentId: pub.GetAttachmentId(), VolumeId: pub.GetVolumeId(), Epoch: pub.GetEpoch(), Mode: pub.GetMode(), ReadOnly: pub.GetReadOnly(),
-		Host: &corev1alpha1.HostIncarnation{Name: host, Uid: host + "-uid"}, Addresses: []string{addr},
+		Host: &corev1alpha1.HostIncarnation{Name: host, Uid: host + "-uid", Generation: host + "-gen"}, Addresses: []string{addr},
 		CellUid: "cell-uid", InstanceUid: "instance-uid", MachineEpoch: 1, BindingRevision: 1,
 	}
 }
@@ -56,5 +65,5 @@ func PublishBound(ctx context.Context, vr volumeruntimev1alpha1.VolumeRuntimeCli
 // Promote is the Promote of attachment att on the binding of Bind.
 func Promote(att, vol string, epoch int64, host string) *volumeruntimev1alpha1.PromoteRequest {
 	return &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
-		Host: &corev1alpha1.HostIncarnation{Name: host, Uid: host + "-uid"}, BindingRevision: 1}
+		Host: &corev1alpha1.HostIncarnation{Name: host, Uid: host + "-uid", Generation: host + "-gen"}, BindingRevision: 1}
 }

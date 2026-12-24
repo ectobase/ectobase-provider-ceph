@@ -5,13 +5,17 @@ package endtoend
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
@@ -22,9 +26,13 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
-// mapByHand maps pub's image with the rbd CLI and the credential pub
-// carries, no part of the provider involved, and unmaps it. It returns the
-// CLI's error.
+// v2Addr is a monitor's msgr2 address in a mon_host.
+var v2Addr = regexp.MustCompile(`v2:(\[[0-9a-f:]+\]:\d+|[\d.]+:\d+)`)
+
+// mapByHand maps pub's image with everything that the credential pub carries, no
+// part of the provider involved, and unmaps it. Through sysfs, as the rbd CLI
+// states no address of its own: the monitors do not serve it. It returns the
+// kernel's error.
 func mapByHand(t *testing.T, pub *volumeruntimev1alpha1.PublishResponse) error {
 	t.Helper()
 	conn, err := rbdconn.Parse(pub.GetConnection())
@@ -35,20 +43,37 @@ func mapByHand(t *testing.T, pub *volumeruntimev1alpha1.PublishResponse) error {
 	if err := os.WriteFile(keyfile, []byte(conn.Key), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	image := fmt.Sprintf("%s/%s/%s", conn.Pool, conn.Namespace, conn.Image)
-	out, err := exec.CommandContext(t.Context(), "rbd", "map", image, "--id", conn.User, "--keyfile", keyfile, "--mon-host", conn.MonHost,
-		"--options", "noshare,ms_mode=prefer-crc,mount_timeout=10").CombinedOutput()
+	var mons []string
+	for _, m := range v2Addr.FindAllStringSubmatch(conn.MonHost, -1) {
+		mons = append(mons, m[1])
+	}
+	ip := conn.Address.String()
+	if conn.Address.Is6() {
+		ip = "[" + ip + "]"
+	}
+	add := fmt.Sprintf("%s name=%s,key=client.%[2]s,noshare,ms_mode=prefer-crc,mount_timeout=10,_pool_ns=%s,ip=%s %s %s -", strings.Join(mons, ","), conn.User, conn.Namespace, ip, conn.Pool, conn.Image)
+	out, err := exec.CommandContext(t.Context(), "keyctl", "session", "by-hand", "sh", "-c",
+		`base64 -d < "$0" | keyctl padd ceph "client.$1" @s > /dev/null && echo "$2" > /sys/bus/rbd/add_single_major`, keyfile, conn.User, add).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("rbd map: %w: %s", err, out)
+		return fmt.Errorf("mapping by hand: %w: %s", err, out)
 	}
-	dev := strings.TrimSpace(string(out[strings.LastIndex(strings.TrimSpace(string(out)), "\n")+1:]))
-	info, err := os.ReadFile("/sys/bus/rbd/devices/" + strings.TrimPrefix(filepath.Base(dev), "rbd") + "/config_info")
-	if err != nil || !strings.Contains(string(info), "name="+conn.User+",") {
-		t.Fatalf("%q is not the mapping just made (%v): refusing to unmap it", dev, err)
+	infos, err := filepath.Glob("/sys/bus/rbd/devices/*/config_info")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if out, err := exec.Command("rbd", "unmap", dev).CombinedOutput(); err != nil {
-		t.Fatalf("rbd unmap %s: %v: %s", dev, err, out)
+	for _, path := range infos {
+		if info, err := os.ReadFile(path); err == nil && strings.Contains(string(info), "name="+conn.User+",") {
+			err := error(unix.EBUSY)
+			for deadline := time.Now().Add(time.Minute); errors.Is(err, unix.EBUSY) && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+				err = os.WriteFile("/sys/bus/rbd/remove_single_major", []byte(filepath.Base(filepath.Dir(path))), 0) // udev may still look at the device.
+			}
+			if err != nil {
+				t.Fatalf("unmapping %s: %v", path, err)
+			}
+			return nil
+		}
 	}
+	t.Fatalf("no mapping of %s among %v", conn.User, infos)
 	return nil
 }
 

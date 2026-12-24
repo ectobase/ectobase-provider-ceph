@@ -506,7 +506,7 @@ func newProvidedFixture(t *testing.T) (*krbdFixture, *rbdruntime.Runtime, volume
 	requireKrbd(t)
 	c := cephtest.Shared(t)
 	host := newTestHost(t)
-	host.incarnation = &corev1alpha1.HostIncarnation{Name: "h", Uid: "h-uid"} // eritest.Bind's.
+	host.incarnation = &corev1alpha1.HostIncarnation{Name: "h", Uid: "h-uid", Generation: "h-gen"} // eritest.Bind's.
 	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
 		CellCA: func(string) (*x509.CertPool, error) { return host.cell.Roots, nil }})
 	if err != nil {
