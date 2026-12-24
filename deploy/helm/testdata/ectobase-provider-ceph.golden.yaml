@@ -235,10 +235,11 @@ subjects:
 
 ---
 # Source: ectobase-provider-ceph/templates/volumeplugin.yaml
+# The VolumePlugin of host host-1.
 apiVersion: apps/v1
-kind: DaemonSet
+kind: Deployment
 metadata:
-  name: ectobase-provider-ceph-volumeplugin
+  name: ectobase-provider-ceph-volumeplugin-host-1
   namespace: ectobase-system
   labels:
     app.kubernetes.io/instance: ectobase-provider-ceph
@@ -246,16 +247,18 @@ metadata:
     app.kubernetes.io/name: ectobase-provider-ceph
     app.kubernetes.io/version: "e2e"
     app.kubernetes.io/managed-by: Helm
+    ectobase.dev/volumeplugin-host: host-1
 spec:
+  replicas: 1
+  # Recreate orders a rollout; a pod deleted directly is replaced at once, and
+  # the replacement waits for the lock in the state directory.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/instance: ectobase-provider-ceph
       app.kubernetes.io/component: volumeplugin
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
+      ectobase.dev/volumeplugin-host: host-1
   template:
     metadata:
       labels:
@@ -264,7 +267,9 @@ spec:
         app.kubernetes.io/name: ectobase-provider-ceph
         app.kubernetes.io/version: "e2e"
         app.kubernetes.io/managed-by: Helm
+        ectobase.dev/volumeplugin-host: host-1
     spec:
+      automountServiceAccountToken: false
       # krbd reaches the monitors and OSDs on the host's routes.
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -274,9 +279,9 @@ spec:
         seccompProfile:
           type: Unconfined
       nodeSelector:
-        ectobase.dev/host: "true"
+        kubernetes.io/hostname: worker-1
       initContainers:
-        # Loads rbd and dm_mod (a migration target's device-mapper staging)
+        # Loads rbd and dm_mod (the device over every writable mapping)
         # unless /sys/module has them (files/load-modules.sh), with
         # the image's static sh and modprobe (/opt/ectobase/bin), which the
         # host's /nix/store does not hide.
@@ -307,10 +312,12 @@ spec:
           image: ghcr.io/ectobase/ectobase-ceph-volumeplugin:e2e
           imagePullPolicy: IfNotPresent
           args:
+            - "--cert-file=/etc/ectobase/volumeplugin/tls.crt"
             - "--endpoint=unix:///run/ectobase/plugins/ceph-volume-plugin.sock"
+            - "--key-file=/etc/ectobase/volumeplugin/tls.key"
             - "--log-level=info"
             - "--map-timeout=30s"
-            - "--state-dir=/run/ectobase/ceph-volumeplugin"
+            - "--state-dir=/var/lib/ectobase/ceph-volumeplugin"
           # The VolumePlugin's Identity Probe (readiness) and GetInfo
           # (liveness, --live).
           readinessProbe:
@@ -340,7 +347,169 @@ spec:
               mountPath: /sys
             - name: run
               mountPath: /run/ectobase
+            - name: state
+              mountPath: /var/lib/ectobase/ceph-volumeplugin
+            - name: cert
+              mountPath: /etc/ectobase/volumeplugin
+              readOnly: true
       volumes:
+        # What is and was staged: it must survive a reboot of the host.
+        - name: state
+          hostPath:
+            path: /var/lib/ectobase/ceph-volumeplugin
+            type: DirectoryOrCreate
+        # This host's certificate, and no other host's.
+        - name: cert
+          secret:
+            secretName: ectobase-volumeplugin-host-1
+            defaultMode: 0400
+        - name: dev
+          hostPath:
+            path: /dev
+            type: Directory
+        - name: sys
+          hostPath:
+            path: /sys
+            type: Directory
+        - name: run
+          hostPath:
+            path: /run/ectobase
+            type: DirectoryOrCreate
+        - name: modules
+          hostPath:
+            path: /lib/modules
+            type: Directory
+
+---
+# Source: ectobase-provider-ceph/templates/volumeplugin.yaml
+# The VolumePlugin of host host-2.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ectobase-provider-ceph-volumeplugin-host-2
+  namespace: ectobase-system
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumeplugin
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+    ectobase.dev/volumeplugin-host: host-2
+spec:
+  replicas: 1
+  # Recreate orders a rollout; a pod deleted directly is replaced at once, and
+  # the replacement waits for the lock in the state directory.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: ectobase-provider-ceph
+      app.kubernetes.io/component: volumeplugin
+      ectobase.dev/volumeplugin-host: host-2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: ectobase-provider-ceph
+        app.kubernetes.io/component: volumeplugin
+        app.kubernetes.io/name: ectobase-provider-ceph
+        app.kubernetes.io/version: "e2e"
+        app.kubernetes.io/managed-by: Helm
+        ectobase.dev/volumeplugin-host: host-2
+    spec:
+      automountServiceAccountToken: false
+      # krbd reaches the monitors and OSDs on the host's routes.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # Privileged containers run Unconfined whatever the profile, so the
+      # pod says so. (RuntimeDefault would refuse a mapping's keyring calls.)
+      securityContext:
+        seccompProfile:
+          type: Unconfined
+      nodeSelector:
+        kubernetes.io/hostname: worker-2
+      initContainers:
+        # Loads rbd and dm_mod (the device over every writable mapping)
+        # unless /sys/module has them (files/load-modules.sh), with
+        # the image's static sh and modprobe (/opt/ectobase/bin), which the
+        # host's /nix/store does not hide.
+        - name: modules
+          image: ghcr.io/ectobase/ectobase-ceph-volumeplugin:e2e
+          imagePullPolicy: IfNotPresent
+          command:
+            - /opt/ectobase/bin/sh
+            - -c
+            - "#!/bin/sh\n# Copyright ectobase contributors\n# SPDX-License-Identifier: Apache-2.0\n#\n# load-modules.sh MODULE...: the volumeplugin's init container. Loads each\n# module that /sys/module lacks with modprobe, from the host's module tree\n# mounted at /lib/modules. A loaded (or built-in) module is skipped: kmod\n# fails even for a loaded module when the tree lacks it (NixOS's\n# /lib/modules is empty).\nset -eu\nfor m in \"$@\"; do\n  if [ -d \"/sys/module/$m\" ]; then\n    echo \"$m is loaded\"\n  else\n    modprobe \"$m\"\n    echo \"loaded $m\"\n  fi\ndone\n"
+            - load-modules.sh
+            - rbd
+            - dm_mod
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: modules
+              mountPath: /lib/modules
+              readOnly: true
+      containers:
+        - name: volumeplugin
+          image: ghcr.io/ectobase/ectobase-ceph-volumeplugin:e2e
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--cert-file=/etc/ectobase/volumeplugin/tls.crt"
+            - "--endpoint=unix:///run/ectobase/plugins/ceph-volume-plugin.sock"
+            - "--key-file=/etc/ectobase/volumeplugin/tls.key"
+            - "--log-level=info"
+            - "--map-timeout=30s"
+            - "--state-dir=/var/lib/ectobase/ceph-volumeplugin"
+          # The VolumePlugin's Identity Probe (readiness) and GetInfo
+          # (liveness, --live).
+          readinessProbe:
+            exec:
+              command: [ectobase-ceph-volumeplugin, probe, "--endpoint=unix:///run/ectobase/plugins/ceph-volume-plugin.sock"]
+            periodSeconds: 10
+            timeoutSeconds: 10
+          livenessProbe:
+            exec:
+              command: [ectobase-ceph-volumeplugin, probe, --live, "--endpoint=unix:///run/ectobase/plugins/ceph-volume-plugin.sock"]
+            periodSeconds: 20
+            timeoutSeconds: 10
+            failureThreshold: 3
+          resources:
+            limits:
+              memory: 256Mi
+            requests:
+              cpu: 50m
+              memory: 64Mi
+          # Mapping needs CAP_SYS_ADMIN and a writable /sys/bus/rbd.
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: dev
+              mountPath: /dev
+            - name: sys
+              mountPath: /sys
+            - name: run
+              mountPath: /run/ectobase
+            - name: state
+              mountPath: /var/lib/ectobase/ceph-volumeplugin
+            - name: cert
+              mountPath: /etc/ectobase/volumeplugin
+              readOnly: true
+      volumes:
+        # What is and was staged: it must survive a reboot of the host.
+        - name: state
+          hostPath:
+            path: /var/lib/ectobase/ceph-volumeplugin
+            type: DirectoryOrCreate
+        # This host's certificate, and no other host's.
+        - name: cert
+          secret:
+            secretName: ectobase-volumeplugin-host-2
+            defaultMode: 0400
         - name: dev
           hostPath:
             path: /dev
@@ -405,6 +574,7 @@ spec:
             - "--blocklist-duration=2h30m"
             - "--call-timeout=30s"
             - "--capacity=100Gi"
+            - "--cell-ca=6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01=/etc/ectobase/cell-ca/6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01/ca.crt"
             - "--ceph-conf=/etc/ceph/ceph.conf"
             - "--ceph-keyring=/etc/ceph/keyring"
             - "--ceph-pool=ectobase"
@@ -479,6 +649,9 @@ spec:
               mountPath: /run/ectobase
             - name: tmp
               mountPath: /tmp
+            - name: cell-ca-0
+              mountPath: /etc/ectobase/cell-ca/6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01
+              readOnly: true
       volumes:
         - name: ceph-conf
           secret:
@@ -493,6 +666,11 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        - name: cell-ca-0
+          secret:
+            secretName: ceph-a-cell-a-ca
+            items: [{key: ca.crt, path: ca.crt}]
+            defaultMode: 0440
 ---
 # Source: ectobase-provider-ceph/templates/register.yaml
 apiVersion: batch/v1

@@ -151,6 +151,12 @@ data:
   cells.yaml: |
     {{- $config | nindent 4 }}
 {{- end }}
+{{- $cas := list }}
+{{- range .cellCAs }}
+{{- $uid := required "volumePools[].cellCAs[].uid is required: the UID of the ComputeCell in central" .uid }}
+{{- $cas = append $cas (printf "%s=/etc/ectobase/cell-ca/%s/ca.crt" $uid $uid) }}
+{{- end }}
+{{- $_ := set $flags "cell-ca" $cas }}
 {{- if include "ectobase.bool" (list $.Values.volumeprovider.enableDelegation "volumeprovider.enableDelegation") }}
 {{- $_ := set $flags "enable-delegation" true }}
 {{- end }}
@@ -256,6 +262,11 @@ spec:
               mountPath: /run/ectobase
             - name: tmp
               mountPath: /tmp
+            {{- range $i, $ca := .cellCAs }}
+            - name: cell-ca-{{ $i }}
+              mountPath: /etc/ectobase/cell-ca/{{ $ca.uid }}
+              readOnly: true
+            {{- end }}
             {{- if $cells }}
             {{- include "ectobase.cellMounts" $cells | nindent 12 }}
             {{- end }}
@@ -273,6 +284,13 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        {{- range $i, $ca := .cellCAs }}
+        - name: cell-ca-{{ $i }}
+          secret:
+            secretName: {{ required "volumePools[].cellCAs[].secret is required" $ca.secret }}
+            items: [{key: ca.crt, path: ca.crt}]
+            defaultMode: 0440
+        {{- end }}
         {{- if $cells }}
         {{- include "ectobase.cellVolumes" (list $cells (printf "%s-cells" $name)) | nindent 8 }}
         {{- end }}

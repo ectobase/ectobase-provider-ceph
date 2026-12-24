@@ -9,16 +9,18 @@
 # outlive a restart or stop of the agent, which re-adopts them from sysfs.
 # KillMode=process keeps a stop from touching anything but the agent.
 #
-# The hypervisor opens the staged /dev/rbd<N> devices. Without
+# The hypervisor opens the staged devices (/dev/mapper/ectobase-*). Without
 # --device-group they are root's, mode 0600, and the hypervisor must run as
 # root; with --device-group=<group> (e.g. kvm) they are of that group, mode
 # 0660 (deploy/udev has a udev rule that sets the same, belt and braces).
 # The VolumePlugin socket (--endpoint) is 0600: only root may connect,
 # so core's computelet runs as root.
 #
-# The state directory is on /run (tmpfs): a reboot clears the node's state
-# together with the mappings. The node-tier tombstones and active epochs
-# start afresh; the central tier's fencing still holds.
+# The state directory must survive a reboot: it tells which volumes the host
+# had, so that it does not sign that a volume it lost with the reboot is flushed.
+#
+# The certificate is the host's volume plugin's, issued by the cell's CA (core's
+# docs/deployment.md). Only root may read its key.
 
 [Unit]
 Description=ectobase Ceph VolumePlugin
@@ -28,7 +30,7 @@ Wants=network-online.target
 [Service]
 ExecStartPre=-/sbin/modprobe rbd
 ExecStartPre=-/sbin/modprobe dm_mod
-ExecStart=/usr/bin/ectobase-ceph-volumeplugin
+ExecStart=/usr/bin/ectobase-ceph-volumeplugin --cert-file=/etc/ectobase/volumeplugin/tls.crt --key-file=/etc/ectobase/volumeplugin/tls.key
 KillMode=process
 Restart=always
 

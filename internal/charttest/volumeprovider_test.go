@@ -4,6 +4,7 @@
 package charttest_test
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -202,5 +203,22 @@ func TestTheChartRegistersThePools(t *testing.T) {
 	out := charttest.RenderError(t, chart, "--namespace", providerNamespace, "--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p"}}]`)
 	if !strings.Contains(out, "another namespace than ectobase-providers") {
 		t.Errorf("a release in the providers' namespace: %s", out)
+	}
+}
+
+// Each cell's CA is a file of its own Secret, named by the cell's UID.
+func TestCellCAs(t *testing.T) {
+	objs := pool(t, "--set-json", `volumePools[0].cellCAs=[{"uid":"`+uidA+`","secret":"ca-a"},{"uid":"`+uidB+`","secret":"ca-b"}]`)
+	d := charttest.Find(t, objs, "Deployment", deployment)
+	_, volumes, paths := pod(t, d, "volumeprovider")
+	args := charttest.ContainerArgs(t, d, "volumeprovider")
+	for i, ca := range []struct{ uid, secret string }{{uidA, "ca-a"}, {uidB, "ca-b"}} {
+		v := fmt.Sprintf("cell-ca-%d", i)
+		if s, _, _ := unstructured.NestedString(volumes[v], "secret", "secretName"); s != ca.secret {
+			t.Errorf("the CA of cell %s is of Secret %q", ca.uid, s)
+		}
+		if want := "--cell-ca=" + ca.uid + "=" + paths[v] + "/ca.crt"; !slices.Contains(args, want) {
+			t.Errorf("args %q lack %s", args, want)
+		}
 	}
 }

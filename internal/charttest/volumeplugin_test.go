@@ -4,6 +4,8 @@
 package charttest_test
 
 import (
+	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,7 +18,61 @@ const chart = "../../deploy/helm/ectobase-provider-ceph"
 
 func volumeplugin(t *testing.T, args ...string) *unstructured.Unstructured {
 	t.Helper()
-	return charttest.Find(t, charttest.Render(t, chart, args...), "DaemonSet", charttest.Release+"-volumeplugin")
+	args = append([]string{"--set", "volumeplugin.enabled=true", "--set-json", hosts}, args...)
+	return charttest.Find(t, charttest.Render(t, chart, args...), "Deployment", charttest.Release+"-volumeplugin-h1")
+}
+
+const hosts = `volumeplugin.hosts=[{"name":"h1","node":"n1"},{"name":"h2","node":"n2"}]`
+
+// Each host has a Deployment of its own, on its node, with its own certificate,
+// and its state on a path of the host's disk.
+func TestVolumepluginPerHost(t *testing.T) {
+	objs := charttest.Render(t, chart, "--set", "volumeplugin.enabled=true", "--set-json", hosts, "--set", "volumeplugin.nodeSelector.a=b")
+	for host, node := range map[string]string{"h1": "n1", "h2": "n2"} {
+		d := charttest.Find(t, objs, "Deployment", charttest.Release+"-volumeplugin-"+host)
+		if s, _, _ := unstructured.NestedString(d.Object, "spec", "strategy", "type"); s != "Recreate" {
+			t.Errorf("strategy %q of %s, want Recreate: two plugins would write one state", s, host)
+		}
+		if sel, _, _ := unstructured.NestedStringMap(d.Object, "spec", "template", "spec", "nodeSelector"); sel["kubernetes.io/hostname"] != node || sel["a"] != "b" {
+			t.Errorf("node selector %v of %s", sel, host)
+		}
+		match, _, _ := unstructured.NestedStringMap(d.Object, "spec", "selector", "matchLabels")
+		labels, _, _ := unstructured.NestedStringMap(d.Object, "spec", "template", "metadata", "labels")
+		if match["ectobase.dev/volumeplugin-host"] != host || labels["ectobase.dev/volumeplugin-host"] != host {
+			t.Errorf("%s selects %v of %v", host, match, labels)
+		}
+		c := charttest.Container(t, d, "volumeplugin")
+		if s, _, _ := unstructured.NestedString(volume(t, d, "cert"), "secret", "secretName"); s != "ectobase-volumeplugin-"+host || mount(c, "cert")["mountPath"] != "/etc/ectobase/volumeplugin" {
+			t.Errorf("%s's certificate is of Secret %q, mounted %v", host, s, mount(c, "cert"))
+		}
+		const state = "/var/lib/ectobase/ceph-volumeplugin"
+		if p := hostPath(t, volume(t, d, "state")); p != state || mount(c, "state")["mountPath"] != state {
+			t.Errorf("%s's state is on %q, mounted %v", host, p, mount(c, "state"))
+		}
+		args := charttest.ContainerArgs(t, d, "volumeplugin")
+		for _, a := range []string{"--state-dir=" + state, "--cert-file=/etc/ectobase/volumeplugin/tls.crt", "--key-file=/etc/ectobase/volumeplugin/tls.key"} {
+			if !slices.Contains(args, a) {
+				t.Errorf("%s's args %q lack %s", host, args, a)
+			}
+		}
+	}
+	for _, o := range charttest.Render(t, chart) {
+		if strings.Contains(o.GetName(), "volumeplugin") {
+			t.Errorf("without volumeplugin.enabled the render has %s %s", o.GetKind(), o.GetName())
+		}
+	}
+	for what, set := range map[string]string{
+		"volumeplugin.hosts is required":             `volumeplugin.hosts=[]`,
+		"volumeplugin.hosts[].node is required":      `volumeplugin.hosts=[{"name":"h1"}]`,
+		"two of volumeplugin.hosts have the node n1": `volumeplugin.hosts=[{"name":"h1","node":"n1"},{"name":"h2","node":"n1"}]`,
+		"volumeplugin.flags.state-dir is required":   `volumeplugin={"enabled":true,"hosts":[{"name":"h1","node":"n1"}],"flags":{"state-dir":""}}`,
+		"two of volumeplugin.hosts have the name h1": `volumeplugin.hosts=[{"name":"h1","node":"n1"},{"name":"h1","node":"n2"}]`,
+	} {
+		out, err := exec.Command("helm", "template", "x", chart, "--set", "volumeplugin.enabled=true", "--set-json", set).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), what) {
+			t.Errorf("%s: %v, %s; want %q", set, err, out, what)
+		}
+	}
 }
 
 // volume returns a pod's volume by name, or nil.

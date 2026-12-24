@@ -1,5 +1,8 @@
 # The volumeplugin on NixOS hosts: the init container loads rbd from the
 # booted system's module tree, whose symlinks point into /nix/store.
 volumeplugin:
+  enabled: true
+  hosts:
+    - {name: host-1, node: worker-1}
   modulesPath: /run/booted-system/kernel-modules/lib/modules
   hostNixStore: true

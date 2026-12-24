@@ -24,6 +24,13 @@ image:
 #       capacity: 1Ti
 #       ceph-pool: ectobase
 #       ceph-user: ectobase
+#     # The CAs of the cells whose hosts use the pool, served directly or not:
+#     # without a cell's, a volume leaves its hosts only by a Fence. secret, of
+#     # ectobase-providers, has the cell's CA as ca.crt; no two cells may share
+#     # one. A replaced CA needs no restart, a new entry does.
+#     cellCAs:
+#       - uid: 6e6a4a1c-...       # the ComputeCell's metadata.uid in central
+#         secret: ceph-a-cell-a-ca
 #     # The cells the volumeprovider serves directly, besides central (core's
 #     # docs/deployment.md, "A provider that serves cells directly"). A change
 #     # restarts it; a renewed certificate does not.
@@ -133,10 +140,22 @@ egressPolicy:
   enabled: false
   others: []
 
-# The krbd VolumePlugin on every host (DaemonSet), next to core's computelet.
+# The krbd VolumePlugin on a cell's hosts, next to core's computelets: one
+# Deployment per entry of hosts, pinned to its node.
 volumeplugin:
-  enabled: true
+  enabled: false
   image: ectobase-ceph-volumeplugin
+  # The hosts, as in core's cell.hosts. Each mounts only the Secret
+  # ectobase-volumeplugin-<name> of the release's namespace (tls.crt, tls.key):
+  # the certificate of the host's volume plugin, issued by the cell's CA (CN
+  # system:volumeplugin:<name>, O ectobase:volume-plugins, extended key usage
+  # code signing; core's docs/deployment.md). It signs what the host says when it
+  # lets go of a volume, so whoever has its key can free the host's volumes for
+  # another writer. A renewed certificate needs no restart.
+  hosts: []
+  # - name: host-1
+  #   node: worker-1
+  # Further node selection, besides the host's node.
   nodeSelector: {}
   tolerations: []
   # The VolumePlugin's and the init container's.
@@ -159,5 +178,7 @@ volumeplugin:
     endpoint: unix:///run/ectobase/plugins/ceph-volume-plugin.sock
     log-level: info
     map-timeout: 30s
-    state-dir: /run/ectobase/ceph-volumeplugin
+    # A path of the host, mounted, that survives a reboot. The binary refuses
+    # one in memory.
+    state-dir: /var/lib/ectobase/ceph-volumeplugin
   extraArgs: []
