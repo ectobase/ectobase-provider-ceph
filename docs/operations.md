@@ -813,8 +813,22 @@ listed until 2106-02-07T06:28:15Z, the latest expiry Ceph represents.
 
 **The guarantee:** when Fence returns, every client of a fenced user that
 has a monitor session, was seen with one (*Host bindings*), watches the
-image or owns its lock is cut off: its I/O fails with `-108`; each OSD refuses it once it has the new OSD map,
-which the next holder's operations carry. It stays cut off until its host says,
+image or owns its lock is cut off: its I/O fails with `-108`. Fence waits until the
+monitors have the entry in the OSD map, not until every OSD has that map. Each OSD
+refuses the client once it does, and it does before it serves an operation of the
+next holder, which carries that map's epoch or a later one. So from the next holder's
+first operation on a piece of data, no write of a fenced client takes effect there.
+An earlier one counts as from before the crash: a write that depends on another is
+only sent once that one was acknowledged, so whoever sees the later one sees the
+earlier one too. That a new client never gets an older map from another monitor is
+read from Ceph's source (`src/mon/Paxos.cc`: an update ends the read leases), and not
+tested with several monitors.
+
+Whoever adds an operation that reads or freezes a whole image after a Fence (a
+snapshot, a copy) must first make sure that every OSD of the image has that map. The
+provider has none today.
+
+The client stays cut off until its host says,
 signed, that the client is gone (*How a holder ends*), or an
 operator releases the obligation on evidence that it can no longer write:
 not until a time, a restart of the provider, Unfence, an Unpublish without a
