@@ -33,7 +33,7 @@ type krbdFixture struct {
 
 func newKrbdFixture(t *testing.T) *krbdFixture {
 	t.Helper()
-	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: t.TempDir()}, vol: newVolume(t, nil)}
+	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: newStateDir(t)}, vol: newVolume(t, nil)}
 	f.restart(t)
 	f.req = stageReq(t, f.vol, newID("att"), 1, active, false)
 	resp, err := f.n.Stage(t.Context(), f.req)
@@ -231,7 +231,7 @@ func TestKrbdUnstageAfterAFence(t *testing.T) {
 	}
 	t.Cleanup(rt.Close)
 	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
-	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: t.TempDir()}, vol: newID("vol")}
+	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: newStateDir(t)}, vol: newID("vol")}
 	f.restart(t)
 	if _, err := vr.CreateVolume(t.Context(), &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: f.vol, SizeBytes: 16 << 20}); err != nil {
 		t.Fatal(err)
@@ -247,6 +247,9 @@ func TestKrbdUnstageAfterAFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.dev = device(t, resp)
+	if err := InitState(t.TempDir()); err == nil {
+		t.Fatal("a host with a volume passes as new")
+	}
 	clients := f.clients(t)
 	d := f.cached(t, pattern(1), 0)
 	if _, err := vr.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "Manual"}); err != nil {

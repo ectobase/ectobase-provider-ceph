@@ -107,7 +107,7 @@ func TestKrbdStepTimes(t *testing.T) {
 		t.Skip(timesEnv + " is not set")
 	}
 	s := &stepTimes{took: map[string][]time.Duration{}}
-	host, dir := newTestHost(t), t.TempDir()
+	host, dir := newTestHost(t), newStateDir(t)
 	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), CertFile: host.certFile, KeyFile: host.keyFile,
 		kernel: timedKernel{&sysfsKernel{bus: "/sys/bus/rbd", dev: "/dev", mapTimeout: 30 * time.Second, mknod: mknod, log: slog.New(slog.DiscardHandler)}, s},
 		dm:     timedMapper{&ioctlMapper{dev: "/dev", mknod: mknod}, s}})

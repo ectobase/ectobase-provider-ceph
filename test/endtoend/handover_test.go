@@ -78,6 +78,9 @@ func newHost(t *testing.T, name string) *host {
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	h := &host{name: name, dir: dir, opts: krbdplugin.Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(t.Output(), nil))}}
 	h.opts.CertFile, h.opts.KeyFile = cellCA(t).IssuePlugin(t, name, dir)
+	if err := krbdplugin.InitState(dir); err != nil {
+		t.Fatal(err)
+	}
 	h.restart(t)
 	return h
 }

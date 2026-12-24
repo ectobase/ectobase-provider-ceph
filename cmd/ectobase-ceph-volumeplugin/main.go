@@ -34,10 +34,14 @@ func runMain(args []string) int {
 	if len(args) > 0 && args[0] == "probe" {
 		return probe.Run(args[1:], defaultEndpoint, os.Stderr)
 	}
+	if len(args) > 0 && args[0] == "state" {
+		return runState(args[1:])
+	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeplugin [--endpoint=unix:///...] [--state-dir=DIR] [--cert-file=FILE --key-file=FILE] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeplugin probe [--endpoint=unix:///...] [--live] [--timeout=5s]")
+		fmt.Fprintln(os.Stderr, stateUsage)
 		return 0
 	}
 	if err != nil {
@@ -53,6 +57,28 @@ func runMain(args []string) int {
 	}
 	if err := run(ctx, c, log); err != nil {
 		log.Error("running the VolumePlugin", "error", err)
+		return 1
+	}
+	return 0
+}
+
+const stateUsage = "       ectobase-ceph-volumeplugin state init [--state-dir=DIR]"
+
+// runState runs `state init`, the word that this host is new. Never run it by
+// itself at a start: a host that lost its state looks new.
+func runState(args []string) int {
+	fs := flag.NewFlagSet("state init", flag.ContinueOnError)
+	dir := fs.String("state-dir", krbdplugin.DefaultStateDir, "The plugin's --state-dir.")
+	if len(args) == 0 || args[0] != "init" || fs.Parse(args[1:]) != nil || fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "usage:\n"+stateUsage)
+		return 2
+	}
+	err := krbdplugin.CheckStateDir(*dir)
+	if err == nil {
+		err = krbdplugin.InitState(*dir)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "state init:", err)
 		return 1
 	}
 	return 0

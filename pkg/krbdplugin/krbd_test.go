@@ -66,7 +66,7 @@ func requireKrbd(t testing.TB) {
 // newPlugin is a Plugin on the real kernel, its state in a fresh directory.
 func newPlugin(t testing.TB) (*Plugin, string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := newStateDir(t)
 	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
@@ -452,7 +452,7 @@ func (m *undrainedMapper) Suspend(name string, timeout time.Duration) error {
 func TestConformance(t *testing.T) {
 	requireKrbd(t)
 	c := cephtest.Shared(t)
-	host, dir, boot, dm := newTestHost(t), t.TempDir(), "boot-0", &undrainedMapper{devMapper: &ioctlMapper{dev: "/dev", mknod: mknod}}
+	host, dir, boot, dm := newTestHost(t), newStateDir(t), "boot-0", &undrainedMapper{devMapper: &ioctlMapper{dev: "/dev", mknod: mknod}}
 	var n *Plugin
 	var conn grpc.ClientConnInterface
 	start := func(t *testing.T) {

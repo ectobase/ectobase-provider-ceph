@@ -51,6 +51,8 @@ type Plugin struct {
 	// records outlive the stagings: one for each attachment ever staged here.
 	records map[string]*record
 	bootID  string
+	// incomplete is nodeState.Incomplete.
+	incomplete bool
 	// probes are the reads of probe that wait for an answer, by attachment.
 	probes map[string]chan error
 	// background are the calls of settleLater.
@@ -98,6 +100,8 @@ func New(opts Options) (*Plugin, error) {
 		stagings: map[string]*staging{},
 		records:  map[string]*record{},
 		probes:   map[string]chan error{},
+
+		incomplete: st.Incomplete,
 	}
 	if n.bootID, err = opts.bootID(); err != nil {
 		return nil, fmt.Errorf("reading the boot id: %w", err)
@@ -122,6 +126,16 @@ func New(opts Options) (*Plugin, error) {
 		if err := n.update(n.afterReboot); err != nil {
 			return nil, err
 		}
+	}
+	if !n.incomplete {
+		// Left over, it would speak for a state that is lost later.
+		if _, err := takeInit(opts.StateDir); err != nil {
+			return nil, err
+		}
+	} else if ok, err := n.complete(); err != nil {
+		return nil, err
+	} else if !ok {
+		n.log.Error("the plugin has no state: nothing is staged, and no release is clean, until `state init` says that this host is new (docs/operations.md)", "stateDir", opts.StateDir)
 	}
 	for att, rec := range n.records {
 		if rec.Flush == flushStarted && !rec.Drained {
@@ -366,6 +380,11 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 		return nil, err
 	}
 	defer unlock()
+	if ok, err := n.complete(); err != nil {
+		return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
+	} else if !ok {
+		return nil, status.Errorf(codes.Unavailable, "staging %s: the host's volume plugin has no state, and nobody said that the host is new (`state init`, docs/operations.md)", att)
+	}
 	n.mu.Lock()
 	stored, rec := n.stagings[att], n.records[att]
 	n.mu.Unlock()
@@ -591,6 +610,27 @@ func (n *Plugin) update(change func()) error {
 	return n.persist()
 }
 
+// complete reports whether the state knows every attachment this host ever
+// staged. An incomplete one is complete once InitState's word is there. The word
+// is used up first: a crash in between costs the word, and nothing else.
+func (n *Plugin) complete() (bool, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.incomplete {
+		return true, nil
+	}
+	if ok, err := takeInit(n.opts.StateDir); err != nil || !ok {
+		return false, err
+	}
+	n.incomplete = false
+	if err := n.persist(); err != nil {
+		n.incomplete = true
+		return false, err
+	}
+	n.log.Warn("this host is new to the plugin, by the word of `state init`")
+	return true, nil
+}
+
 // persist writes the node state. The caller holds n.mu.
 func (n *Plugin) persist() error {
 	st := &nodeState{
@@ -599,6 +639,8 @@ func (n *Plugin) persist() error {
 		Subjects: map[string]subject.SubjectState{},
 		Stagings: map[string]stagingState{},
 		Records:  n.records,
+
+		Incomplete: n.incomplete,
 	}
 	for _, subj := range n.tracker.SubjectIDs() {
 		if s, ok := n.tracker.Snapshot(subj); ok {

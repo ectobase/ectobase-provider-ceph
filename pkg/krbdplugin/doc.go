@@ -29,7 +29,8 @@
 // repeated Unstage says the same. Mappings outlive the agent and are re-adopted
 // from sysfs. A reboot of the host takes the mappings and leaves the state, so
 // that the plugin then says that it does not know how a guest's last writes
-// ended. Without its state it would say that it never staged what it had: the
+// ended. A state that is lost is not a new host's: until somebody says that the
+// host is new (InitState), nothing is staged and no release is clean. The
 // directory must be on a disk (CheckStateDir).
 //
 // The agent needs root (CAP_SYS_ADMIN) to map and unmap.

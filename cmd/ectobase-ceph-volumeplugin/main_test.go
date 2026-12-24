@@ -112,3 +112,27 @@ func TestStateMustSurviveAReboot(t *testing.T) {
 		t.Fatalf("the plugin with its state in memory exited %d, want 1", got)
 	}
 }
+
+// TestStateInit: the word that a host is new is given by hand, for a state
+// directory that lasts.
+func TestStateInit(t *testing.T) {
+	// The package's directory is on a disk, a temporary one maybe not.
+	dir, err := os.MkdirTemp(".", "state-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	for _, tc := range []struct {
+		args []string
+		want int
+	}{
+		{[]string{"state"}, 2},
+		{[]string{"state", "reset"}, 2},
+		{[]string{"state", "init", "--state-dir=" + dir, "x"}, 2},
+		{[]string{"state", "init", "--state-dir=" + dir}, 0},
+	} {
+		if got := runMain(tc.args); got != tc.want {
+			t.Errorf("%v: exit %d, want %d", tc.args, got, tc.want)
+		}
+	}
+}

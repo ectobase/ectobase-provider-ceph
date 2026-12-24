@@ -11,11 +11,15 @@ import (
 	"path/filepath"
 
 	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 const (
 	// stateFile is the node's state, in the state directory.
 	stateFile = "node.json"
+	// initFile is InitState's word, until the plugin takes it.
+	initFile = "initialized"
 	// stateVersion 4: records of what each attachment's end is worth.
 	stateVersion = 4
 )
@@ -26,6 +30,9 @@ type nodeState struct {
 	// BootID is the host's boot the state was written in: with another one,
 	// every staging in it is gone.
 	BootID string `json:"bootID"`
+	// Incomplete: the state began without InitState's word, so the host may have
+	// had attachments that are not in it. Nothing is staged until the word comes.
+	Incomplete bool `json:"incomplete,omitempty"`
 	// Subjects are the node-tier tracker's subjects.
 	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
 	// Stagings are the live and the pending stagings, by attachment id.
@@ -56,8 +63,8 @@ type stagingState struct {
 }
 
 // record is what an attachment's end on this host is worth (unstage.go). It
-// outlives the staging, a restart and a reboot. No record: this host never
-// staged the attachment.
+// outlives the staging, a restart and a reboot. No record in a complete state:
+// this host never staged the attachment.
 type record struct {
 	VolumeID string `json:"volumeID"`
 	Epoch    int64  `json:"epoch"`
@@ -91,11 +98,64 @@ const (
 	flushDone    flushState = "done"
 )
 
-// loadState reads the node's state; a missing file is an empty state.
+// InitState says that this host is new to its volume plugin: whatever the state
+// in dir does not know, was never here. Only who set the host up knows that, or
+// who saw to it, after the state was lost, that every attachment of the host
+// ended. It refuses while an attachment is mapped, and does nothing for a state
+// that is complete. A running plugin takes the word at its next call.
+func InitState(dir string) error {
+	ms, err := (&sysfsKernel{bus: "/sys/bus/rbd"}).Mappings()
+	if err != nil {
+		return err
+	}
+	for _, m := range ms {
+		if att, ok := rbdconn.AttachmentOfUser(m.User); ok {
+			return fmt.Errorf("the host is not new: attachment %s is mapped as rbd device %d", att, m.ID)
+		}
+	}
+	return writeInit(dir)
+}
+
+func writeInit(dir string) error {
+	if st, err := loadState(dir); err != nil || !st.Incomplete {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, initFile), os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// takeInit removes InitState's word for good, and reports whether there was one.
+func takeInit(dir string) (bool, error) {
+	err := os.Remove(filepath.Join(dir, initFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// loadState reads the node's state. Without a file it is empty, and incomplete:
+// a lost state looks like a new host's.
 func loadState(dir string) (*nodeState, error) {
 	b, err := os.ReadFile(filepath.Join(dir, stateFile))
 	if errors.Is(err, os.ErrNotExist) {
-		return &nodeState{Version: stateVersion}, nil
+		return &nodeState{Version: stateVersion, Incomplete: true}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -140,13 +200,5 @@ func saveState(dir string, st *nodeState) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	err = d.Sync()
-	if cerr := d.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return syncDir(dir)
 }

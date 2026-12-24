@@ -55,7 +55,8 @@ Both are supported, for each part.
     `/sys/bus/rbd`), in the host network (krbd reaches the monitors and OSDs on
     the host's routes), with the host's `/dev`, `/sys`, `/run/ectobase` (the
     socket) and `volumeplugin.flags.state-dir` (the state, which must survive a
-    reboot). Core's computelet finds its socket
+    reboot). A new host stages nothing until `state init` ran on it once (*A new
+    host* below). Core's computelet finds its socket
     (`volumeplugin.flags.endpoint`) in its `--plugin-dir`,
     `/run/ectobase/plugins`; nothing else belongs in that directory.
   - Loading `rbd` and `dm_mod`: an init container (`files/load-modules.sh`) runs
@@ -535,6 +536,25 @@ Requirements:
   the kernel's boot id, and says from then on of each volume that was mapped
   read-write that writes may be missing (`UNSURE`, not settled). Core
   recovers such a volume with a Fence.
+- **A new host.** A plugin that starts without its state stages nothing
+  (`Unavailable`), and signs `UNSURE`, not settled, for whatever it is asked to
+  let go of: a state directory that was deleted, replaced or not mounted looks
+  the same as a new one. Say once per host, when it is set up, that it is new:
+
+  ```
+  kubectl -n <namespace> exec deploy/<release>-volumeplugin-<host> -- ectobase-ceph-volumeplugin state init
+  ```
+
+  (or run `ectobase-ceph-volumeplugin state init` on the host; `--state-dir` as the
+  plugin's). A running plugin needs no restart. Never put it in a start script: it
+  would say the same after a loss.
+
+  **After a loss** look for the old directory first, a wrong mount for example:
+  with it back, restart the plugin. Else take the host out of service, end every
+  attachment it had (each needs a `Fence`), and only then run `state init`. It
+  refuses while an attachment is still mapped; it cannot see one that was unmapped
+  or that a reboot took. An older copy of the state is worse than none: the plugin
+  takes it for complete.
 - **The state grows** by a few hundred bytes for each attachment ever staged on
   the host, and is written anew at every Stage, Promote and Unstage: nothing
   prunes it yet.
@@ -649,7 +669,7 @@ The release is then `RELEASE_REQUIRED` until a Fence.
 | the client was fenced, and has to authenticate again | its user is gone, so it may get no answer any more. The plugin cannot tell that from a cluster out of reach: `Unavailable` until the host reboots |
 | the host rebooted with the volume mapped | `UNSURE`, not settled: what the guest had written last may never have left the host. This stays so if the volume is staged again. That fails first, though, as the image's lock is still the old client's (*Locks* above) |
 | the plugin dies during the flush | `UNSURE`: the kernel reports a failed write once |
-| the state directory was lost | for a device that is still there `UNSURE`; for one that is gone the plugin cannot know, and says `NEVER_STAGED`. **Never delete the state directory of a host that had volumes** |
+| the state directory was lost | `UNSURE`, not settled, for every attachment that the plugin has no record of, whether its device is still there or not (*A new host* below) |
 
 A volume that is read-only, or a migration target before its `Promote`, had no
 writes: it is `FLUSHED` in any case, also after a reboot.

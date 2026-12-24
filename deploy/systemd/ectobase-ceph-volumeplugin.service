@@ -18,6 +18,8 @@
 #
 # The state directory must survive a reboot: it tells which volumes the host
 # had, so that it does not sign that a volume it lost with the reboot is flushed.
+# On a new host run `ectobase-ceph-volumeplugin state init` once, by hand: until
+# then the plugin stages nothing. Never from this unit (docs/operations.md).
 #
 # The certificate is the host's volume plugin's, issued by the cell's CA (core's
 # docs/deployment.md). Only root may read its key.

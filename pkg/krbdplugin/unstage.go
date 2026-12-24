@@ -49,7 +49,9 @@ import (
 //     flush brings it back. UNSURE for good, as with a write cache;
 //   - the plugin dies between 3 and 6: UNSURE too, as the kernel reports a failed
 //     write once, and that may have been to the dead plugin;
-//   - the host goes down before 6: UNSURE, and not settled.
+//   - the host goes down before 6: UNSURE, and not settled;
+//   - the plugin lost its state, and the attachment is not in the new one: UNSURE,
+//     and not settled, whether a device of it is left or not (InitState).
 //
 // A device no guest could write, a read-only one or a target's before its
 // Promote, has only 1, 7 and 8, and is FLUSHED in any case.
@@ -66,8 +68,7 @@ var errUndrained = errors.New("krbdplugin: requests of the device are not answer
 const probeGrace = 100 * time.Millisecond
 
 // Unstage lets go of an attachment for good, and says how it ended. It succeeds
-// for unknown attachments; a device of one that the plugin has no record of, a
-// lost state's, goes too.
+// for unknown attachments, and removes a device of one, a lost state's.
 func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageRequest) (*volumepluginv1alpha1.UnstageResponse, error) {
 	att := req.GetAttachmentId()
 	if !rbdconn.ValidID(att) {
@@ -128,15 +129,21 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	}
 	here, writer := info.Exists || len(ms) > 0, slices.ContainsFunc(ms, func(m mapping) bool { return !m.ReadOnly })
 	if rec == nil {
-		if !here {
-			if vol == "" {
-				return nil, nil
-			}
+		complete, err := n.complete()
+		if err != nil {
+			return nil, err
+		}
+		if !here && vol == "" {
+			return nil, nil
+		}
+		if !here && complete {
 			return nil, n.update(func() { n.tracker.Tombstone(vol, att) })
 		}
-		// The state was lost: whether a flush failed before, nobody knows.
-		n.log.Warn("a device of an attachment without a record", "attachment", att, "volume", vol)
-		rec = &record{VolumeID: vol, Epoch: epoch, Writable: writer, Unsure: true}
+		// The state was lost. Whether a flush failed before, which clients there
+		// were, and whether they had an answer to everything: nobody knows. On
+		// record, so that it stays so after InitState.
+		n.log.Warn("the plugin has no record of an attachment that it may have staged", "attachment", att, "volume", vol, "device", here)
+		rec = &record{VolumeID: vol, Epoch: epoch, Writable: writer, Unsure: true, Unsettled: true}
 	}
 	ended := func(change func()) error {
 		return n.update(func() {

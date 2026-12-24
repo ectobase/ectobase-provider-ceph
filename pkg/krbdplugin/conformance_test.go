@@ -19,7 +19,7 @@ import (
 // node's epoch and bookkeeping rules, and its statements, everywhere.
 // TestConformance (in the VM tests) runs it on krbd.
 func TestConformanceFake(t *testing.T) {
-	k, dir, host := newFakeKernel(t), t.TempDir(), newTestHost(t)
+	k, dir, host := newFakeKernel(t), newStateDir(t), newTestHost(t)
 	var conn grpc.ClientConnInterface
 	start := func() {
 		conn = eritest.Serve(t, host.plugin(t, dir, k).Register)

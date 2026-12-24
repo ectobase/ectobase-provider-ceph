@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
@@ -89,7 +90,7 @@ type unstageFixture struct {
 
 func newUnstageFixture(t *testing.T) *unstageFixture {
 	t.Helper()
-	f := &unstageFixture{k: newFakeKernel(t), host: newTestHost(t), dir: t.TempDir(), req: fakeReq(newID("vol"), newID("att"), 1, active)}
+	f := &unstageFixture{k: newFakeKernel(t), host: newTestHost(t), dir: newStateDir(t), req: fakeReq(newID("vol"), newID("att"), 1, active)}
 	f.restart(t)
 	resp, err := f.n.Stage(t.Context(), f.req)
 	if err != nil {
@@ -335,18 +336,72 @@ func TestAForcedUnmapIsUnsure(t *testing.T) {
 	f.says(t, unsure, false, clients, "again")
 }
 
-// TestALostStateIsUnsure: the plugin finds a device it has no record of.
+// TestALostStateIsUnsure: the plugin lost its state. Whatever was here before may
+// have been written, by clients that nobody names any more: whether a device is
+// left or not, no end of it is clean, also after the word that the host is new.
 func TestALostStateIsUnsure(t *testing.T) {
+	for name, before := range map[string]func(t *testing.T, f *unstageFixture) (clients []string){
+		"the device is there": func(t *testing.T, f *unstageFixture) []string { return f.clients(t) },
+		"it is unmapped": func(t *testing.T, f *unstageFixture) []string {
+			f.says(t, flushed, true, f.clients(t), "with its state")
+			return nil
+		},
+		"the host rebooted": func(_ *testing.T, f *unstageFixture) []string { f.k.reboot(); return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newUnstageFixture(t)
+			clients := before(t, f)
+			if err := os.Remove(filepath.Join(f.dir, stateFile)); err != nil {
+				t.Fatal(err)
+			}
+			other := fakeReq(newID("vol"), newID("att"), 1, active)
+			for range 2 {
+				f.restart(t)
+				if _, err := f.n.Stage(t.Context(), other); status.Code(err) != codes.Unavailable {
+					t.Fatalf("Stage without a state: %v, want Unavailable", err)
+				}
+				f.says(t, unsure, false, clients, "without a state")
+			}
+			if f.k.count() != 0 {
+				t.Fatal("the mapping stayed")
+			}
+			// A running plugin takes the word.
+			if err := writeInit(f.dir); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.n.Stage(t.Context(), other); err != nil {
+				t.Fatalf("Stage after the word that the host is new: %v", err)
+			}
+			for range 2 {
+				f.says(t, unsure, false, clients, "again")
+				f.restart(t)
+			}
+			f.req = fakeReq(newID("vol"), newID("att"), 1, active)
+			f.says(t, neverStaged, true, nil, "of an attachment that came after the word")
+		})
+	}
+}
+
+// TestTheWordCountsOnce: that a host is new says nothing of a state lost later.
+func TestTheWordCountsOnce(t *testing.T) {
 	f := newUnstageFixture(t)
-	clients := f.clients(t)
-	f.dir = t.TempDir()
-	f.restart(t)
-	f.says(t, unsure, true, clients, "of a device without a record")
-	if f.k.count() != 0 {
-		t.Fatal("the mapping stayed")
+	// Said again, it is not kept; nor is one that was left over.
+	if err := writeInit(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := takeInit(f.dir); ok || err != nil {
+		t.Fatalf("a complete state keeps the word: %v, %v", ok, err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, initFile), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	f.restart(t)
-	f.says(t, unsure, true, clients, "again")
+	f.k.reboot()
+	if err := os.Remove(filepath.Join(f.dir, stateFile)); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
+	f.says(t, unsure, false, nil, "after the state was lost")
 }
 
 // TestAStatementNamesEveryClient: also those of mappings that are gone: a

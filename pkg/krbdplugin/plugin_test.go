@@ -40,6 +40,16 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b)
 }
 
+// newStateDir is the state directory of a host that is new.
+func newStateDir(t testing.TB) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := writeInit(dir); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // fakePlugin is a Plugin on a fake kernel.
 func fakePlugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()
@@ -85,7 +95,7 @@ func device(t testing.TB, resp *volumepluginv1alpha1.StageResponse) string {
 
 func TestStageMapsOnceAndAgain(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	first, err := n.Stage(t.Context(), req)
 	if err != nil {
@@ -110,7 +120,7 @@ func TestStageMapsOnceAndAgain(t *testing.T) {
 
 func TestStageReadOnly(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	req.ReadOnly = true
 	if _, err := n.Stage(t.Context(), req); err != nil {
@@ -135,7 +145,7 @@ func TestStageReadOnly(t *testing.T) {
 
 func TestStageRefuses(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	enc := fakeReq(newID("vol"), newID("att"), 1, active)
 	enc.Encryption = &corev1alpha1.AtRestKey{KeyId: "k"}
 	if _, err := n.Stage(t.Context(), enc); eristatus.Reason(err) != eristatus.ReasonUnsupported {
@@ -166,7 +176,7 @@ func TestStageRefuses(t *testing.T) {
 
 func TestRestartReadopts(t *testing.T) {
 	k := newFakeKernel(t)
-	dir := t.TempDir()
+	dir := newStateDir(t)
 	n := fakePlugin(t, dir, k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	resp, err := n.Stage(t.Context(), req)
@@ -194,7 +204,7 @@ func TestRestartReadopts(t *testing.T) {
 
 func TestCrashBetweenMapAndRecord(t *testing.T) {
 	k := newFakeKernel(t)
-	dir := t.TempDir()
+	dir := newStateDir(t)
 	n := fakePlugin(t, dir, k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	// The state a crash after the map, before the record, leaves: a
@@ -224,7 +234,7 @@ func TestCrashBetweenMapAndRecord(t *testing.T) {
 
 func TestReissuedKey(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	if _, err := n.Stage(t.Context(), req); err != nil {
 		t.Fatal(err)
@@ -261,7 +271,7 @@ func TestReissuedKey(t *testing.T) {
 // user is refused: the mapping would never be found as the attachment's.
 func TestStageChecksTheCredentialsUser(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	req.Connection = fakeReq(req.GetVolumeId(), newID("att"), 1, active).GetConnection()
 	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.InvalidArgument {
@@ -274,7 +284,7 @@ func TestStageChecksTheCredentialsUser(t *testing.T) {
 
 func TestUnstage(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	if _, err := n.Stage(t.Context(), req); err != nil {
 		t.Fatal(err)
@@ -309,7 +319,7 @@ func TestUnstage(t *testing.T) {
 func TestDeviceGroup(t *testing.T) {
 	k := newFakeKernel(t)
 	gid := os.Getgid()
-	n, err := New(Options{StateDir: t.TempDir(), DeviceGroup: strconv.Itoa(gid), Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm})
+	n, err := New(Options{StateDir: newStateDir(t), DeviceGroup: strconv.Itoa(gid), Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +366,7 @@ func pendingWithMapping(t *testing.T, n *Plugin, k *fakeKernel, req *volumeplugi
 // (and group) as a new one does.
 func TestAdoptedMappingIsShared(t *testing.T) {
 	k := newFakeKernel(t)
-	dir := t.TempDir()
+	dir := newStateDir(t)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	req.ReadOnly = true
 	id := pendingWithMapping(t, fakePlugin(t, dir, k), k, req, true)
@@ -379,7 +389,7 @@ func TestAdoptedMappingIsShared(t *testing.T) {
 // read-only is not adopted: it is made again, read-only.
 func TestAdoptionChecksReadOnly(t *testing.T) {
 	k := newFakeKernel(t)
-	dir := t.TempDir()
+	dir := newStateDir(t)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	req.ReadOnly = true
 	old := pendingWithMapping(t, fakePlugin(t, dir, k), k, req, false)
@@ -400,7 +410,7 @@ func TestAdoptionChecksReadOnly(t *testing.T) {
 // again with the Stage's key, and is CONFLICT while it is open.
 func TestMappingWithoutRecordIsRemapped(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	conn, _ := rbdconn.Parse(req.GetConnection())
 	conn.Key = fakeKey()
@@ -435,7 +445,7 @@ func TestMappingWithoutRecordIsRemapped(t *testing.T) {
 // key's mapping.
 func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
 	k := newFakeKernel(t)
-	dir := t.TempDir()
+	dir := newStateDir(t)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	conn, _ := rbdconn.Parse(req.GetConnection())
 	conn.Key = fakeKey()
@@ -470,7 +480,7 @@ func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
 // next Stage, which makes it again (its record was forgotten).
 func TestMapThenFail(t *testing.T) {
 	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
+	n := fakePlugin(t, newStateDir(t), k)
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
 	k.mapThenFail = errors.New("the device did not appear")
 	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.Unavailable {
@@ -491,7 +501,7 @@ func TestMapThenFail(t *testing.T) {
 // from its stored request, which has no key.
 func TestRestartLogsReadoption(t *testing.T) {
 	k := newFakeKernel(t)
-	dir := t.TempDir()
+	dir := newStateDir(t)
 	if _, err := fakePlugin(t, dir, k).Stage(t.Context(), fakeReq(newID("vol"), newID("att"), 1, active)); err != nil {
 		t.Fatal(err)
 	}
