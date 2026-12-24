@@ -500,7 +500,8 @@ func TestConformance(t *testing.T) {
 	start(t)
 	var made sync.Map
 	conformance.VolumePlugin(t, conformance.VolumePluginFixture{
-		Dial: func(*testing.T) grpc.ClientConnInterface { return conn },
+		Dial:        func(*testing.T) grpc.ClientConnInterface { return conn },
+		LoseRecords: func(t *testing.T) func() { return loseRecords(t, dir, func() { start(t) }) },
 		Statements: &conformance.StatementFixture{
 			Roots: host.cell.Roots, Host: host.incarnation,
 			Restart: start,

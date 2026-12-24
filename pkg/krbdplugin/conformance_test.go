@@ -37,6 +37,7 @@ func TestConformanceFake(t *testing.T) {
 			k.set(func() { k.mapHang = held })
 			return held.arrived, sync.OnceFunc(func() { k.set(func() { k.mapHang = nil }); close(held.answer) })
 		},
+		LoseRecords: func(t *testing.T) func() { return loseRecords(t, dir, start) },
 		Statements: &conformance.StatementFixture{
 			Roots: host.cell.Roots, Host: host.incarnation,
 			Restart: func(*testing.T) { start() },

@@ -51,6 +51,27 @@ func newStateDir(t testing.TB) string {
 	return dir
 }
 
+// loseRecords is the suites' LoseRecords: the plugin starts without dir's state,
+// and back starts it with the same state again.
+func loseRecords(t *testing.T, dir string, start func()) (back func()) {
+	t.Helper()
+	file := filepath.Join(dir, stateFile)
+	kept, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	start()
+	return func() {
+		if err := os.WriteFile(file, kept, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		start()
+	}
+}
+
 // fakePlugin is a Plugin on a fake kernel.
 func fakePlugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()

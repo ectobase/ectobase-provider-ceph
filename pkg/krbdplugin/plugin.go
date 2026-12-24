@@ -392,10 +392,8 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 		return nil, err
 	}
 	defer unlock()
-	if ok, err := n.complete(); err != nil {
-		return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
-	} else if !ok {
-		return nil, status.Errorf(codes.FailedPrecondition, "staging %s: %v", att, errNoState)
+	if err := n.needState("staging", att); err != nil {
+		return nil, err
 	}
 	n.mu.Lock()
 	stored, rec := n.stagings[att], n.records[att]
@@ -578,6 +576,9 @@ func (n *Plugin) Promote(ctx context.Context, req *volumepluginv1alpha1.PromoteR
 		return nil, err
 	}
 	defer unlock()
+	if err := n.needState("promoting", att); err != nil {
+		return nil, err
+	}
 	n.mu.Lock()
 	vol, epoch, err := n.holderOf(att)
 	n.mu.Unlock()
@@ -633,6 +634,16 @@ func (n *Plugin) update(change func()) error {
 
 // errNoState: the plugin does not know what was here before.
 var errNoState = errors.New("the host's volume plugin has no state, and nobody said that the host is new (`state init`, docs/operations.md)")
+
+// needState refuses to go on with attachment att while the plugin has no state.
+func (n *Plugin) needState(doing, att string) error {
+	if ok, err := n.complete(); err != nil {
+		return status.Errorf(codes.Unavailable, "%s %s: %v", doing, att, err)
+	} else if !ok {
+		return status.Errorf(codes.FailedPrecondition, "%s %s: %v", doing, att, errNoState)
+	}
+	return nil
+}
 
 // ready is what Identity's Probe asks: without a state nothing can be staged.
 func (n *Plugin) ready(context.Context) error {
