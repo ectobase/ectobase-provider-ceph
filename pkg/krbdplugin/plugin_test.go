@@ -453,14 +453,9 @@ func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	k.unmapCrash = true
-	func() {
-		defer func() {
-			if r := recover(); r != errCrash {
-				t.Fatalf("Stage did not crash in Unmap: %v", r)
-			}
-		}()
-		_, _ = fakePlugin(t, dir, k).Stage(t.Context(), req)
-	}()
+	if _, err := fakePlugin(t, dir, k).Stage(t.Context(), req); err == nil || !strings.Contains(err.Error(), errCrash.Error()) {
+		t.Fatalf("Stage did not crash in Unmap: %v", err)
+	}
 	k.unmapCrash = false
 	resp, err := fakePlugin(t, dir, k).Stage(t.Context(), req)
 	if err != nil {

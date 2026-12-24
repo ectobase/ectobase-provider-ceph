@@ -28,7 +28,8 @@ import (
 //
 // Unstage of a device that a guest may have written, in this order:
 //  1. nobody has the device open. Else Unavailable, and nothing has changed;
-//  2. Ceph still answers this client: one read of the mapping (kernel.Probe);
+//  2. Ceph still answers this client: the mapping's header and a block of it
+//     (kernel.Probe);
 //  3. on record: the attachment ended, and its flush started;
 //  4. the flush: the kernel writes back what it cached of the device. krbd has
 //     no write cache of its own, and a VMM that opens the device O_DIRECT leaves
@@ -41,8 +42,8 @@ import (
 //  8. the statement is signed, with the certificate as it is now.
 //
 // What stands in the way decides the outcome:
-//   - Ceph does not answer (2, 5), or a read fails for a reason that is not the
-//     client's exclusion (2): the device stays, and the call is Unavailable, until
+//   - Ceph does not answer (2, 5, 7), or a read fails for a reason that is not the
+//     client's exclusion (2): the mapping stays, and the call is Unavailable, until
 //     that is over. A plugin killed meanwhile goes on after its restart;
 //   - Ceph says that the client is blocklisted (2): a Fence cut it off. UNSURE;
 //   - the flush fails (4): the kernel drops what it could not write, so no later
@@ -99,6 +100,10 @@ func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageR
 	case errors.Is(err, errUnverified):
 		return nil, status.Errorf(codes.FailedPrecondition, "unstaging %s: %v", att, err)
 	case err != nil:
+		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
+	}
+	// Whoever unmapped it, and however: a client that lives has not let go.
+	if _, err := n.noClientLeft(att); err != nil {
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 	}
 	signed, err := n.sign(req, vol, rec)
@@ -247,36 +252,15 @@ func (n *Plugin) probe(att string, ms []mapping, slow func() error) error {
 	if i < 0 {
 		return fmt.Errorf("%w: it has no read-write mapping", errUnverified)
 	}
-	// The kernel does not take a read back. One that an earlier call gave up is
-	// waited for, instead of a second one.
-	n.mu.Lock()
-	answer := n.probes[att]
-	if answer == nil {
-		answer = make(chan error, 1)
-		n.probes[att] = answer
-		go func() { answer <- n.k.Probe(ms[i].ID) }()
-	}
-	n.mu.Unlock()
-	answered := func(err error) error {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		delete(n.probes, att)
+	ask := func() error { return n.k.Probe(ms[i].ID) }
+	err := n.await("probe/"+att, probeGrace, ask)
+	if !errors.Is(err, errNoAnswer) {
 		return err
-	}
-	select {
-	case err := <-answer:
-		return answered(err)
-	case <-time.After(probeGrace):
 	}
 	if err := slow(); err != nil {
 		return err
 	}
-	select {
-	case err := <-answer:
-		return answered(err)
-	case <-time.After(n.opts.drainTimeout):
-		return fmt.Errorf("the device is not read within %v: does the cluster answer?", n.opts.drainTimeout)
-	}
+	return n.await("probe/"+att, n.opts.drainTimeout, ask)
 }
 
 // waitClosed waits until nobody has dm device name open. udev looks at a new
@@ -330,6 +314,17 @@ func (n *Plugin) removeDevices(att string, d *dmState) error {
 	if err := faults.Hit("krbdplugin.unstage.removed"); err != nil {
 		return err
 	}
+	// The client gives its lock back. Ceph answered before, and may not now.
+	if err := n.await("unmap/"+att, 2*n.opts.busyGrace+n.opts.drainTimeout, func() error {
+		return n.inCall(att, func() error { return n.unmapAll(att) })
+	}); err != nil {
+		return err
+	}
+	return n.k.DropKey(n.heldKey(att))
+}
+
+// unmapAll removes the mappings of attachment att's users.
+func (n *Plugin) unmapAll(att string) error {
 	ms, err := n.mappingsOf(att)
 	if err != nil {
 		return err
@@ -343,7 +338,7 @@ func (n *Plugin) removeDevices(att string, d *dmState) error {
 		}
 		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", m.ReadOnly)
 	}
-	return n.k.DropKey(n.heldKey(att))
+	return nil
 }
 
 // errorTable gives the dm device d, suspended or not, an error table.
@@ -421,6 +416,7 @@ func (n *Plugin) sign(req *volumepluginv1alpha1.UnstageRequest, vol string, rec 
 		Host: req.GetHost(), BootId: n.bootID, Outcome: corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED, Settled: true}
 	if rec != nil {
 		st.Outcome, st.Clients, st.Settled = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED, rec.Clients, !rec.Unsettled
+
 		if rec.Unsure {
 			st.Outcome = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE
 		}

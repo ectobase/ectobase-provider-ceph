@@ -53,8 +53,8 @@ type Plugin struct {
 	bootID  string
 	// incomplete is nodeState.Incomplete.
 	incomplete bool
-	// probes are the reads of probe that wait for an answer, by attachment.
-	probes map[string]chan error
+	// inKernel are the calls that wait in the kernel for Ceph (await).
+	inKernel map[string]chan error
 	// background are the calls of settleLater.
 	background sync.WaitGroup
 }
@@ -99,7 +99,7 @@ func New(opts Options) (*Plugin, error) {
 		tracker:  subject.NewTracker(subject.NodeTier),
 		stagings: map[string]*staging{},
 		records:  map[string]*record{},
-		probes:   map[string]chan error{},
+		inKernel: map[string]chan error{},
 
 		incomplete: st.Incomplete,
 	}
@@ -147,6 +147,9 @@ func New(opts Options) (*Plugin, error) {
 	ms, err := n.k.Mappings()
 	if err != nil {
 		return nil, fmt.Errorf("listing the rbd mappings: %w", err)
+	}
+	if _, err := n.k.ClientUsers(); err != nil {
+		n.log.Warn("the kernel's ceph clients cannot be read (is debugfs mounted at /sys/kernel/debug, and libceph loaded?): releases are signed all the same, but one after a mapping that failed may need a Fence (docs/operations.md, no_client_left)", "error", err)
 	}
 	for att, s := range n.stagings {
 		spec, err := specOf(s.req)
@@ -281,11 +284,11 @@ func (n *Plugin) ensureMapped(ctx context.Context, att string, spec mapSpec) (ma
 			return mapping{}, err
 		}
 		for _, old := range ms {
-			if err := n.k.Unmap(old.ID); err != nil {
+			if err := n.inCall(att, func() error { return n.k.Unmap(old.ID) }); err != nil {
 				return mapping{}, fmt.Errorf("removing the attachment's mapping %s, of another image: %w", n.k.Device(old.ID), err)
 			}
 		}
-		if m.ID, err = n.k.Map(ctx, spec); err != nil {
+		if m.ID, err = n.mapFor(ctx, att, spec); err != nil {
 			return mapping{}, err
 		}
 	}

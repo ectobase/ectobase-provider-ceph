@@ -93,6 +93,10 @@ type kernel interface {
 	Unmap(id int) error
 	// Mappings lists the host's mappings, by id.
 	Mappings() ([]mapping, error)
+	// ClientUsers are the users of the kernel's ceph clients, "" for one without:
+	// also of a client whose mapping is off the list already. An error if one
+	// cannot be read. A client is there once it has a session with the monitors.
+	ClientUsers() ([]string, error)
 	// Device is mapping id's block device.
 	Device(id int) string
 	// Probe asks Ceph for the header and a block of mapping id. errRefused: Ceph
@@ -115,8 +119,9 @@ type kernel interface {
 
 // sysfsKernel is the kernel's rbd bus.
 type sysfsKernel struct {
-	bus string // /sys/bus/rbd
-	dev string // /dev
+	bus     string // /sys/bus/rbd
+	dev     string // /dev
+	clients string // /sys/kernel/debug/ceph
 	// mapTimeout bounds a mapping: the kernel's mount_timeout, and the
 	// wait for its device.
 	mapTimeout time.Duration
@@ -294,9 +299,7 @@ func (k *sysfsKernel) awaitDevice(ctx context.Context, s mapSpec, deadline time.
 }
 
 // findDevice returns the id of spec's mapping whose device node exists, or
-// that it made the node of. It holds k.mu, as Unmap does over the removal of a
-// mapping and of its node: the id of a removed mapping may be reused at
-// once, and a lookup in between would find the old node and lose it.
+// that it made the node of. It holds k.mu, as whoever removes such a node does.
 func (k *sysfsKernel) findDevice(s mapSpec) (int, bool, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -443,22 +446,41 @@ func (k *sysfsKernel) Unmap(id int) error {
 	}
 }
 
-// remove removes mapping id (gone already: no error), and then the device
-// node awaitDevice made for it, under k.mu (see findDevice).
+// remove removes mapping id (gone already: no error), and before it the device
+// node awaitDevice made for it: once the mapping is gone, the id, and the node,
+// may be another's. Not under k.mu as a whole: the kernel waits here for Ceph, for
+// as long as it takes, and the host's other volumes would wait with it.
 func (k *sysfsKernel) remove(id int) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	err := os.WriteFile(filepath.Join(k.bus, "remove_single_major"), []byte(strconv.Itoa(id)), 0)
-	if err != nil && !errors.Is(err, syscall.ENOENT) {
+	made, err := k.removeNode(id)
+	if err != nil {
 		return err
 	}
-	if k.made[id] {
-		if err := os.Remove(k.Device(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("removing the device node it made: %w", err)
-		}
-		delete(k.made, id)
+	err = os.WriteFile(filepath.Join(k.bus, "remove_single_major"), []byte(strconv.Itoa(id)), 0)
+	if err == nil || errors.Is(err, syscall.ENOENT) {
+		return nil
 	}
-	return nil
+	if made {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		if _, _, merr := k.makeNode(id); merr != nil {
+			return errors.Join(err, fmt.Errorf("making %s again: %w", k.Device(id), merr))
+		}
+	}
+	return err
+}
+
+// removeNode removes mapping id's device node if awaitDevice made it.
+func (k *sysfsKernel) removeNode(id int) (made bool, err error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.made[id] {
+		return false, nil
+	}
+	if err := os.Remove(k.Device(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("removing the device node it made: %w", err)
+	}
+	delete(k.made, id)
+	return true, nil
 }
 
 func (k *sysfsKernel) Mappings() ([]mapping, error) {
@@ -493,6 +515,40 @@ func (k *sysfsKernel) Mappings() ([]mapping, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
+}
+
+func (k *sysfsKernel) ClientUsers() ([]string, error) {
+	// One that comes or goes meanwhile fails the read.
+	for try := 0; ; try++ {
+		users, err := k.readClients()
+		if err == nil || try == 20 {
+			return users, err
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func (k *sysfsKernel) readClients() ([]string, error) {
+	entries, err := os.ReadDir(k.clients)
+	if err != nil {
+		return nil, err
+	}
+	var users []string
+	for _, e := range entries {
+		// "name=<user>,secret=<hidden>,...".
+		b, err := os.ReadFile(filepath.Join(k.clients, e.Name(), "client_options"))
+		if err != nil {
+			return nil, err
+		}
+		user := ""
+		for _, o := range strings.Split(strings.TrimSpace(string(b)), ",") {
+			if v, ok := strings.CutPrefix(o, "name="); ok {
+				user = v
+			}
+		}
+		users = append(users, user)
+	}
+	return users, nil
 }
 
 // configInfo returns the client name of a config_info ("<mons> <options>

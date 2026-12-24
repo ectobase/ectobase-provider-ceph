@@ -233,3 +233,56 @@ func TestProbeOfABadBlock(t *testing.T) {
 		t.Fatalf("the header was not asked for: %q, %v", b, err)
 	}
 }
+
+// TestAnUnmapThatWaitsHoldsNobodyUp: the kernel gives the image's lock back before
+// a mapping goes, and waits for Ceph with it. The node it made is gone by then, and
+// is there again if the kernel refuses.
+func TestAnUnmapThatWaitsHoldsNobodyUp(t *testing.T) {
+	k := newDevNodeKernel(t, 3, devNodeSpec(), 251, 48)
+	if _, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(k.mapTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	remove, node := filepath.Join(k.bus, "remove_single_major"), filepath.Join(k.dev, "rbd3")
+	if err := errors.Join(os.Remove(remove), unix.Mkfifo(remove, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	gone := make(chan error, 1)
+	go func() { gone <- k.Unmap(3) }() // Waits for a reader.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if _, err := os.Stat(node); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the node stays while the mapping goes")
+		}
+	}
+	other := make(chan error, 1)
+	go func() { _, _, err := k.findDevice(mapSpec{}); other <- err }()
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("another volume's lookup waits for the unmap")
+	}
+	if _, err := os.ReadFile(remove); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-gone; err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(k.mapTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(os.Remove(remove), os.Mkdir(remove, 0o700)); err != nil { // Refuses the write.
+		t.Fatal(err)
+	}
+	if err := k.Unmap(3); err == nil {
+		t.Fatal("Unmap passed the kernel's refusal")
+	}
+	if _, err := os.Stat(node); err != nil || !k.made[3] {
+		t.Fatalf("the node of a mapping that stays: %v, made %v", err, k.made)
+	}
+}

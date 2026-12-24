@@ -41,8 +41,8 @@ type fakeKernel struct {
 	// (the kernel mapped; its device did not appear in time, or the
 	// context ended).
 	mapThenFail error
-	// unmapCrash, when set, panics with errCrash in Unmap before anything
-	// is unmapped: the agent died just before.
+	// unmapCrash, when set, fails Unmap with errCrash before anything is
+	// unmapped, as if the agent had died just before.
 	unmapCrash bool
 	// mapCalls counts the Map calls.
 	mapCalls int
@@ -60,7 +60,14 @@ type fakeKernel struct {
 	// A Probe waits for probeHang.
 	probeHang chan struct{}
 	// flushes counts the Flush calls, probes the Probe calls.
-	flushes, probes int
+	flushes, probes, unmaps int
+	// An Unmap waits for unmapHang, its mapping off the list: leaving has the user
+	// of its client.
+	unmapHang chan struct{}
+	leaving   map[int]string
+	// clientsErr fails ClientUsers; strangers are users of other clients.
+	clientsErr error
+	strangers  []string
 	// exclusive makes a read-write Map of an image another read-write
 	// mapping has fail EROFS, as krbd's exclusive mappings do. Off for
 	// core's conformance suite: its node-tier rows stage two read-write
@@ -87,8 +94,19 @@ func (k *fakeKernel) String() string { return "fakeKernel(" + k.dir + ")" }
 // GoString is String.
 func (k *fakeKernel) GoString() string { return k.String() }
 
+// ClientUsers has a client for every mapping, and for every Unmap that waits.
+func (k *fakeKernel) ClientUsers() ([]string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	users := slices.Concat(k.strangers, slices.Collect(maps.Values(k.leaving)))
+	for _, m := range k.maps {
+		users = append(users, m.spec.User)
+	}
+	return users, k.clientsErr
+}
+
 func newFakeKernel(t testing.TB) *fakeKernel {
-	k := &fakeKernel{dir: t.TempDir(), maps: map[int]fakeMap{}, open: map[int]bool{}, held: map[string]string{}, readOnlyCaps: map[string]bool{}, refused: map[int]bool{}}
+	k := &fakeKernel{leaving: map[int]string{}, dir: t.TempDir(), maps: map[int]fakeMap{}, open: map[int]bool{}, held: map[string]string{}, readOnlyCaps: map[string]bool{}, refused: map[int]bool{}}
 	k.dm = newFakeDM(k)
 	return k
 }
@@ -144,16 +162,25 @@ func (k *fakeKernel) Map(_ context.Context, s mapSpec) (int, error) {
 func (k *fakeKernel) Unmap(id int) error {
 	k.mu.Lock()
 	crash := k.unmapCrash
+	k.unmaps++
 	k.mu.Unlock()
 	if crash {
-		panic(errCrash)
+		return errCrash
 	}
 	deadline := time.Now().Add(fakeBusyGrace)
 	for {
 		k.mu.Lock()
 		if !k.open[id] && !k.dm.over(id) {
+			m, hang := k.maps[id], k.unmapHang
 			delete(k.maps, id)
 			_ = os.Remove(k.Device(id))
+			if hang != nil {
+				k.leaving[id] = m.spec.User
+				k.mu.Unlock()
+				<-hang
+				k.mu.Lock()
+				delete(k.leaving, id)
+			}
 			k.mu.Unlock()
 			return nil
 		}
@@ -263,7 +290,7 @@ func (k *fakeKernel) count() int {
 	return len(k.maps)
 }
 
-// errCrash is what a crash knob panics with.
+// errCrash is what a crash knob fails with.
 var errCrash = errors.New("the agent crashed")
 
 // errENXIO is what the kernel answers for an image with a feature it
@@ -322,6 +349,8 @@ type fakeDMDev struct {
 	open           bool
 	// undrained: a request of the device stays without an answer.
 	undrained bool
+	// hang, if set, is what a suspend waits for.
+	hang chan struct{}
 }
 
 // over reports whether a dm device has mapping id open.
@@ -410,6 +439,11 @@ func (m *fakeDM) Suspend(name string, _ time.Duration) error {
 		return err
 	}
 	m.record("suspend", name)
+	if d.hang != nil {
+		m.mu.Unlock()
+		<-d.hang
+		m.mu.Lock()
+	}
 	if d.undrained {
 		return errUndrained
 	}

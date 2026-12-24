@@ -195,7 +195,7 @@ func (n *Plugin) ensureTarget(ctx context.Context, s *staging, conn rbdconn.Conn
 		m, ok = find(ms, ro)
 	}
 	if !ok {
-		id, err := n.k.Map(ctx, ro)
+		id, err := n.mapFor(ctx, att, ro)
 		if err != nil {
 			return err
 		}
@@ -309,7 +309,7 @@ func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
 	}
 	m, ok := find(ms, rw)
 	if !ok {
-		id, err := n.k.Map(ctx, rw)
+		id, err := n.mapFor(ctx, att, rw)
 		if err != nil {
 			return err
 		}
@@ -384,7 +384,7 @@ func (n *Plugin) settle(att string) error {
 		if !m.ReadOnly {
 			continue
 		}
-		if err := n.k.Unmap(m.ID); err != nil {
+		if err := n.inCall(att, func() error { return n.k.Unmap(m.ID) }); err != nil {
 			return err
 		}
 		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", true)

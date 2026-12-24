@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -173,5 +175,31 @@ func TestKeyRefused(t *testing.T) {
 				t.Fatalf("keyRefused = %v; want the cause and the volumeprovider's flag named", err)
 			}
 		})
+	}
+}
+
+func TestClientUsers(t *testing.T) {
+	k := &sysfsKernel{clients: t.TempDir()}
+	add := func(entry, options string) {
+		t.Helper()
+		dir := filepath.Join(k.clients, entry)
+		if err := errors.Join(os.Mkdir(dir, 0o700), os.WriteFile(filepath.Join(dir, "client_options"), []byte(options), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("fsid.client1", "name=ecto-att-1.2,secret=<hidden>,ms_mode=prefer-crc,noshare\n")
+	add("fsid.client2", "ms_mode=crc\n")
+	if users, err := k.ClientUsers(); err != nil || !slices.Equal(users, []string{"ecto-att-1.2", ""}) {
+		t.Fatalf("ClientUsers = %q, %v", users, err)
+	}
+	if err := os.Mkdir(filepath.Join(k.clients, "fsid.client3"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if users, err := k.ClientUsers(); err == nil {
+		t.Fatalf("a client without options is overlooked: %q", users)
+	}
+	k.clients = filepath.Join(k.clients, "none")
+	if users, err := k.ClientUsers(); err == nil {
+		t.Fatalf("without a list there are the clients %q", users)
 	}
 }

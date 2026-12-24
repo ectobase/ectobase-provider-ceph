@@ -5,6 +5,7 @@ package krbdplugin
 
 import (
 	"bytes"
+	"context"
 	"encoding/pem"
 	"log/slog"
 	"os"
@@ -109,12 +110,13 @@ func (f *unstageFixture) att() string { return f.req.GetAttachmentId() }
 
 func (f *unstageFixture) unstage(t *testing.T) (*corev1alpha1.SignedStatement, error) {
 	t.Helper()
-	resp, err := f.n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: f.req.GetEpoch(), Host: f.host.incarnation, BindingRevision: 1})
+	// A cleanup calls it too, when the test's own context is over.
+	resp, err := f.n.Unstage(context.WithoutCancel(t.Context()), &volumepluginv1alpha1.UnstageRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: f.req.GetEpoch(), Host: f.host.incarnation, BindingRevision: 1})
 	return resp.GetStatement(), err
 }
 
 // says unstages, and checks what the statement says.
-func (f *unstageFixture) says(t *testing.T, outcome corev1alpha1.ReleaseOutcome, settled bool, clients []string, when string) {
+func (f *unstageFixture) says(t *testing.T, outcome corev1alpha1.ReleaseOutcome, settled bool, clients []string, when string) *corev1alpha1.ReleaseStatement {
 	t.Helper()
 	signed, err := f.unstage(t)
 	if err != nil {
@@ -128,6 +130,7 @@ func (f *unstageFixture) says(t *testing.T, outcome corev1alpha1.ReleaseOutcome,
 	if st.GetOutcome() != outcome || st.GetSettled() != settled || !slices.Equal(st.GetClients(), clients) {
 		t.Fatalf("Unstage %s says %v, settled %v, of %v; want %v, %v, %v", when, st.GetOutcome(), st.GetSettled(), st.GetClients(), outcome, settled, clients)
 	}
+	return st
 }
 
 func (f *unstageFixture) unavailable(t *testing.T, when string) {
@@ -273,7 +276,7 @@ func TestUnstageOfADeviceInUse(t *testing.T) {
 // TestUnstageWithoutAnAnswer: while the cluster does not answer, the device
 // stays, also over a restart. With the answer, everything is flushed.
 func TestUnstageWithoutAnAnswer(t *testing.T) {
-	for _, what := range []string{"the probe", "a request of the device"} {
+	for _, what := range []string{"the probe", "a request of the device", "the unmap"} {
 		t.Run(what, func(t *testing.T) {
 			f := newUnstageFixture(t)
 			clients := f.clients(t)
@@ -290,15 +293,28 @@ func TestUnstageWithoutAnAnswer(t *testing.T) {
 					f.k.mu.Unlock()
 				}
 			}
+			if what == "the unmap" { // It answered until then.
+				answer := make(chan struct{})
+				hang = func(on bool) {
+					if f.k.mu.Lock(); on {
+						f.k.unmapHang = answer
+					} else {
+						close(answer)
+						f.k.unmapHang = nil
+					}
+					f.k.mu.Unlock()
+				}
+			}
 			hang(true)
 			for range 2 {
 				f.unavailable(t, "without an answer")
 				f.unavailable(t, "again")
-				if what == "the probe" && f.k.probes > 2 { // One of each plugin.
-					t.Fatalf("%d reads wait for an answer", f.k.probes)
+				if f.k.probes > 2 && what == "the probe" { // One of each plugin.
+					t.Fatalf("%d probes wait for an answer", f.k.probes)
 				}
-				if f.k.count() != 1 {
-					t.Fatal("the mapping went")
+				// The kernel takes the mapping off its list before it waits.
+				if left := f.k.count(); (left == 0) != (what == "the unmap") || f.k.unmaps != 1-left {
+					t.Fatalf("%d mappings are left after %d unmaps", left, f.k.unmaps)
 				}
 				if _, err := f.n.Stage(t.Context(), f.req); eristatus.Reason(err) != eristatus.ReasonConflict {
 					t.Fatalf("Stage of the ending attachment: %v, want CONFLICT", err)
@@ -503,4 +519,103 @@ func TestALookAtASuspendedDevice(t *testing.T) {
 		return nil
 	}))
 	f.says(t, flushed, true, clients, "of a device somebody looks at")
+}
+
+// record is a copy of the attachment's record.
+func (f *unstageFixture) record() record {
+	f.n.mu.Lock()
+	defer f.n.mu.Unlock()
+	return *f.n.records[f.att()]
+}
+
+// TestNoStatementWhileAClientLives: who unmapped, and that the mapping is off the
+// list, does not matter: the host says nothing while the kernel has a client of the
+// attachment. That it cannot tell holds up nobody: what it saw itself is enough.
+func TestNoStatementWhileAClientLives(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	f.k.set(func() { f.k.strangers = []string{rbdconn.User(f.att(), 7), ""} })
+	f.unavailable(t, "with a client of it left")
+	f.restart(t)
+	f.unavailable(t, "with a client of it left, after a restart")
+	for what, set := range map[string]func(){
+		"with a list that cannot be read": func() { f.k.strangers, f.k.clientsErr = nil, os.ErrPermission },
+		"with a client without a name":    func() { f.k.strangers, f.k.clientsErr = []string{""}, nil },
+	} {
+		f.k.set(set)
+		f.says(t, flushed, true, clients, what)
+	}
+	f.k.set(func() { f.k.strangers, f.k.clientsErr = []string{rbdconn.User(newID("att"), 1), "admin"}, nil })
+	f.says(t, flushed, true, clients, "beside clients of others")
+}
+
+// TestAMapUnderWayHoldsTheStatement: a plugin that died left a map in the kernel,
+// whose client is on no list yet.
+func TestAMapUnderWayHoldsTheStatement(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients, mapped := f.clients(t), make(chan struct{})
+	died, over := f.n, make(chan error, 1)
+	entered := make(chan struct{})
+	go func() {
+		over <- died.inCall(f.att(), func() error { close(entered); <-mapped; return nil })
+	}()
+	<-entered
+	f.restart(t)
+	f.unavailable(t, "while a map is under way")
+	close(mapped)
+	if err := <-over; err != nil {
+		t.Fatal(err)
+	}
+	f.says(t, flushed, true, clients, "once the map is over")
+}
+
+// set changes the fake kernel.
+func (k *fakeKernel) set(change func()) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	change()
+}
+
+// TestASuspendThatWaitsHoldsNobodyUp: while one volume's Unstage waits in the kernel
+// for its requests, the host's other volumes are staged and unstaged.
+func TestASuspendThatWaitsHoldsNobodyUp(t *testing.T) {
+	f := newUnstageFixture(t)
+	hang := make(chan struct{})
+	f.k.dm.mu.Lock()
+	f.k.dm.devs[dmName(f.att())].hang = hang
+	f.k.dm.mu.Unlock()
+	answered := make(chan error, 1)
+	go func() { _, err := f.unstage(t); answered <- err }()
+	for deadline := time.Now().Add(5 * time.Second); f.record().Flush != flushStarted; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the Unstage does not get to its flush")
+		}
+	}
+	other := make(chan error, 1)
+	go func() {
+		req := fakeReq(newID("vol"), newID("att"), 1, active)
+		if _, err := f.n.Stage(t.Context(), req); err != nil {
+			other <- err
+			return
+		}
+		_, err := f.n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1})
+		other <- err
+	}()
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("another volume waits for the suspend")
+	}
+	select {
+	case err := <-answered:
+		t.Errorf("the Unstage did not wait: %v", err)
+	default:
+	}
+	close(hang)
+	if err := <-answered; err != nil {
+		t.Fatal(err)
+	}
 }
