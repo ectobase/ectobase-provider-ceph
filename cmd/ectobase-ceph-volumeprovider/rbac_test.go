@@ -367,7 +367,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	}
 	// What central and the cell's broker write: the pool's report of the
 	// host, and the grant's binding to it.
-	host := runtimev1alpha1.HostReference{Name: "h1", UID: "h1-uid"}
+	host := runtimev1alpha1.HostReference{Name: "h1", UID: "h1-uid", Generation: "h1-generation"}
 	report := &runtimev1alpha1.HostProviderStatus{
 		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(cellA.UID, host.UID, runtimev1alpha1.ProviderVolumePool, vp.UID),
 			Labels: map[string]string{storagev1alpha1.LabelVolumePool: pool, runtimev1alpha1.LabelCell: cellA.Name}},
@@ -383,7 +383,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	})
 	if err := c.Status().Apply(ctx, runtimeac.VolumeAttachment(va.Name, ns).WithUID(va.UID).WithStatus(
 		runtimeac.VolumeAttachmentStatus().WithHostBinding(runtimeac.HostBinding().WithRevision(1).
-			WithHostRef(runtimeac.HostReference().WithName(host.Name).WithUID(host.UID)).
+			WithHostRef(runtimeac.HostReference().WithName(host.Name).WithUID(host.UID).WithGeneration(host.Generation)).
 			WithInstanceUID(va.Spec.InstanceUID).WithMachineEpoch(5))),
 		client.FieldOwner("test-broker"), client.ForceOwnership); err != nil {
 		t.Fatal(err)
