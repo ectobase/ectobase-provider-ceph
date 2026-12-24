@@ -49,6 +49,11 @@ func TestVolumepluginPerHost(t *testing.T) {
 		if p := hostPath(t, volume(t, d, "state")); p != state || mount(c, "state")["mountPath"] != state {
 			t.Errorf("%s's state is on %q, mounted %v", host, p, mount(c, "state"))
 		}
+		// The host's /run: the mark that the plugin began in this boot outlives the
+		// container, and dies with the boot.
+		if p := hostPath(t, volume(t, d, "run")); p != "/run/ectobase" || mount(c, "run")["mountPath"] != p {
+			t.Errorf("%s's mark of the boot is on %q, mounted %v", host, p, mount(c, "run"))
+		}
 		args := charttest.ContainerArgs(t, d, "volumeplugin")
 		for _, a := range []string{"--state-dir=" + state, "--cert-file=/etc/ectobase/volumeplugin/tls.crt", "--key-file=/etc/ectobase/volumeplugin/tls.key"} {
 			if !slices.Contains(args, a) {

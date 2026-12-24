@@ -562,6 +562,10 @@ Requirements:
   restart the plugin. Else restart the host, which ends it. An older copy of the same
   boot's state is worse than none: the plugin takes it for complete. A state that it
   cannot read ends the plugin at its start.
+
+  The mark alone may go: the plugin writes it again. Never delete both while the host
+  runs. That looks like a new boot, and the plugin would call a volume of this boot
+  "never staged"; only the computelet's journal then still knows better.
 - **The state grows** by a few hundred bytes for each attachment staged since the host
   started, and is written anew at every Stage, Promote and Unstage.
 

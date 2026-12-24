@@ -591,19 +591,44 @@ func TestALostStateIsUnsure(t *testing.T) {
 	}
 }
 
-// TestAPluginKilledAsItBegins: between the state and the mark of the boot. The next one
-// finds the state, and the mark counts from then on.
-func TestAPluginKilledAsItBegins(t *testing.T) {
+// TestTheMarkOfTheBoot: a flush failed, which nothing may turn into a clean end or into
+// "never staged" while the host runs. The records and the mark that tells a new boot
+// are in two directories; with either of them the plugin knows better.
+func TestTheMarkOfTheBoot(t *testing.T) {
 	f := newUnstageFixture(t)
 	clients := f.clients(t)
-	if err := os.RemoveAll(runDir(f.dir)); err != nil {
+	f.k.set(func() { f.k.flushErr = syscall.EIO })
+	f.says(t, unsure, true, clients, "whose flush fails")
+	f.k.set(func() { f.k.flushErr = nil })
+
+	f.restart(t)
+	f.says(t, unsure, true, clients, "after a restart of the container")
+	// Also what a plugin leaves that is killed as it begins, and one whose RunDir is
+	// not the host's.
+	for range 2 {
+		if err := os.RemoveAll(runDir(f.dir)); err != nil {
+			t.Fatal(err)
+		}
+		f.restart(t)
+		f.ready(t, true, "without the mark")
+		f.says(t, unsure, true, clients, "without the mark")
+	}
+	f.loseState(t)
+	f.ready(t, false, "without the records")
+	f.says(t, unsure, false, nil, "without the records")
+
+	// It serves nothing if it cannot leave the mark.
+	dir := t.TempDir()
+	if err := os.WriteFile(runDir(dir), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), kernel: f.k, dm: f.k.dm, bootID: f.k.bootID}); err == nil {
+		t.Fatal("the plugin began without leaving its mark")
+	}
+	// A mark that outlived a reboot, as RunDir is on a disk, is of that boot.
+	f.k.reboot()
 	f.restart(t)
-	f.ready(t, true, "without the mark")
-	f.loseState(t)
-	f.ready(t, false, "without the state")
-	f.says(t, unsure, false, clients, "without the state")
+	f.ready(t, true, "after a reboot that left the mark")
 }
 
 // TestAStatementNamesEveryClient: also those of mappings that are gone: a
