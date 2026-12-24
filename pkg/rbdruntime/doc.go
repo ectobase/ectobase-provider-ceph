@@ -17,7 +17,8 @@
 // A holder ends in one of two ways (statement.go). Its host lets go of the
 // volume and says so, signed: it is released, and leaves nothing behind in Ceph.
 // Or a Fence cuts it off, and what does that stays until the host's word, come
-// late, or an operator ends it. No planned operation blocklists a client.
+// late, or an operator ends it. So does a release of a host that says that it has
+// restarted since, or was cut off. No planned operation blocklists a client.
 //
 // Every verb of an attachment is judged by the subject.Record first, with the
 // request as it was received, and the record's new state is stored in the same

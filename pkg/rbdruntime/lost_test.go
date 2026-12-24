@@ -17,6 +17,11 @@ import (
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 )
 
+const (
+	over   = corev1alpha1.UnsureReason_UNSURE_REASON_GENERATION_OVER
+	cutOff = corev1alpha1.UnsureReason_UNSURE_REASON_CUT_OFF
+)
+
 // lostAddr is the address of a host no client of the tests is on (RFC 2544).
 func lostAddr() string {
 	return fmt.Sprintf("198.18.%d.%d", rand.IntN(256), 1+rand.IntN(254))

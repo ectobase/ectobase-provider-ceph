@@ -103,7 +103,8 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 }
 
 // Unpublish releases an attachment for good, on its host's word (statement.go),
-// and deletes its users. It blocklists nobody. An attachment
+// and deletes its users. It blocklists nobody, but an attachment whose host
+// restarted since, or was cut off (letGo). An attachment
 // that is fenced or released already, or that no host was given a credential for,
 // needs no
 // statement; one that comes all the same ends the obligations of the clients it
@@ -165,7 +166,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			return nil
 		}
 		if !ended && req.GetEndsDelegation() == nil && slices.Contains(gone, att) {
-			err := r.letGo(ctx, l, rec, id, att, req.GetStatements())
+			err := r.letGo(ctx, l, rec, id, att, req.GetStatements(), !reader)
 			if a := rec.Attachments[att]; reader && slices.Contains([]string{eristatus.ReasonReleaseRequired, eristatus.ReasonReleaseUnsure}, eristatus.Reason(err)) {
 				r.log.Info("a migration target that never could write is released without its host's word", "volume", id, "attachment", att, "clients", a.Clients)
 				// Nobody has to exclude them. What an incident excluded stays, until
@@ -194,6 +195,9 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		}
 		resp.Fenced = epoch <= rec.Tracker.FencedUpTo
 		resp.Outcome = rec.Attachments[att].outcome()
+		if a := rec.Attachments[att]; a != nil {
+			resp.Excluded = a.Over
+		}
 		if err := l.save(rec); err != nil {
 			return err
 		}

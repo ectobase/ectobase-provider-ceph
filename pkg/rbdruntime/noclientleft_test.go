@@ -39,7 +39,14 @@ func TestNoClientLeftReleases(t *testing.T) {
 	listed := blocklistOf(t)
 	seenOnce(t, rt, f.req)
 	expectReason(t, f.unpublish(t, f.noneLeft(t, unsure, false)), eristatus.ReasonReleaseRequired, "Unpublish, not settled")
-	expectReason(t, f.unpublish(t, f.noneLeft(t, unsure, true)), eristatus.ReasonReleaseUnsure, "Unpublish, unsure")
+
+	// A doubt stays, whatever the host says later: only a Fence ends it.
+	d := newBoundFixture(t, rt)
+	releaseLater(t, rt, d.vol)
+	t.Cleanup(func() { fence(t, rt, d.vol, "Manual") })
+	seenOnce(t, rt, d.req)
+	expectReason(t, d.unpublish(t, d.noneLeft(t, unsure, true)), eristatus.ReasonReleaseUnsure, "Unpublish, unsure")
+	expectReason(t, d.unpublish(t, d.noneLeft(t, flushed, true)), eristatus.ReasonReleaseUnsure, "Unpublish, flushed after unsure")
 
 	first := f.noneLeft(t, flushed, true)
 	next := rebound(f.req)

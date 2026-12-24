@@ -226,7 +226,7 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 			}
 		}
 		if newer {
-			if err := r.letGo(ctx, l, rec, id, att, req.GetStatements()); err != nil {
+			if err := r.letGo(ctx, l, rec, id, att, req.GetStatements(), true); err != nil {
 				return err
 			}
 			if err := rec.said(id, att); err != nil {
@@ -369,7 +369,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 	}
 	// With the serial, before the credential exists: who may write, and that what
 	// an earlier binding's host said of its writes says nothing of this one's.
-	a.Outcome = ""
+	a.Outcome, a.Over = "", false
 	rec.setSubject(rc)
 	a.Serial++
 	a.RaisePending = false // It is of the user before.

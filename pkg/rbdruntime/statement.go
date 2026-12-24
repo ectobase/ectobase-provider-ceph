@@ -7,11 +7,16 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"net/netip"
 	"slices"
 	"time"
 
 	"github.com/ceph/go-ceph/rados"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	"github.com/ectobase/ectobase/eri/statement"
 	"github.com/ectobase/ectobase/eri/subject"
@@ -26,9 +31,17 @@ import (
 //     (eri/statement). Its users are deleted, and nothing is blocklisted;
 //   - fenced: Fence cut its clients off (fence.go). The entry stays until an
 //     operator releases it (ReleaseFence), or a statement says that no client is
-//     left and that Ceph answered all they had sent. It waits for neither.
+//     left and that Ceph answered all they had sent. It waits for neither;
+//   - over: the host says that it restarted since, and cannot know whether every
+//     write arrived. The binding's clients are cut off (Runtime.cut), and then the
+//     holder is released as excluded. So it is if the host says that Ceph had cut
+//     it off, and the address of the binding is blocked.
 //
-// Unpublish, AuthorizeHost and Promote blocklist nobody. Who has a credential on
+// A host that cannot say so, and gives no reason, leaves a doubt: writes that the
+// guest was told are done may be missing. That is on the volume's record, and holds
+// up the next writer until a Fence reaches the holder: an operator's word.
+//
+// But for the last, Unpublish, AuthorizeHost and Promote blocklist nobody. Who has a credential on
 // a host needs that host's word to be released: also one whose user an incident
 // deleted since (revokeUnused).
 //
@@ -70,10 +83,11 @@ func (r *Runtime) cellCA(cell string) *x509.CertPool {
 }
 
 // letGo checks that the host attachment att was given a credential for let go of
-// it. Its error is RELEASE_REQUIRED or RELEASE_UNSURE, and nothing has changed but
-// for the clients on record. It then forgets the clients; the caller saves the
-// record.
-func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att string, signed []*corev1alpha1.SignedStatement) error {
+// it, or that nobody can say so any more: a.Over then says that. Its error is
+// RELEASE_REQUIRED or RELEASE_UNSURE, and nothing has changed but for the clients
+// on record, and with mayEnd for what cuts them off, or a doubt (unsure). It
+// then forgets the clients; the caller saves the record.
+func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att string, signed []*corev1alpha1.SignedStatement, mayEnd bool) error {
 	a := rec.Attachments[att]
 	if a == nil || !a.given() {
 		return nil
@@ -87,8 +101,23 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 			return err
 		}
 	}
-	holder := a.holder(id, att)
-	st, err := statement.Judge(signed, r.cellCA(a.Binding.CellUID), time.Now(), holder)
+	if host := rec.doubt(att); host != "" {
+		return callerOwn{eristatus.ReleaseUnsure("host %s let go of attachment %s without knowing whether every write arrived: only a Fence ends it", host, att)}
+	}
+	roots, now, holder := r.cellCA(a.Binding.CellUID), time.Now(), a.holder(id, att)
+	st, err := statement.Judge(signed, roots, now, holder)
+	if err != nil && mayEnd && eristatus.Reason(err) == eristatus.ReasonReleaseUnsure {
+		why := statement.Reason(signed, roots, now, holder)
+		if over, uerr := r.unsure(ctx, l, rec, id, att, why); uerr != nil {
+			return uerr
+		} else if over {
+			// The entries stay, whatever else the host says.
+			a.Outcome, a.Over = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE.String(), true
+			r.log.Warn("released an attachment that its host did not let go of cleanly, and cut its clients off: writes its guest was told are done may be missing", "volume", id, "attachment", att, "revision", a.Binding.Revision,
+				"host", a.Binding.HostName, "hostUID", a.Binding.HostUID, "generation", a.Binding.Generation, "why", why)
+			return nil
+		}
+	}
 	if err != nil {
 		return callerOwn{err}
 	}
@@ -106,9 +135,74 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 		}
 	}
 	a.forgetClients()
-	a.Outcome = st.GetOutcome().String()
+	a.Outcome, a.Over = st.GetOutcome().String(), false
 	r.log.Info("the host let go", "volume", id, "attachment", att, "revision", a.Binding.Revision, "host", a.Binding.HostName, "hostUID", a.Binding.HostUID, "outcome", a.Outcome, "clients", gone)
 	return nil
+}
+
+// unsure judges a host's word UNSURE about attachment att, with its reason why: over
+// says that the attachment ends, as its clients are cut off now. If the host says that
+// they were already, that has to be so: else something else is wrong, and the attachment
+// stays. Without a reason it notes the doubt, durably.
+func (r *Runtime) unsure(ctx context.Context, l *locked, rec *record, id, att string, why corev1alpha1.UnsureReason) (over bool, err error) {
+	a := rec.Attachments[att]
+	reason := reasonHostRestarted
+	switch why {
+	case corev1alpha1.UnsureReason_UNSURE_REASON_GENERATION_OVER:
+	case corev1alpha1.UnsureReason_UNSURE_REASON_CUT_OFF:
+		blocked, err := r.blocked(a)
+		if err != nil {
+			r.recoverFrom(err)
+			return false, status.Errorf(codes.Unavailable, "releasing attachment %s: %v", att, err)
+		}
+		if !blocked {
+			return false, nil
+		}
+		reason = reasonCutOff
+	default:
+		rc, err := rec.subject(id)
+		if err != nil {
+			return false, err
+		}
+		rc.Doubt(att, a.Binding.HostName)
+		if rec.setSubject(rc) {
+			r.log.Warn("a host cannot say whether every write of an attachment arrived: a Fence has to end it", "volume", id, "attachment", att, "host", a.Binding.HostName)
+			return false, l.save(rec)
+		}
+		return false, nil
+	}
+	if err := r.cut(ctx, l, rec, id, []string{att}, reason, 0, false); err != nil {
+		// Not refused: the call repeated goes on.
+		r.recoverFrom(err)
+		return false, status.Errorf(codes.Unavailable, "releasing attachment %s: %v", att, err)
+	}
+	return true, nil
+}
+
+// The reasons of the obligations of attachments that end by their host's word.
+const (
+	reasonHostRestarted = "HostRestarted"
+	reasonCutOff        = "CutOff"
+)
+
+// blocked reports whether the OSD blocklist has every address of a's credentials, for
+// good. Whose entry it is does not matter: that of an attachment of another volume that
+// happens to have the same address cuts a off as well.
+func (r *Runtime) blocked(a *attachment) (bool, error) {
+	listed, err := r.cluster.blocklistEntries()
+	if err != nil {
+		return false, err
+	}
+	return len(a.Addresses) > 0 && !slices.ContainsFunc(a.Addresses, func(ip netip.Addr) bool { return !untilCephLatest(listed[clientKey(ip)]) }), nil
+}
+
+// doubt is the host that said that writes of attachment att may be missing, "" for
+// none.
+func (r *record) doubt(att string) string {
+	if r.Tracker == nil {
+		return ""
+	}
+	return r.Tracker.Holders[att].Doubt
 }
 
 // noteDeadLocks notes which of the clients gone, that attachment att's host let go
@@ -207,17 +301,19 @@ func (r *Runtime) late(ctx context.Context, rec *record, id, att string, signed 
 	if a == nil || !a.given() || len(signed) == 0 {
 		return nil
 	}
-	outcome, gone := statement.Late(signed, r.cellCA(a.Binding.CellUID), time.Now(), a.holder(id, att))
+	roots, now, holder := r.cellCA(a.Binding.CellUID), time.Now(), a.holder(id, att)
+	outcome, gone := statement.Late(signed, roots, now, holder)
 	// Nothing takes back that every write is in the volume, nor that nobody knows it.
-	if had := a.outcome(); outcome != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED &&
+	if had := a.outcome(); !a.Over && outcome != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED &&
 		had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED && had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED {
 		a.Outcome = outcome.String()
 	}
 	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
 		return err
 	}
-	if a.UserKept && a.clean() {
-		// It had no client on record, or an operator released the last.
+	if a.UserKept && (a.clean() || statement.Reason(signed, roots, now, holder) != corev1alpha1.UnsureReason_UNSURE_REASON_UNSPECIFIED) {
+		// It had no client on record, or an operator released the last. Or the host
+		// has restarted, or learned that it is cut off: it needs the user no more.
 		return r.dropKept(id, att, a)
 	}
 	return nil

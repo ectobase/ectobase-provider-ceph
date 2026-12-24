@@ -160,6 +160,9 @@ type attachment struct {
 	// the last two writers' only (record.said). It is emptied before another host
 	// gets a credential.
 	Outcome string `json:"outcome,omitempty"`
+	// Over: it was released because its clients were cut off (unsure), not by the
+	// clean word of that host (letGo).
+	Over bool `json:"over,omitempty"`
 	// UsersLeft: the attachment is released, and its users are not deleted yet
 	// (tidy).
 	UsersLeft bool `json:"usersLeft,omitempty"`
