@@ -42,11 +42,13 @@ gives no access, and `AuthorizeHost` issues the credential (the user's name
 and key) for exactly that host incarnation and binding. A newer binding gets
 another user, and only once the earlier host let go of the volume and said so,
 signed; an incident revokes every credential nobody uses yet
-([docs/operations.md](docs/operations.md), *Host bindings*). The key is
-scoped to one image, and to the host's storage addresses:
+([docs/operations.md](docs/operations.md), *Host bindings*). A credential is
+`<user>:<key>:<address>`: its clients state that made-up address as their own, so
+that a Fence can cut off exactly them. The key is scoped to one image, to that
+address at the monitors, and to the host's storage addresses at the OSDs:
 
 ```
-mon 'allow r'
+mon 'allow r network <the client's address>'
 osd 'allow pool=<pool> namespace="" object_prefix rbd_info class rbd metadata_list,
      allow r class-read pool=<pool> namespace=<volume> object_prefix rbd_directory,
      allow r class-read pool=<pool> namespace=<volume> object_prefix rbd_id.disk,
@@ -55,8 +57,9 @@ osd 'allow pool=<pool> namespace="" object_prefix rbd_info class rbd metadata_li
      allow rwx pool=<pool> namespace=<volume> object_prefix rbd_object_map.<image id>'
 ```
 
-(each grant once per address of the host, with `network <ip>/32` or `/128`; `r class-read` instead of `rwx` for a read-only publish and for a migration
-target until its Promote.) An address is no identity: a host made anew at
+(each OSD grant once per storage address of the host, with `network <ip>/32` or `/128`;
+`r class-read` instead of `rwx` for a read-only publish and for a migration target
+until its Promote.) An address is no identity: a host made anew at
 the same address passes the check, so what stops it from using the earlier
 host's key is that the key was never given to it and is revoked by the
 binding that names the new incarnation. It opens, reads, writes and
@@ -111,46 +114,16 @@ carry its caps. So Unpublish and a newer binding need the statement of the host'
 volume plugin, signed with a certificate of the cell's CA, that it let go of the
 volume; then they delete the user, and blocklist nobody
 ([docs/operations.md](docs/operations.md), *How a holder ends*). **Fence** needs
-nobody's word: it blocklists the address of every
-monitor session of the user, takes the user's caps, and blocklists any session
-opened in between. A fenced host can still log in: its user stays, good for no
-data, so that the host can learn that it is excluded, until the exclusion ends. The
-sessions are those of the monitors in quorum: a monitor down fails no
-revocation (a monitor still counted in quorum that does not answer is asked
-again until it answers or leaves the quorum, for at most a minute). Fence
-also blocklists every watcher of the image that is a fenced attachment's
-or has no monitor session left, the image's lock owner under the same
-rule, whose lock it breaks, and every client that a repeated AuthorizeHost
-(core sends one at every resync) ever saw with a session of the user. A watcher or lock owner without a session is
-judged again after `--fence-session-grace` (10 s): a live holder between
-monitors (a failover) has one again by then, and is spared unless fenced. What this guarantees: every client of the
-fenced user that has a monitor session, was seen with one, watches the
-image or owns its lock is cut off when Fence returns (each OSD applies the blocklist with the
-OSD map the next holder's operations carry). **A lost host** (a Fence
-for any reason, `Manual` too, that carries the host's storage addresses in
-`host_addresses`: core knows the host to be lost): Fence also blocklists each address (`ceph osd
-blocklist range add`, as a `/32` or `/128`), so every Ceph client at the
-host's storage addresses is cut off, also one with no monitor session,
-watch or lock at the time (a partitioned client whose tickets still work),
-and the other volumes' kernel clients there. Only single addresses are fenced: a
-plain IP, or a `/32` or `/128`; a wider range, an address outside
-`--storage-cidr` (when set), any address of the provider's host (every
-interface) and any address of a monitor, mgr or OSD (`mon dump`, `mgr
-dump`, `osd dump`) are refused with a logged error, as is an address Ceph
-itself refuses (`EINVAL`), and the rest is fenced. In production, set
-core's `--storage-address` on every computelet. A Fence that core marks
-`host_exclusion_required` (a lost host nobody vouched for) is refused with
-`HOST_ADDRESSES_REQUIRED` until every address a fenced credential was ever good
-from is blocklisted.
-**A Fence without addresses** (`Migration`, `Terminated`, `BindingChanged`,
-and `Manual` of a host not known to be lost) cuts off the
-fenced holders' sessions, watches and locks only: a client with none of
-these that no repeated AuthorizeHost saw either (a hand-written client that
-dropped its monitor session within seconds and neither watches nor locks
-the image) is invisible to it, and keeps its open OSD
-connections and its tickets; `--fence-blocklists-hosts` blocklists the
-whole IP of every fenced client (never the provider host's or a Ceph
-daemon's) for every reason, or fence at the network.
+nobody's word, needs to have seen no client, and touches nothing else of the host.
+Every credential has an address of its own, which its kernel clients state, and
+without which the monitors serve them nothing. Fence blocklists that address, reads
+the entry back, and answers. From then on every client of the credential is cut off,
+also one that has no monitor session, watch or lock, such as a partitioned one whose
+tickets still work, and a mapping that was under way. The host's other disks run on.
+Each OSD applies the entry with the OSD map that the next holder's operations carry.
+A fenced host can still log in: its user stays, good for no data, so that the host
+can learn that it is excluded.
+
 **Fence entries last until 2106.** A krbd client has no blocklist latch:
 once its entry expires or is removed, a fenced krbd client writes again,
 even after its user was deleted and while another client holds the image's
@@ -160,12 +133,12 @@ by every VolumePool's provider on the cluster, as the blocklist is), added
 until 2106-02-07T06:28:15Z (the latest expiry Ceph represents) and checked
 listed so before Fence answers; a Fence that cannot do so fails. The
 provider never removes an entry an obligation needs, not even to lengthen
-a shorter one (that would unfence its client for an OSD map epoch). An obligation
-ends when the client's host says, signed, that the client is gone and Ceph has
+a shorter one (that would unfence its client for an OSD map epoch). An entry
+goes when the client's host says, signed, that the client is gone and Ceph has
 answered all it had sent, or when an
 operator releases it by id on evidence that
-the client can no longer write (the device unmapped, the host rebooted or
-fenced physically): `ectobase-ceph-volumeprovider fence release`, refused
+the client can no longer write (the device unmapped, or the host down and no
+OSD with a connection of it left): `ectobase-ceph-volumeprovider fence release`, refused
 when the entry gained a newer obligation since the operator listed it.
 Unfence, Unpublish, DeleteVolume, a restart, a deleted user or Host and
 time release nothing. The provider checks every obligation's entry at
@@ -177,12 +150,11 @@ once the exclusion is restored. That acknowledgement resolves no volume:
 each volume the incident implicates stays refused new access until an
 operator has checked its data and resolved it for that incident
 (`volume resolve-integrity`), as a fenced client may have written
-meanwhile. A returned lost host stays blocklisted until released
-([docs/operations.md](docs/operations.md), *Fence obligations*,
-*Releasing a fence*). An import's `qemu-img` (librbd, which latches) is
-blocklisted for the OSDs' `ms_connection_idle_timeout` plus twice the
-monitors' `auth_service_ticket_ttl`, plus 30 min, and at least
-`--blocklist-duration`.
+meanwhile ([docs/operations.md](docs/operations.md), *Fencing*).
+
+An import's `qemu-img` (librbd, which latches) is blocklisted for the OSDs'
+`ms_connection_idle_timeout` plus twice the monitors' `auth_service_ticket_ttl`,
+plus 30 min, and at least `--blocklist-duration`.
 
 **qemu-img** parses an untrusted image: it runs under `prlimit` CPU and
 address-space limits, without core dumps, with `PATH` as its only
@@ -274,17 +246,9 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
 - `pkg/rbdruntime/security_test.go` attacks the provider with a tenant's
   attachment key: the record, other images and objects, the blocklist, a
   writer without a watch after a Fence.
-- `pkg/rbdruntime/hostfence_test.go` runs the lost host's zombie: a
-  qemu-io that read its volume, then froze (SIGSTOP) until its monitor
-  session (`mon_session_timeout`, lowered to 20 s for the test) and its
-  watch were gone, and wrote after the recovery (Fence, Publish at a
-  higher epoch, the new holder writing). Its write lands without
-  `host_addresses` (the control) and fails with them. The zombie reaches
-  the cluster from a loopback address of its own (127.0.0.2; the
-  provider and the monitors are on 127.0.0.1) through an `LD_PRELOAD`
-  shim, `testdata/bindaddr.c`, built with the dev shell's C compiler:
-  librados has no option for its source address. The ranges the tests
-  blocklist are removed when they end.
+- `pkg/krbdplugin/krbd_address_test.go` runs the lost host's zombie: a kernel client
+  that lost its network until its monitor session, watch and lock were gone. It comes
+  back after the Fence and the next holder's write, and writes nothing.
 - krbd needs root and the `rbd` module, so the tests that map run in
   NixOS VM tests (`nix/vmtest`, `make test-vm`): a Ceph node runs the test
   container's bootstrap script as a service, a host node runs the Go test
@@ -344,26 +308,20 @@ provider's cephx caps, host requirements, Fencing and egress.
   an image only under it).
 - Live migration is experimental (`--experimental-volume-writer-handoff`): see
   what was tested in docs/operations.md, *Live migration*.
-- A host that rebooted cannot
-  say that its volumes are flushed: they need a Fence, and an operator releases it.
+- A host that rebooted cannot say that its volumes are flushed: writes that a guest was
+  told are done may be missing.
   After a reboot no volume that was mapped read-write maps again on any host before
-  that Fence: the image's lock is still the old client's.
+  the old client is cut off: the image's lock is still the old client's.
 - Live migration of a staged volume needs a hypervisor that drains
   in-flight requests before the switchover (cloud-hypervisor's virtio-blk
   does); the earlier qemu-storage-daemon vhost-user-blk node lost them.
 - A qcow2 import needs scratch space in `--state-dir`: at most
   `size + size/16 + 64 MiB` per running import.
-- A Fence without host addresses cannot see a client of the fenced user that
-  has no monitor session and neither watches nor locks the image (see
-  *Security*). A lost host's Fence cuts off every client at its storage
-  addresses; a host that changed its address while partitioned is fenced at
-  its last reported one. A host whose storage address is also a Ceph
-  daemon's (a hyperconverged host running OSDs) is not fenced by address.
-- Fence entries stay until released: a host back from a loss cannot map
-  volumes before an operator releases its obligations. An entry removed out
-  of band is reported and reinstalled, but a fenced krbd client may have
-  written while it was missing. Obligations are per pool: a range shared by
-  two pools is released in each.
+- With IPv4 monitors the clients' addresses have 28 random bits, so a Fence can hit
+  another disk ([docs/operations.md](docs/operations.md), *Two disks with one
+  address*). For a large cluster give the monitors IPv6 addresses.
+- An entry removed out of band is reported and reinstalled, but a fenced krbd client
+  may have written while it was missing.
 - Imports: a registry sending at exactly the throughput floor (1 MiB/s)
   holds an import slot for `--import-timeout` per attempt, about 30 h over
   5 attempts.

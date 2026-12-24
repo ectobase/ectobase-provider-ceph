@@ -196,8 +196,8 @@ The keys it hands out:
 
 | User | Caps |
 |---|---|
-| `client.ecto-<attachment>.<serial>` | `mon 'allow r'`; OSD: its image's objects only, from the authorized host's addresses only (README, *Security*); `r class-read` for a read-only publish, and for a migration target until its Promote |
-| `client.ectoimport.<volume>.<attempt>` | the same, read-write, for one qcow2 import's `qemu-img`; revoked when the import attempt ends |
+| `client.ecto-<attachment>.<serial>` | `mon 'allow r network <the client's address>'`; OSD: its image's objects only, from the authorized host's addresses only (README, *Security*); `r class-read` for a read-only publish, and for a migration target until its Promote |
+| `client.ectoimport.<volume>.<attempt>` | `mon 'allow r'`; OSD: its image's objects only, read-write, from any address; for one qcow2 import's `qemu-img`; revoked when the import attempt ends |
 
 ### Key types and the hosts' kernel
 
@@ -258,7 +258,8 @@ cephx user of the attachment exists. Once the attachment's cell bound it to
 a host, core calls `AuthorizeHost` with that binding (the host's name and
 UID, its cell, the instance and its machine epoch, the `binding_revision`)
 and the host's storage addresses, and the provider makes the user and
-answers its name and key. Core repeats both calls at every resync; the same
+answers the credential: the user's name, its key, and an address made up for it
+(*The client's address* below). Core repeats both calls at every resync; the same
 binding gets the same credential, also from a restarted provider.
 
 **One user per credential.** Users are numbered,
@@ -267,8 +268,25 @@ monitors give a client that renews its tickets the caps of the user of its
 name, so a user made anew under an old name would let the old key's clients
 live on.
 
-**The addresses.** Each grant of the caps names `network <ip>/32` (or `/128`),
-once per address, so the key works from the host's addresses only. Addresses
+**The client's address.** Every credential has an address of its own, drawn at
+random, which no interface has: from `100::/64` if the monitors have IPv6 addresses,
+from `240.0.0.0/4` if they have IPv4, or from `--client-range`. The plugin gives it to
+the kernel (krbd's `ip=`), and every client of the credential states it as its own.
+One blocklist entry, `<address>:0/0`, therefore cuts off all of them, also one that
+nobody ever saw, and no other disk of the host (*Fencing*).
+- The monitors give a client that states another address no map of the cluster (the
+  user's mon caps are `allow r network <address>`). That is against mistakes: root on
+  the host can state what it likes.
+- Every VolumePool of a Ceph cluster needs the same `--client-range`. Nothing real
+  may have an address in it: the provider refuses a range that holds one of its own
+  host's, a Ceph daemon's, or one of `--storage-cidr`.
+- The monitors must all have addresses of one family. With both, no address fits
+  every connection: no host is Ready (`ClientAddresses`), and nobody gets new access.
+- Two disks may get the same address by chance (*Two disks with one address*). Prefer
+  IPv6 monitors for a large cluster.
+
+**The host's addresses.** Each OSD grant names `network <ip>/32` (or `/128`), once
+per storage address of the host, so the key works from that host only. Addresses
 outside `--storage-cidr` (when set) are left out, and a host that reports
 none is `PROVIDER_NOT_READY`: set core's `--storage-address` on every
 computelet. When a host's addresses change, the next AuthorizeHost rescopes
@@ -299,8 +317,7 @@ then on (`STALE_HOST_INCARNATION`).
 | `STALE_BINDING_REVISION`, `BINDING_REVISION_CONFLICT`, `STALE_HOST_INCARNATION` | another binding is recorded; core goes on with its current one |
 | `RELEASE_REQUIRED` | an earlier holder, or the earlier binding's host, did not let go; the message says which and why its statement does not count. Unstage it there, or fence it |
 | `RELEASE_UNSURE` | the earlier host let go, but writes may be missing: fence it, and recover |
-| `HOST_NOT_AUTHORIZED` | an address of the host is under a host-wide fence: release it once the host is verified (*Releasing a fence*) |
-| `PROVIDER_NOT_READY` | the user could not be made, or the host reports no storage address |
+| `PROVIDER_NOT_READY` | the user could not be made, the host reports no storage address, or no client address can be given (`--client-range`) |
 | `INTEGRITY_INCIDENT` | new access is refused (*Fence obligations*) |
 
 While Ceph does not answer, a repeated AuthorizeHost is `Unavailable`:
@@ -309,17 +326,8 @@ of Ceph takes no authorization away.
 
 **What the provider remembers of a credential's clients.** Each repeat
 records the client instances (`ip:port/nonce`) that have a monitor session
-as the user. A release statement must name them all, and a Fence blocklists them
-all, also one that shows no sign of life by then: its host may be cut off, with
-tickets that still work.
-
-**The limit.** A client that had no session at any repeat, and has no
-session, watch or lock at the Fence, is not seen. A kernel client
-mapping a volume is: it keeps a session as long as it reaches the monitors.
-A hand-written one with the key on the authorized host, that drops its
-session between two repeats, keeps its tickets, from that host's addresses,
-until they expire (at most the derived expiry). A lost host's Fence covers
-it, as it fences the host's addresses.
+as the user. A release statement must name or cover them all. A Fence does not need
+them: it blocks the credential's address.
 
 **An incident revokes what is not used yet.** While new access to a volume
 is refused, every audit (at most a minute apart, and at once when an
@@ -331,8 +339,9 @@ again, the same binding gets another credential.
 
 **Host readiness.** `AssessHosts` answers for every host within 10 s, from
 one look at the cluster: `Ready` when a monitor quorum and the fence record
-answer (`ProviderUnavailable` if not), unless one of the host's addresses is
-under a host-wide fence (`OutstandingHostFence`). It checks the backend from
+answer (`ProviderUnavailable` if not) and clients can be given addresses
+(`ClientAddresses` if not). A returned host owes nothing here: what was fenced on it
+stays blocked, and new credentials have new addresses. It checks the backend from
 the provider, not the host's own path to it. Every host has the exclusion
 guarantee, as a Fence can always cut a client off; the fence integrity is
 the pool's, the same for every host, and open incidents of the pool are
@@ -363,9 +372,9 @@ instance).
 | `--max-concurrent-imports` | `4` | imports running at once; more wait, `PROVISIONING` |
 | `--blocklist-duration` | `2h30m` | the least time an import's revoked `qemu-img` (librbd) stays on the OSD blocklist; the time itself is read from the cluster. Fence entries last until 2106 (*Fence obligations*) |
 | `--fence-record-pool` | `--ceph-pool` | the pool of the Ceph cluster's one fence record, shared by every VolumePool's provider of the cluster; the first provider claims it, and one configured with another refuses to start (*Fence obligations*) |
-| `--storage-cidr` | none (any) | a storage network of the hosts (repeatable): a lost host's addresses outside every one are logged and not fenced |
-| `--fence-blocklists-hosts` | off | Fence also blocklists the whole IP (`ip:0/0`) of each fenced client, for every reason; a lost host's addresses from core are blocklisted without it (see *Fencing*) |
-| `--fence-session-grace` | `10s` | how long Fence waits before it judges again a watcher or lock owner without a monitor session (*Fencing*) |
+| `--storage-cidr` | none (any) | a storage network of the hosts (repeatable): a credential works from its host's addresses in these only; others are logged and left out |
+| `--client-range` | `100::/64` or `240.0.0.0/4`, as the monitors' addresses | where the addresses made up for the clients are drawn from (*The client's address*). The same for every VolumePool of the cluster, and no host, storage network or Ceph daemon in it |
+| `--fence-session-grace` | `10s` | how long the provider waits, while an incident is open, before it looks again whether a credential that was used before is in use (*Host bindings*) |
 | `--purge-budget` | `20s` | how long one DeleteVolume purges before it answers `Unavailable` (*Deleting a volume*) |
 | `--snapshot-reap-interval` | `10m` | how often every volume's snapshots are removed; negative: only at Publish, Unpublish and Fence (*Snapshots*) |
 | `--import-min-throughput` | `1048576` | bytes per second a layer download must average over each window, else the attempt fails (retried); negative: no floor |
@@ -423,7 +432,7 @@ registered identity (*Provider identity*; the chart's `serviceAccount` of a
 from therefore decides nothing: a cell's rights are its delegation, on the
 volume's record. Give each its own `--state-dir` (a start
 removes what it finds of interrupted imports in it), the same
-`--fence-record-pool`, `--storage-cidr` and `--fence-obligation-limit`.
+`--fence-record-pool`, `--client-range`, `--storage-cidr` and `--fence-obligation-limit`.
 
 Requirements:
 - **qemu-img with rbd**, and util-linux **`prlimit`**: every `qemu-img` runs
@@ -611,10 +620,16 @@ had a credential for ends in one of two ways:
   answers it, core carries it to `Unpublish` (or, for another binding of the same
   attachment, to `AuthorizeHost`). The provider checks it, forgets the holder and
   deletes the users. Nothing is blocklisted, and nothing is left to release.
-- **Fenced.** `Fence` cuts the clients off on the OSD blocklist (*Fencing*). Each
-  entry stays until the host says that the client is gone, or an operator does.
+- **Fenced.** `Fence` cuts the clients off on the OSD blocklist (*Fencing*), and
+  waits for nobody's word.
+- **Over.** The host says that it restarted since, or that Ceph had cut its client off.
+  It cannot know whether every write arrived. The provider cuts the attachment off as a
+  Fence does, and only then releases it, as not clean: core recovers the volume. If the
+  host says that it was cut off, and its address is not blocked, something else is
+  wrong: it is not released.
 
-`Unpublish`, `AuthorizeHost` and `Promote` blocklist nobody. While a holder
+Otherwise `Unpublish`, `AuthorizeHost` and `Promote` blocklist nobody: a planned
+operation that succeeds leaves no entry. While a holder
 before them is neither released nor fenced they answer `RELEASE_REQUIRED`, and
 nothing has changed.
 
@@ -640,17 +655,13 @@ says how the writes ended:
 | `NEVER_STAGED` | the volume never was on this host |
 | `UNSURE` | writes may be missing: a flush failed, Ceph had cut the client off, or the host went down |
 
-`UNSURE` of a holder that is not fenced is `RELEASE_UNSURE`: only a Fence goes
-on from there, so that central decides it as a recovery. The provider stores the
-outcome with the attachment and answers it to core.
+`UNSURE` without one of the two reasons above (a flush that failed, or whose end
+nobody knows; a mapping somebody took; a lost state of the plugin) is
+`RELEASE_UNSURE`: only a Fence goes on from there, so that an operator decides it.
+That stays so, whatever the host says later. The provider stores the outcome with the
+attachment and answers it to core.
 
-**A statement that comes after the Fence** (the host is back) releases the fence
-obligations of this attachment for exactly the clients that it names, if it says
-too that Ceph has answered all they had sent (`settled`). It is recorded in the
-release history with the evidence `host-statement`. Not released by it: the
-obligation of another attachment or volume on the same entry, one for a host's
-address (`host/…`), and one for a client that the provider could not attribute
-(`client/<gid>`). An operator releases those (*Releasing a fence*).
+**A statement that comes after the Fence** can end the entry (*When an entry goes*).
 
 **A client the plugin cannot name.** The provider sees a client as soon as it has a
 monitor session, the plugin once its mapping exists. A mapping that fails in between
@@ -743,8 +754,7 @@ credential, and the agent writes none to disk.
    ends*);
 2. the source's `Unpublish` with that statement: it is released. Its users are
    deleted after the target's `Promote`, as nobody needs to wait for it;
-3. the provider's `Promote`: it checks the fence integrity, the target's host
-   (`HOST_NOT_AUTHORIZED` under a host-wide fence) and last that no earlier holder
+3. the provider's `Promote`: it checks the fence integrity and that no earlier holder
    is left (`RELEASE_REQUIRED`), notes on record that the target may write from
    now on, and widens its caps;
 4. the target plugin's `Promote`: it maps the image read-write and `exclusive`
@@ -752,8 +762,8 @@ credential, and the agent writes none to disk.
    (`load`, `suspend`, `resume`). The hypervisor's file descriptor never changes.
    Unmapping the read-only mapping and dropping the key come after its answer.
 
-**A Promote that is refused after it widened the caps** (an incident, or a fence
-of the target's host, recorded at that moment) makes them read-only again. But a
+**A Promote that is refused after it widened the caps** (an incident recorded at that
+moment) makes them read-only again. But a
 ticket that the target's client got in between stays good until it expires. So
 the target counts as a writer from the moment before its caps are widened, for
 good: only its host's statement, which names its client, or a Fence ends it, and
@@ -793,31 +803,23 @@ its resync interval: the volume grows once its writer has unstaged it.
 
 ## Fencing
 
-`Fence(volume, up_to)` raises the volume's watermark and, for every holder
-at or below it:
-- revokes its cephx user: blocklists the address of every monitor session
-  of the user (the `sessions` of the monitors in quorum), takes the user's caps
-  but for one (below), and blocklists any session opened in between. That alone
-  ends none of its sessions: a client keeps its connections and its service tickets, which
-  carry the caps from before. A ticket given after it has the new ones, also in
-  exchange for an older ticket;
-- blocklists every watcher of the image that is a fenced attachment's
-  client, or has no monitor session left (a client cut off from the
-  monitors, or dead), and the image's exclusive-lock owner under the same
-  rule, and breaks that lock. A client without a session is judged again
-  after `--fence-session-grace`, from the sessions read anew: a live holder
-  between monitors during a failover has one again by then, and is spared
-  unless it is fenced;
-- waits for the OSD map that lists the entries.
+`Fence(volume, up_to)` ends every holder of the volume at or below that epoch, on
+whatever host it is. It waits for no word of a host, and it needs to have seen
+no client. In this order:
+1. the address of each credential of these holders (*The client's address*) goes on
+   the cluster's fence record, then on the OSD blocklist until 2106 (`<address>:0/0`),
+   and is read back from the monitors. From here on none of their clients writes;
+2. the holders' cephx users lose their caps but for one (below);
+3. the image's exclusive lock is broken, if one of these clients owns it;
+4. the volume's watermark is recorded, and Fence answers OK.
 
-Every entry is a **fence obligation**, listed until 2106 (*Fence
-obligations*, below): Fence answers OK only once each is recorded and
-listed until 2106-02-07T06:28:15Z, the latest expiry Ceph represents.
+A Fence that dies on the way leaves the holder in place, and the next one goes on.
 
-**The guarantee:** when Fence returns, every client of a fenced user that
-has a monitor session, was seen with one (*Host bindings*), watches the
-image or owns its lock is cut off: its I/O fails with `-108`. Fence waits until the
-monitors have the entry in the OSD map, not until every OSD has that map. Each OSD
+**The guarantee:** when Fence returns, every client of a fenced credential is cut
+off: its I/O fails with `-108`. That includes one without a monitor session, watch or
+lock, such as a partitioned client whose tickets still work, or a mapping that was
+under way. The host's other disks run on. Fence waits until the monitors
+have the entry in the OSD map, not until every OSD has that map. Each OSD
 refuses the client once it does, and it does before it serves an operation of the
 next holder, which carries that map's epoch or a later one. So from the next holder's
 first operation on a piece of data, no write of a fenced client takes effect there.
@@ -831,118 +833,82 @@ Whoever adds an operation that reads or freezes a whole image after a Fence (a
 snapshot, a copy) must first make sure that every OSD of the image has that map. The
 provider has none today.
 
-The client stays cut off until its host says,
-signed, that the client is gone (*How a holder ends*), or an
-operator releases the obligation on evidence that it can no longer write:
-not until a time, a restart of the provider, Unfence, an Unpublish without a
-statement, or DeleteVolume.
-
 **A fenced host can still log in.** Its user stays, so that a host that lost its
 connections can log in again and be told that it is blocklisted; without the user
 it hears nothing, and keeps the device until it reboots. The user may do two
-things from the host's address: read the monitors' maps, as before (`mon 'allow
-r'`), and ask for the size of its image (`get_size` on `rbd_header.<id>`). It
+things from the host's address: read the monitors' maps, as before,
+and ask for the size of its image (`get_size` on `rbd_header.<id>`). It
 reads and writes no data, and cannot map, lock or watch the image. The caps never
-exclude anybody: the entries do. The user is deleted before the first entry of its
-attachment is removed, by the host's statement or by `fence release`, and with the
-volume. It is deleted at once by an integrity incident, and by a Fence that comes
-while another call may still be giving the user more caps (a `Promote` that never
-finished, for example): the monitors would take that call's late command for a user
-that exists.
+exclude anybody: the entries do. The user is deleted before the entry of its
+attachment is removed, once the host says that it restarted or knows that it is cut
+off, and with the volume. It is deleted at once by an integrity incident, and by a
+Fence that comes while another call may still be giving the user more caps (a
+`Promote` that never finished, for example): the monitors would take that call's late
+command for a user that exists.
 
-**Fence is the only operation that blocklists a client,** besides an incident's
-repair of an entry. Unpublish, a newer host binding, Promote and DeleteVolume
-delete users and nothing else.
+### When an entry goes
 
-**A lost host**: for the Fence of a host it knows to be lost, whatever the
-reason (`HostLost`, `CellLost`, or a `Manual` fence of such a host), core
-sends the host's storage-network addresses in `host_addresses`, and Fence
-first blocklists each (`ceph osd blocklist range add <ip>/32`, or `/128`), until 2106,
-then waits for the OSD map.
-**The guarantee:** when the Fence of a lost host returns, every Ceph client
-at the host's storage addresses is cut off, whatever it holds, until the
-obligation is released: also one with no monitor session, watch or lock at
-the time (a partitioned client, which can come back with tickets that still
-work), and every other volume's kernel clients on that host. The provider
-defends itself against a wrong address list (a compromised or misconfigured
-computelet writes its own Host's addresses); it skips, with an error in its
-log (`not blocklisting a lost host's address`), and fences the rest (with
-`host_exclusion_required`, below, the Fence then fails):
-- a range wider than one address (`127.0.0.4/30` would cut off a healthy
-  client at `127.0.0.6`): only a plain IP, or a `/32` or `/128`, is fenced;
-- an address outside every `--storage-cidr`, when set;
-- any address of the provider's host, on every interface;
-- any address of a monitor, mgr or OSD in the cluster maps (`mon dump`,
-  `mgr dump`, `osd dump`: public, cluster and heartbeat, v1 and v2). A
-  hyperconverged host, whose storage address is an OSD's, is therefore not
-  fenced by address;
-- an address Ceph refuses as invalid (`EINVAL`); any other error fails the
-  Fence, and core retries it.
+An entry goes in two cases only:
+- the attachment's host says, signed, that no client of it is left **and** that Ceph
+  answered every request they had sent (`no_client_left` and `settled`). A fenced host
+  that never went down can say that;
+- an operator releases it on evidence (*Releasing a fence*).
 
-A repeated Fence records its obligation once (per volume, reason,
-`up_to` and address). Each volume of the lost host has an obligation of its
-own on its range, and so has each later Fence of it; the range goes with
-the last one released.
+Otherwise it stays until 2106: after a host restarted, as nobody can say how its last
+requests ended, and after an attachment ended because it was cut off. No Unfence,
+Unpublish, DeleteVolume, restart of the provider or passing of time removes one.
 
-**A returned lost host stays blocklisted** at its storage addresses until
-its obligations are released: the volumes staged there fail to map. Core's
-`--lost-host-quarantine` does not know this, and no longer needs to exceed
-any blocklist duration: before a lost host takes work again, verify it
-(*Releasing a fence*) and release its obligations.
+So the list grows by one entry for each disk whose attachment did not end cleanly: a
+crashed or lost host leaves one for each disk that was attached there. A
+planned move, stop or deletion leaves none. Entries in effect owe nothing and count
+towards no limit; a returned host takes new disks at once. Their number is the metric
+`ectobase_ceph_client_blocks`, and in the message of the hosts and of the pool.
 
-**A lost host whose exclusion nobody vouched for** (`host_exclusion_required`,
-which core sets for a lost host until an operator confirms its exclusion) needs
-more than the addresses that happen to be known. Fence answers
-`HOST_ADDRESSES_REQUIRED`, and core shows the Fence as `Failed`, unless every
-address that a credential of a fenced holder was ever good from is blocklisted
-until 2106 for this Fence. Everything else is done and durable by then: the
-epochs are fenced, a delegation it ends has ended, the known clients and the
-given addresses are blocklisted. Only the volume's next epoch waits. The message
-names what is missing:
-- an address that a credential was good from, and that the Fence did not name.
-  The provider does not blocklist it by itself, as a healthy host may have it by
-  now. An entry another fence already keeps on that address counts, and is then
-  owed for this one too;
-- an address of the Fence that the provider refused (the list above).
+What a long list costs, measured with Ceph 20.2.4 and Linux 6.18 in one VM (3 monitors,
+2 OSDs, IPv6; medians, while other work ran on the machine):
 
-Not asked for are holders that could never write (never authorized, read-only, or
-a migration target before its upgrade), and holders released before the Fence.
+| Entries | 0 | 1,000 | 5,000 | 20,000 |
+|---|---|---|---|---|
+| The OSD map | 2 KB | 57 KB | 277 KB | 1.1 MB |
+| The fence record, read at every grant | 67 B | 0.35 MB, 14 ms | 1.9 MB, 44 ms | 7.8 MB, 239 ms |
+| One Fence's entry: recorded, added, read back | 1.1 s | 1.1 s | 1.1 s | 2.4 s |
+| Fencing a lost host's 100 disks | 35 s | 41 s | 76 s | not measured |
+| `Publish` and `AuthorizeHost` | 0.13 s | 0.17 s | 0.44 s | not measured |
 
-Until the Fence has succeeded, or was repeated without the requirement (below),
-it is on record but not in effect: `Promote`, `AuthorizeHost` for a writer and the
-`Unpublish` of the fenced attachment are `Unavailable`.
+About a second of each Fence is the wait for the monitors' next map. No fenced disk
+wrote after its Fence was answered, and the other disks' writes went on at 2 to 5 ms in
+the median, also during a Fence. A cluster with many OSDs, or many hosts that fetch the
+map, was not measured.
 
-The way out is one of these:
-- have core name the address, if the lost host still has it;
-- verify that the host cannot write (powered off, rebooted, disconnected), and
-  put the annotation `runtime.ectobase.dev/host-exclusion-confirmed` on the
-  Fence, with the evidence as its value. Core then repeats the Fence without the
-  requirement. An attachment that was bound to several addresses, one after the
-  other, is asked for all of them, also one that a healthy host has by now: do
-  not have that one fenced, use the annotation.
+### Two disks with one address
 
-**In production**, give every computelet core's `--storage-address` for each
-of its host's storage-network addresses: without it the computelet reports the
-addresses it detects, `docker0` and shared VIPs included (core drops an
-address another live host reports, and the provider those above). Set
-`--storage-cidr` here to the storage networks, too.
+Nobody compares the addresses of the disks in use, so two can get the same one. An
+address is never drawn again while its entry stands, nor twice for one volume. If one
+of two such disks is fenced, the other is cut off as well. Nobody writes who may not.
+With the 64 random bits of `100::/64` this does not happen. With the 28 of
+`240.0.0.0/4`:
 
-**A Fence without addresses** is one of a host that is not known to be lost:
-reasons `Migration`, `Terminated` and `BindingChanged`, and `Manual` unless
-core knows the host to be lost. It cuts off the fenced holders' sessions,
-watches and locks only, and the host's other volumes stay writable. **The
-limit** there: a client of a fenced user with no monitor session that
-neither watches nor locks the image (a hand-written client that dropped its
-monitor session), and that no repeated AuthorizeHost saw (*Host
-bindings*), is invisible to Fence. It keeps its open OSD connections,
-and can open new ones while its tickets last; the ones it gets then are good for
-no data.
-`--fence-blocklists-hosts` blocklists the whole IP of every address Fence
-blocklists (never the provider host's or a Ceph daemon's), for every
-reason: every Ceph client on that host is cut off, the other volumes'
-kernel clients there too. Otherwise fence the host at the network.
+| Disks in use | One Fence hits another disk | The loss of a host with 100 disks does |
+|---|---|---|
+| 1,000 | 1 in 268,000 | 1 in 2,700 |
+| 10,000 | 1 in 27,000 | 1 in 270 |
 
-**Monitors.** Revocation reads the sessions of the monitors in quorum
+A smaller `--client-range` makes it likelier: divide the disks in use by the number of
+addresses in the range. For a large cluster give the monitors IPv6 addresses.
+
+**How it looks.** A guest whose disk nobody fenced gets I/O errors, and its host logs
+`-108` for that `rbd` device, while the host's other disks work. The provider logged,
+as it fenced the other disk, `blocked an address: every client that states it is cut
+off for good`, with `entry=<address>:0/0`. It is this case if that address is the one in
+`/sys/bus/rbd/devices/<n>/client_addr` on the host.
+
+**What to do.** Restart the Machine: its host says that the disk was cut off, and the
+next credential has another address. If the host cannot say so, fence the volume. Do
+not release the entry for it: that would free the client that was meant.
+
+### Monitors and records
+
+Revocation reads the sessions of the monitors in quorum
 (`quorum_status`): a monitor down or out of quorum serves no client, whose
 sessions move to the others, so it fails no Fence, Unpublish or
 DeleteVolume. Just after a monitor died the others may still count it in
@@ -952,8 +918,8 @@ quorum, for at most a minute (Fence took 16 s in the test that kills one of
 three monitors); one in quorum that stays unreachable fails the call, as it
 may serve clients the provider cannot see. The answer may miss a client
 between monitors at both reads; that is safe as far as the guarantee
-goes: such a client has no session, and is caught by its watch or lock, or
-not at all, like any client without one.
+goes: Fence excludes by the address, and needs the sessions only to know what a
+host's statement has to name.
 
 A watcher that is another live client's, even one of the provider's own
 user, is never blocklisted by DeleteVolume; it is `IN_USE`.
@@ -972,7 +938,7 @@ the assumption that a revoked client's sessions idle out and its tickets
 expire by then. That holds for librbd, not for krbd: **the claim that a
 fenced client stays cut off after its entry expires is withdrawn.** A fence
 entry is now listed **until 2106 (2106-02-07T06:28:15Z, the latest expiry
-Ceph represents), and is removed only on an operator's evidence.**
+Ceph represents), and is removed only as *When an entry goes* says.**
 
 **How Ceph keeps an entry** (Ceph 20.2.4, `src/mon/OSDMonitor.cc`,
 `src/include/utime.h`, `src/osd/OSDMap.cc`):
@@ -1032,11 +998,8 @@ So with several VolumePools on one cluster:
   so a pool made again under the same name is not the record's, and every
   provider refuses it).
 
-Each obligation is one entry owed for one fence of a volume's holder:
-`attachment/<id>` (its sessions and its watch or lock), `client/<gid>` (a
-watcher or lock owner without a session) or `host/<ip>` (a lost host's
-address, or the host of a fenced client with `--fence-blocklists-hosts`),
-with its pool, the reason and `up_to` epoch, and when. It has an
+Each obligation is one entry owed for the end of one holder of a volume,
+`attachment/<id>`, with its pool, the reason and `up_to` epoch, and when. It has an
 **immutable id** (`<seq>-<random>`, with `seq` the record's counter): a
 repeated call with the same volume, holder, reason and `up_to` records it
 once, and any other fence of the same entry records one of its own. An
@@ -1106,7 +1069,7 @@ Which volumes an incident implicates:
 
 | Incident | Implicates |
 |---|---|
-| `missing`, `shortened` | the volumes of the entry's obligations when it was found (`fence incidents`, column `VOLUMES`): a client fenced for one of them may have written to it. A lost host's range shared by several volumes' obligations implicates each |
+| `missing`, `shortened` | the volumes of the entry's obligations when it was found (`fence incidents`, column `VOLUMES`): a client fenced for one of them may have written to it. An address that disks of two volumes had implicates both |
 | `record-lost`, and a `missing` or `shortened` entry of an adopted obligation (holder `recovered`, no volume) | every volume of every pool of the cluster: the record that said which had a fenced client is gone. Each pool's provider lists its pool's volumes (their records) the first time it looks after the incident opened (`fence reestablish-record` lists its own pool at once; another pool's provider at its next audit, a minute at most, or its next `AuthorizeHost` or `Promote`, always before it grants anything). Until then every volume of that pool is restricted. A volume created after the record was lost was never published while it was lost, and is restricted only if it exists at that listing |
 
 The procedure:
@@ -1167,8 +1130,8 @@ record is lost (below), whatever central decided. The entry of another volume's
 Fence that is still under way refuses nothing: that Fence has not answered yet.
 `AuthorizeHost` and `Promote` check this right before they grant, against
 `osd blocklist ls` (they reinstall a missing entry and open its incident, like
-the audit), and read the record again before they answer. An incident, or a
-host-wide fence on the address, that was recorded by then refuses the call, and
+the audit), and read the record again before they answer. An incident that was
+recorded by then refuses the call, and
 the user it made or the caps it widened are taken back; one recorded later is
 after the grant. They hold no lock of the record meanwhile, so no cell's grant
 waits for another's fences. The scope is the pool: every
@@ -1211,69 +1174,35 @@ kept its connections still hears it. Of another the operator sees:
 No data is at risk: the entry excludes the client as long as it stands, and the volume
 may run on another host. Only the device on the old host is stuck. The plugin does not
 remove it by force, as requests of it may still wait. Restart the host (a shutdown may
-wait for the device: then reset it), check that it did restart, and release the
-obligation with `--evidence=rebooted` (*Releasing a fence*). Do not make the user anew:
+wait for the device: then reset it), check that it did restart and that no OSD has a
+connection of the client, and release the obligation with `--evidence=rebooted`
+(*Releasing a fence*). Do not make the user anew:
 it would have another key than the host's.
 
 ### A cell's limit
 
-Every obligation of every cell is in the cluster's one fence record, and an
-entry on the OSD blocklist. Each change rewrites the record, each grant reads it,
-and every OSD map carries the entries, so a cell with very many slows down all.
-Each obligation therefore counts for a cell: the one whose attachment it
-excludes (`fence list`, column `CELL`).
+An obligation is outstanding until its entry was read back from the monitors. After
+that it owes nothing and counts for no limit, however long the entry stands (*When an
+entry goes*). So only Fences that cannot finish add up. Each counts for the cell whose
+attachment it excludes (`fence list`, column `CELL`).
 
 At `--fence-obligation-limit` outstanding obligations a cell gets no new
-authority and adds none itself. Refused, with `PROVIDER_NOT_READY` and a message
-that names the limit, are its new `Publish`, a `Delegate` for it, a newer host
-binding of a credential in use, and its own `Fence`; a `Fence` whose addresses
-would pass the limit is refused before it reaches it. What it has goes on, and
+authority. Refused, with `PROVIDER_NOT_READY` and a message
+that names the limit, are its new `Publish`, a `Delegate` for it, and a newer host
+binding of a credential in use. What it has goes on, and
 so do repeated calls. Its hosts are not Ready, with reason
 `FenceObligationLimit`, in the reports the provider writes in the cell. Central's
 own assessment of a host names no cell, so it cannot show that.
 
-Whatever takes authority away never waits for the limit: every `Unpublish`, and
-central's `Fence`, `Unfence` and release of a base grant. A cell can pass its
-limit through central's Fences. Other cells are not affected, nor are Machines that
-are not delegated.
-
-The default is room for about three lost hosts with 100 volumes and two storage
-addresses each. Measured on the test cluster (one OSD, local), by the number of
-obligations in the record:
-
-| Obligations | Record | One change of it, under its lock | The check of a grant |
-|---|---|---|---|
-| 0 | 67 B | 3 ms | 3 ms |
-| 100 | 38 kB | 3 ms | 2 ms |
-| 1,000 | 366 kB | 22 ms | 7 ms |
-| 3,000 | 1.1 MB | 13 ms | 15 ms |
-| 10,000 | 3.7 MB | 45 ms | 49 ms |
-
-**Many at once cost about as much as one.** The monitors take about a second to
-commit an entry, and commit what arrives together as one. The provider records
-what waits in one change, adds the entries together, and holds no lock of the
-record meanwhile. Measured on the same cluster, the slower of two runs, with
-another provider process checking for a grant all the time:
-
-| New obligations at once | All confirmed after | Longest grant check of the other process |
-|---|---|---|
-| 1 | 0.8 s | 0.13 s |
-| 25 | 2.0 s | 0.04 s |
-| 100 | 2.4 s | 0.12 s |
-| 300 | 3.6 s | 0.27 s |
-
-One more obligation on an entry that is listed already takes up to 50 ms. The
-Fences of a lost host with 100 volumes and two addresses, sent at once, were done
-after 3 s. A whole `AuthorizeHost` of the other process, which moved a binding to
-a new user, mostly took 30 ms meanwhile, and 1.5 s once: it waits for no lock, but
-for its own commits in the monitors, which commit the fences too.
+Whatever takes authority away never waits for the limit: no `Fence`, `Unfence` or
+`Unpublish` is refused for it, whoever calls. Other cells are not affected, nor are
+Machines that are not delegated.
 
 Watch `ectobase_ceph_fence_obligations{cell="<UID>"}` against
 `ectobase_ceph_fence_obligation_limit`. The count covers the whole Ceph cluster,
 and every provider of it reports the same one. A Ready host's message has the
-number, too: the cell's own, or the cluster's in central. The way out is to
-release obligations on evidence (*Releasing a fence*), or to raise the limit
-once it is clear why there are so many.
+number, too: the cell's own, or the cluster's in central. The way out is to find out
+why the monitors do not take the entries: the next audit then finishes them all.
 
 ### A lost fence record
 
@@ -1342,8 +1271,8 @@ An obligation is released only on evidence that its fenced client can no longer
 write. For the clients of an attachment that its host names in a settled release
 statement the provider does it by itself, as soon as the statement comes (*How a
 holder ends*; the release history has it as `host-statement`). All others are an
-operator's: a host's address, a client that could not be attributed, and a host
-that rebooted, whose statement cannot be settled.
+operator's: a host that rebooted, whose statement cannot be settled, and an entry that a
+re-established record adopted.
 
 | Evidence | Releases? |
 |---|---|
@@ -1354,8 +1283,21 @@ that rebooted, whose statement cannot be settled.
 | the Host Ready again | no |
 | the host's settled release statement | yes, by the provider: that attachment's, for the clients it names |
 | `unmapped`: the old attachment's device verified unmapped on its host, and none of its operations outstanding | yes (an `attachment/` obligation only) |
-| `rebooted`: a verified reboot that eliminated the old kernel client | yes |
-| `physically-fenced`: the host fenced independently (power, network), with a controlled restart | yes |
+| `rebooted`: a verified reboot that eliminated the old kernel client, **and** no OSD has a connection of it (below) | yes |
+| `physically-fenced`: the host fenced independently (power, network), with a controlled restart, **and** no OSD has a connection of it (below) | yes |
+
+**The host's end is not enough.** An OSD may still hold a write that the host sent
+before it went down, and it carries it out once the entry is gone, over the data of the
+next holder. The command does not check that, so check it first, after the host went
+down. No OSD that is up may list a connection from the entry's address:
+
+```
+for osd in $(ceph osd ls); do echo "osd.$osd"; ceph tell osd.$osd messenger dump client | grep -F '<address>'; done
+```
+
+An OSD closes the connection of a host that is gone after `ms_connection_idle_timeout`
+(15 minutes by default). If one that is up does not answer, or is of a release without
+this command, leave the entry.
 
 ```
 ectobase-ceph-volumeprovider fence list --ceph-keyring=... --ceph-pool=... [--ceph-user=ectobase] [--fence-record-pool=...]
@@ -1411,8 +1353,7 @@ they lapse. Before the fixed provider runs on a cluster:
    may be an earlier provider's fence (Ceph's own daemons add some too:
    the mgr's, after a failover).
 3. For each such entry whose fenced client might still write, either
-   - establish evidence that it cannot (*Releasing a fence*: the device
-     unmapped, the host rebooted or fenced physically); the entry may then
+   - establish evidence that it cannot (*Releasing a fence*); the entry may then
      lapse; or
    - stop the replacement writer of the volume it fenced (the workload now
      holding it) before the entry lapses, and keep it stopped until the
