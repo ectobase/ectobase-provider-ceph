@@ -48,11 +48,9 @@ type Plugin struct {
 	mu       sync.Mutex
 	tracker  *subject.Tracker
 	stagings map[string]*staging
-	// records outlive the stagings: one for each attachment ever staged here.
+	// records outlive the stagings: one for each attachment staged in this boot.
 	records map[string]*record
 	bootID  string
-	// generations is nodeState.Generations.
-	generations map[string]string
 	// incomplete is nodeState.Incomplete.
 	incomplete bool
 	// inKernel are the calls that wait in the kernel for Ceph (await).
@@ -89,7 +87,15 @@ func New(opts Options) (*Plugin, error) {
 	if err := os.Chmod(opts.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	st, err := loadState(opts.StateDir)
+	bootID, err := opts.bootID()
+	if err != nil {
+		return nil, fmt.Errorf("reading the boot id: %w", err)
+	}
+	begun, err := opts.begun(bootID)
+	if err != nil {
+		return nil, err
+	}
+	st, err := loadState(opts.StateDir, bootID, begun)
 	if err != nil {
 		return nil, err
 	}
@@ -101,14 +107,10 @@ func New(opts Options) (*Plugin, error) {
 		tracker:  subject.NewTracker(subject.NodeTier),
 		stagings: map[string]*staging{},
 		records:  map[string]*record{},
-
-		generations: map[string]string{},
-		inKernel:    map[string]chan error{},
+		bootID:   bootID,
 
 		incomplete: st.Incomplete,
-	}
-	if n.bootID, err = opts.bootID(); err != nil {
-		return nil, fmt.Errorf("reading the boot id: %w", err)
+		inKernel:   map[string]chan error{},
 	}
 	for subj, s := range st.Subjects {
 		if err := n.tracker.Restore(subj, s); err != nil {
@@ -116,7 +118,6 @@ func New(opts Options) (*Plugin, error) {
 		}
 	}
 	maps.Copy(n.records, st.Records)
-	maps.Copy(n.generations, st.Generations)
 	for att, s := range st.Stagings {
 		req := &volumepluginv1alpha1.StageRequest{}
 		if err := proto.Unmarshal(s.Request, req); err != nil {
@@ -127,25 +128,19 @@ func New(opts Options) (*Plugin, error) {
 			return nil, fmt.Errorf("restoring staging %s: it has no record", att)
 		}
 	}
-	if st.BootID != n.bootID {
-		if err := n.update(n.afterReboot); err != nil {
-			return nil, err
-		}
-	}
-	if !n.incomplete {
-		// Left over, it would speak for a state that is lost later.
-		if _, err := takeInit(opts.StateDir); err != nil {
-			return nil, err
-		}
-	} else if ok, err := n.complete(); err != nil {
+	// Before anything is staged, and before the mark: see bootFile.
+	if err := n.update(func() {}); err != nil {
 		return nil, err
-	} else if !ok {
-		n.log.Error("the plugin has no state: nothing is staged, and no release is clean, until `state init` says that this host is new (docs/operations.md)", "stateDir", opts.StateDir)
+	}
+	if err := opts.begin(bootID); err != nil {
+		return nil, err
+	}
+	if n.incomplete {
+		n.log.Error("the plugin's state of this boot is lost: nothing is staged, and no release is clean, until the host restarts (docs/operations.md)", "stateDir", opts.StateDir)
 	}
 	for att, rec := range n.records {
 		if rec.Flush == flushStarted && !rec.Drained {
-			// Its failure may have been told to the plugin that died. On record, so
-			// that a reboot does not make it a crash like any other.
+			// Its failure may have been told to the plugin that died.
 			if err := n.update(rec.doubt); err != nil {
 				return nil, err
 			}
@@ -397,11 +392,11 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 	}
 	n.mu.Lock()
 	stored, rec := n.stagings[att], n.records[att]
-	first, used := n.generations[req.GetHost().GetGeneration()]
 	n.mu.Unlock()
-	if used && first != n.bootID {
-		// The backend may have ended it, and cut off whatever is under it.
-		return nil, eristatus.New(codes.FailedPrecondition, eristatus.ReasonStaleHostIncarnation, "staging %s: generation %s is of an earlier boot of host %s", att, req.GetHost().GetGeneration(), req.GetHost().GetName())
+	if !subject.OfBoot(req.GetHost().GetGeneration(), n.bootID) {
+		// The backend may have ended it, and cut off whatever is under it. The plugin
+		// may have ended the attachment too, and does not know it any more.
+		return nil, eristatus.New(codes.FailedPrecondition, eristatus.ReasonStaleHostIncarnation, "staging %s: generation %q is not of the present boot of host %s", att, req.GetHost().GetGeneration(), req.GetHost().GetName())
 	}
 	if stored != nil && stored.req.GetVolumeId() != vol {
 		return nil, eristatus.Conflict("attachment %s already stages volume %s", att, stored.req.GetVolumeId())
@@ -495,17 +490,15 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 }
 
 // recordOf returns the record of the attachment that req stages, a new one if it
-// has none, with the generation it is staged under, which it notes with this boot.
-// The caller holds n.mu, and saves both, before anything is mapped.
+// has none, with the generation it is staged under. The caller holds n.mu, and saves
+// it, before anything is mapped.
 func (n *Plugin) recordOf(req *volumepluginv1alpha1.StageRequest) *record {
 	rec := n.records[req.GetAttachmentId()]
 	if rec == nil {
 		rec = &record{VolumeID: req.GetVolumeId(), Epoch: req.GetEpoch()}
 		n.records[req.GetAttachmentId()] = rec
 	}
-	if g := req.GetHost().GetGeneration(); g != "" {
-		rec.Generation, n.generations[g] = g, n.bootID
-	}
+	rec.Generation = req.GetHost().GetGeneration()
 	return rec
 }
 
@@ -633,13 +626,11 @@ func (n *Plugin) update(change func()) error {
 }
 
 // errNoState: the plugin does not know what was here before.
-var errNoState = errors.New("the host's volume plugin has no state, and nobody said that the host is new (`state init`, docs/operations.md)")
+var errNoState = errors.New("the host's volume plugin lost its state of this boot: the host has to restart (docs/operations.md)")
 
 // needState refuses to go on with attachment att while the plugin has no state.
 func (n *Plugin) needState(doing, att string) error {
-	if ok, err := n.complete(); err != nil {
-		return status.Errorf(codes.Unavailable, "%s %s: %v", doing, att, err)
-	} else if !ok {
+	if n.incomplete {
 		return status.Errorf(codes.FailedPrecondition, "%s %s: %v", doing, att, errNoState)
 	}
 	return nil
@@ -647,33 +638,10 @@ func (n *Plugin) needState(doing, att string) error {
 
 // ready is what Identity's Probe asks: without a state nothing can be staged.
 func (n *Plugin) ready(context.Context) error {
-	if ok, err := n.complete(); err != nil {
-		return err
-	} else if !ok {
+	if n.incomplete {
 		return errNoState
 	}
 	return nil
-}
-
-// complete reports whether the state knows every attachment this host ever
-// staged. An incomplete one is complete once InitState's word is there. The word
-// is used up first: a crash in between costs the word, and nothing else.
-func (n *Plugin) complete() (bool, error) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if !n.incomplete {
-		return true, nil
-	}
-	if ok, err := takeInit(n.opts.StateDir); err != nil || !ok {
-		return false, err
-	}
-	n.incomplete = false
-	if err := n.persist(); err != nil {
-		n.incomplete = true
-		return false, err
-	}
-	n.log.Warn("this host is new to the plugin, by the word of `state init`")
-	return true, nil
 }
 
 // persist writes the node state. The caller holds n.mu.
@@ -684,8 +652,6 @@ func (n *Plugin) persist() error {
 		Subjects: map[string]subject.SubjectState{},
 		Stagings: map[string]stagingState{},
 		Records:  n.records,
-
-		Generations: n.generations,
 
 		Incomplete: n.incomplete,
 	}

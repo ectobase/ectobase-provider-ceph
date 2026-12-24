@@ -25,13 +25,13 @@
 //
 // The state directory holds node.json: the node-tier tracker, the
 // staging requests without their credentials, each staging's device id,
-// and a record of every attachment ever staged, which outlives its staging: a
-// repeated Unstage says the same. Mappings outlive the agent and are re-adopted
-// from sysfs. A reboot of the host takes the mappings and leaves the state, so
-// that the plugin then says that it does not know how a guest's last writes
-// ended. A state that is lost is not a new host's: until somebody says that the
-// host is new (InitState), nothing is staged and no release is clean. The
-// directory must be on a disk (CheckStateDir).
+// and a record of every attachment staged in this boot of the host, which outlives
+// its staging: a repeated Unstage says the same. Mappings outlive the agent and are
+// re-adopted from sysfs. A reboot of the host takes the mappings, and the plugin
+// begins empty: of a volume staged under a generation of another boot it says that it
+// does not know how the guest's last writes ended, and it stages nothing under one.
+// A state that is lost while the host runs is not a new boot's: until the host
+// restarts, nothing is staged and no release is clean (Options.RunDir).
 //
 // The agent needs root (CAP_SYS_ADMIN) to map and unmap.
 package krbdplugin

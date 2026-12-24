@@ -28,6 +28,7 @@ import (
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/statement"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
@@ -44,7 +45,7 @@ type krbdFixture struct {
 
 func newKrbdFixture(t *testing.T) *krbdFixture {
 	t.Helper()
-	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: newStateDir(t)}, vol: newVolume(t, nil)}
+	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: t.TempDir()}, vol: newVolume(t, nil)}
 	f.restart(t)
 	f.req = stageReq(t, f.vol, newID("att"), 1, active, false)
 	resp, err := f.n.Stage(t.Context(), f.req)
@@ -58,7 +59,7 @@ func newKrbdFixture(t *testing.T) *krbdFixture {
 
 func (f *krbdFixture) restart(t *testing.T) {
 	t.Helper()
-	n, err := New(Options{StateDir: f.dir, Log: slog.New(slog.NewTextHandler(t.Output(), nil)), CertFile: f.host.certFile, KeyFile: f.host.keyFile, drainTimeout: 3 * time.Second, busyGrace: time.Second})
+	n, err := New(Options{StateDir: f.dir, RunDir: runDir(f.dir), Log: slog.New(slog.NewTextHandler(t.Output(), nil)), CertFile: f.host.certFile, KeyFile: f.host.keyFile, drainTimeout: 3 * time.Second, busyGrace: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,9 +381,6 @@ func TestKrbdUnstageAfterAFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.dev = device(t, resp)
-	if err := InitState(t.TempDir()); err == nil {
-		t.Fatal("a host with a volume passes as new")
-	}
 	clients := f.clients(t)
 	d := f.cached(t, pattern(1), 0)
 	if _, err := vr.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "Manual"}); err != nil {
@@ -506,7 +504,7 @@ func newProvidedFixture(t *testing.T) (*krbdFixture, *rbdruntime.Runtime, volume
 	requireKrbd(t)
 	c := cephtest.Shared(t)
 	host := newTestHost(t)
-	host.incarnation = &corev1alpha1.HostIncarnation{Name: "h", Uid: "h-uid", Generation: "h-gen"} // eritest.Bind's.
+	host.incarnation = eritest.Incarnation("h")
 	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
 		CellCA: func(string) (*x509.CertPool, error) { return host.cell.Roots, nil }})
 	if err != nil {
@@ -514,12 +512,12 @@ func newProvidedFixture(t *testing.T) (*krbdFixture, *rbdruntime.Runtime, volume
 	}
 	t.Cleanup(rt.Close)
 	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
-	f := &krbdFixture{unstageFixture: unstageFixture{host: host, dir: newStateDir(t)}, vol: newID("vol")}
+	f := &krbdFixture{unstageFixture: unstageFixture{host: host, dir: t.TempDir()}, vol: newID("vol")}
 	f.restart(t)
 	if _, err := vr.CreateVolume(t.Context(), &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: f.vol, SizeBytes: 16 << 20}); err != nil {
 		t.Fatal(err)
 	}
-	f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 1, Mode: active}
+	f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 1, Mode: active, Host: eritest.Incarnation("h")}
 	pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
@@ -533,11 +531,19 @@ func newProvidedFixture(t *testing.T) (*krbdFixture, *rbdruntime.Runtime, volume
 func (f *krbdFixture) reboot(t *testing.T) {
 	t.Helper()
 	rebootKrbd(t, f.n, f.att())
-	n, err := New(Options{StateDir: f.dir, Log: slog.New(slog.DiscardHandler), CertFile: f.host.certFile, KeyFile: f.host.keyFile, bootID: func() (string, error) { return newID("boot"), nil }})
+	boot := newID("boot")
+	n, err := New(Options{StateDir: f.dir, RunDir: runDir(f.dir), Log: slog.New(slog.DiscardHandler), CertFile: f.host.certFile, KeyFile: f.host.keyFile, bootID: func() (string, error) { return boot, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.n = n
+}
+
+// ofThisBoot is a new binding of f's attachment, to a generation of the plugin's boot.
+func (f *krbdFixture) ofThisBoot() {
+	f.req.Host = proto.CloneOf(f.req.GetHost())
+	f.req.Host.Generation = subject.NewGeneration(f.n.bootID)
+	f.host.incarnation = f.req.GetHost()
 }
 
 func rebootKrbd(t *testing.T, n *Plugin, att string) {
@@ -548,23 +554,17 @@ func rebootKrbd(t *testing.T, n *Plugin, att string) {
 	}
 }
 
-// TestKrbdReboot: the volume a reboot took away is UNSURE, and stays so when it
-// is staged again. The device is unmapped here, which gives the image's lock back;
+// TestKrbdReboot: the volume a reboot took away is UNSURE, and is not staged again
+// under the old name. The device is unmapped here, which gives the image's lock back;
 // a real reboot does not (TestKrbdStageAfterARealReboot).
 func TestKrbdReboot(t *testing.T) {
 	requireKrbd(t)
 	f := newKrbdFixture(t)
-	clients := f.clients(t)
 	f.reboot(t)
-	resp, err := f.n.Stage(t.Context(), f.req)
-	if err != nil || device(t, resp) != f.dev {
-		t.Fatalf("Stage after the reboot: %v, %v", resp, err)
+	for range 2 {
+		f.refusesStage(t, f.req)
+		f.says(t, unsure, false, nil, "after a reboot")
 	}
-	clients = append(clients, f.clients(t)...)
-	if len(clients) != 2 || clients[0] == clients[1] {
-		t.Fatalf("clients %v, want two", clients)
-	}
-	f.says(t, unsure, false, clients, "after a reboot")
 	f.gone(t)
 }
 

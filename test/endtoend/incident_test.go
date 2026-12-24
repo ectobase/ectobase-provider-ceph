@@ -156,7 +156,7 @@ func TestIncidentBetweenBindingAndStage(t *testing.T) {
 		t.Fatalf("AuthorizeHost under the incident: %v, want INTEGRITY_INCIDENT", err)
 	}
 	// Authorized before it: what was delivered is useless.
-	if _, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 1, Mode: active, Connection: delivered.GetConnection()}); err == nil {
+	if _, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 1, Mode: active, Connection: delivered.GetConnection(), Host: eritest.Incarnation(h.name)}); err == nil {
 		t.Fatal("the host staged the volume after the incident")
 	}
 	if err := mapByHand(t, delivered); err == nil {
@@ -177,7 +177,7 @@ func TestIncidentBetweenBindingAndStage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("authorizing the host after the incident: %v", err)
 	}
-	st, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 1, Mode: active, Connection: again.GetConnection()})
+	st, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 1, Mode: active, Connection: again.GetConnection(), Host: eritest.Incarnation(h.name)})
 	if err != nil || st.GetDevice().GetBlockPath() == "" {
 		t.Fatalf("Stage after the incident: %v", err)
 	}

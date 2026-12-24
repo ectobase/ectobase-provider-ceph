@@ -77,8 +77,8 @@ func requireKrbd(t testing.TB) {
 // newPlugin is a Plugin on the real kernel, its state in a fresh directory.
 func newPlugin(t testing.TB) (*Plugin, string) {
 	t.Helper()
-	dir := newStateDir(t)
-	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler)})
+	dir := t.TempDir()
+	n, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func stageReq(t testing.TB, vol, att string, epoch int64, mode corev1alpha1.Gran
 		key = c.NewUser(t, rbdconn.User(att, 1), vol)
 	}
 	conn := rbdconn.Connection{Pool: c.Pool, Namespace: vol, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(att, 1), Key: key, Address: ownAddress()}
-	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto(), ReadOnly: readOnly}
+	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Host: eritest.Incarnation("h"), Connection: conn.Proto(), ReadOnly: readOnly}
 }
 
 // unstageLater unstages req's attachment when the test ends, before its
@@ -323,7 +323,7 @@ func TestKrbdRestartReadopts(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	n2, err := New(Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(&logs, nil))})
+	n2, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.NewTextHandler(&logs, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,7 +434,7 @@ func TestKrbdFenceCutsOffTheClient(t *testing.T) {
 		_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
 	})
 	n, _ := newPlugin(t)
-	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Connection: pub.GetConnection()}
+	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	unstageLater(t, n, req)
 	resp, err := n.Stage(ctx, req)
 	if err != nil {
@@ -482,14 +482,14 @@ func (k *lossyKernel) Flush(dev string) error {
 func TestConformance(t *testing.T) {
 	requireKrbd(t)
 	c := cephtest.Shared(t)
-	host, dir, boot, dm := newTestHost(t), newStateDir(t), "boot-0", &undrainedMapper{devMapper: &ioctlMapper{dev: "/dev", mknod: mknod}}
+	host, dir, boot, dm := newTestHost(t), t.TempDir(), "boot-0", &undrainedMapper{devMapper: &ioctlMapper{dev: "/dev", mknod: mknod}}
 	var n *Plugin
 	var conn grpc.ClientConnInterface
 	unpause := func() {} // Ends the pause of HangFlush, if one is on.
 	var lose *lossyKernel
 	start := func(*testing.T) { // Its rows' own tests end before the next row.
 		var err error
-		if n, err = New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), CertFile: host.certFile, KeyFile: host.keyFile,
+		if n, err = New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), CertFile: host.certFile, KeyFile: host.keyFile,
 			dm: dm, bootID: func() (string, error) { return boot, nil }, drainTimeout: 3 * time.Second}); err != nil {
 			t.Fatal(err)
 		}
@@ -501,6 +501,7 @@ func TestConformance(t *testing.T) {
 	var made sync.Map
 	conformance.VolumePlugin(t, conformance.VolumePluginFixture{
 		Dial:        func(*testing.T) grpc.ClientConnInterface { return conn },
+		BootID:      func(*testing.T) string { return boot },
 		LoseRecords: func(t *testing.T) func() { return loseRecords(t, dir, func() { start(t) }) },
 		Statements: &conformance.StatementFixture{
 			Roots: host.cell.Roots, Host: host.incarnation,
@@ -573,7 +574,7 @@ func TestKrbdFencedClientStaysCutOff(t *testing.T) {
 func fencedClientStaysCutOff(t *testing.T, reason string) {
 	c := cephtest.Shared(t)
 	hostB := newTestHost(t)
-	hostB.incarnation = &corev1alpha1.HostIncarnation{Name: "host-B", Uid: "host-B-uid", Generation: "host-B-gen"} // eritest.Bind's.
+	hostB.incarnation = eritest.Incarnation("host-B")
 	hostB.issue(t)
 	cfg := rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler),
 		CellCA: func(string) (*x509.CertPool, error) { return hostB.cell.Roots, nil }}
@@ -592,7 +593,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 		t.Fatal(err)
 	}
 	n, _ := newPlugin(t)
-	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Connection: pub.GetConnection()}
+	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	resp, err := n.Stage(ctx, req)
 	if err != nil {
 		t.Fatal(err)
@@ -731,7 +732,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); err != nil {
 		t.Fatalf("the new writer's authorization after the acknowledgement and the volume's resolution: %v", err)
 	}
-	onB := &krbdFixture{unstageFixture: unstageFixture{host: hostB, dir: newStateDir(t), req: &volumepluginv1alpha1.StageRequest{AttachmentId: next, VolumeId: vol, Epoch: 2}}, vol: vol}
+	onB := &krbdFixture{unstageFixture: unstageFixture{host: hostB, dir: t.TempDir(), req: &volumepluginv1alpha1.StageRequest{AttachmentId: next, VolumeId: vol, Epoch: 2}}, vol: vol}
 	onB.restart(t)
 	signed, err := onB.unstage(t)
 	if err != nil {

@@ -122,7 +122,7 @@ func TestImportPublishStageRead(t *testing.T) {
 			t.Fatalf("the authorized key is of type %s, want %s", rbdconn.KeyTypeName(typ), kt)
 		}
 	}
-	st, err := vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection()})
+	st, err := vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection(), Host: eritest.Incarnation("host-A")})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -179,7 +179,6 @@ volumeplugin:
     endpoint: unix:///run/ectobase/plugins/ceph-volume-plugin.sock
     log-level: info
     map-timeout: 30s
-    # A path of the host, mounted, that survives a reboot. The binary refuses
-    # one in memory.
+    # A path of the host, mounted. It must outlive the pod.
     state-dir: /var/lib/ectobase/ceph-volumeplugin
   extraArgs: []

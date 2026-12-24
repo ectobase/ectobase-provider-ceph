@@ -118,7 +118,7 @@ func TestKrbdExclusiveMaps(t *testing.T) {
 	ownedBy(t, vol, id)
 
 	// The agent restarts: the mapping, and its lock, outlive it.
-	n1, err = New(Options{StateDir: dir1, Log: slog.New(slog.DiscardHandler)})
+	n1, err = New(Options{StateDir: dir1, RunDir: runDir(dir1), Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +243,7 @@ func TestKrbdExpandWhileMapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req2 := &volumepluginv1alpha1.StageRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active, Connection: pub.GetConnection()}
+	req2 := &volumepluginv1alpha1.StageRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	unstageLater(t, n, req2)
 	resp, err = n.Stage(ctx, req2)
 	if err != nil {

@@ -33,7 +33,7 @@ func newTargetFixture(t *testing.T) *targetFixture {
 	t.Helper()
 	k := newFakeKernel(t)
 	k.exclusive = true
-	f := &targetFixture{k: k, dir: newStateDir(t)}
+	f := &targetFixture{k: k, dir: t.TempDir()}
 	f.n = fakePlugin(t, f.dir, k)
 	f.req = fakeReq(newID("vol"), newID("att"), 2, target)
 	k.readOnlyCaps[rbdconn.User(f.req.GetAttachmentId(), 1)] = true
@@ -111,7 +111,7 @@ func TestStageTargetReadOnly(t *testing.T) {
 	f := newTargetFixture(t)
 	// The source, elsewhere on the kernel, holds the image exclusively.
 	src := fakeReq(f.req.GetVolumeId(), newID("src"), 1, active)
-	if _, err := fakePlugin(t, newStateDir(t), f.k).Stage(t.Context(), src); err != nil {
+	if _, err := fakePlugin(t, t.TempDir(), f.k).Stage(t.Context(), src); err != nil {
 		t.Fatal(err)
 	}
 	path := f.stage(t)
@@ -149,7 +149,7 @@ func TestPromoteTargetWaitsForTheBackend(t *testing.T) {
 
 	// The caps upgraded, but another client still holds the lock.
 	f.grant()
-	other := fakePlugin(t, newStateDir(t), f.k)
+	other := fakePlugin(t, t.TempDir(), f.k)
 	src := fakeReq(f.req.GetVolumeId(), newID("src"), 1, active)
 	if _, err := other.Stage(t.Context(), src); err != nil {
 		t.Fatal(err)
@@ -335,11 +335,11 @@ func TestStageExclusiveConflict(t *testing.T) {
 	k := newFakeKernel(t)
 	k.exclusive = true
 	vol := newID("vol")
-	if _, err := fakePlugin(t, newStateDir(t), k).Stage(t.Context(), fakeReq(vol, newID("a"), 1, active)); err != nil {
+	if _, err := fakePlugin(t, t.TempDir(), k).Stage(t.Context(), fakeReq(vol, newID("a"), 1, active)); err != nil {
 		t.Fatal(err)
 	}
 	calls := k.mapCalls
-	_, err := fakePlugin(t, newStateDir(t), k).Stage(t.Context(), fakeReq(vol, newID("b"), 2, active))
+	_, err := fakePlugin(t, t.TempDir(), k).Stage(t.Context(), fakeReq(vol, newID("b"), 2, active))
 	if eristatus.Reason(err) != eristatus.ReasonConflict || !strings.Contains(err.Error(), "exclusive lock") {
 		t.Fatalf("a second read-write Stage: %v, want CONFLICT", err)
 	}

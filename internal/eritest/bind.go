@@ -6,7 +6,9 @@ package eritest
 import (
 	"context"
 	"net"
+	"os"
 	"regexp"
+	"strings"
 	"testing"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -37,12 +39,26 @@ func HostAddr(t testing.TB, monHost string) string {
 	return conn.LocalAddr().(*net.UDPAddr).IP.String()
 }
 
+// bootID is the id of this machine's boot, which every plugin of the tests reads too.
+var bootID = func() string {
+	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		panic(err)
+	}
+	return strings.TrimSpace(string(b))
+}()
+
+// Incarnation is host in one generation of this machine's boot, always the same.
+func Incarnation(host string) *corev1alpha1.HostIncarnation {
+	return &corev1alpha1.HostIncarnation{Name: host, Uid: host + "-uid", Generation: bootID + "." + host}
+}
+
 // Bind is the first host binding of the attachment pub publishes, to host
 // at addr, as core's volumeprovider authorizes it.
 func Bind(pub *volumeruntimev1alpha1.PublishRequest, host, addr string) *volumeruntimev1alpha1.AuthorizeHostRequest {
 	return &volumeruntimev1alpha1.AuthorizeHostRequest{
 		AttachmentId: pub.GetAttachmentId(), VolumeId: pub.GetVolumeId(), Epoch: pub.GetEpoch(), Mode: pub.GetMode(), ReadOnly: pub.GetReadOnly(),
-		Host: &corev1alpha1.HostIncarnation{Name: host, Uid: host + "-uid", Generation: host + "-gen"}, Addresses: []string{addr},
+		Host: Incarnation(host), Addresses: []string{addr},
 		CellUid: "cell-uid", InstanceUid: "instance-uid", MachineEpoch: 1, BindingRevision: 1,
 	}
 }
@@ -65,5 +81,5 @@ func PublishBound(ctx context.Context, vr volumeruntimev1alpha1.VolumeRuntimeCli
 // Promote is the Promote of attachment att on the binding of Bind.
 func Promote(att, vol string, epoch int64, host string) *volumeruntimev1alpha1.PromoteRequest {
 	return &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
-		Host: &corev1alpha1.HostIncarnation{Name: host, Uid: host + "-uid", Generation: host + "-gen"}, BindingRevision: 1}
+		Host: Incarnation(host), BindingRevision: 1}
 }

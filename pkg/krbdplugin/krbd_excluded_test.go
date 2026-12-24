@@ -229,6 +229,7 @@ func TestKrbdStageAfterARealReboot(t *testing.T) {
 	requireKrbd(t)
 	f := newKrbdFixture(t)
 	addr := leaveDeadOwner(t, f)
+	f.ofThisBoot()
 	for range 2 {
 		start := time.Now()
 		_, err := f.n.Stage(t.Context(), f.req)

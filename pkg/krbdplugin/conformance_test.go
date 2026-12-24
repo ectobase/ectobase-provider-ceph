@@ -21,7 +21,7 @@ import (
 // node's epoch and bookkeeping rules, and its statements, everywhere.
 // TestConformance (in the VM tests) runs it on krbd.
 func TestConformanceFake(t *testing.T) {
-	k, dir, host := newFakeKernel(t), newStateDir(t), newTestHost(t)
+	k, dir, host := newFakeKernel(t), t.TempDir(), newTestHost(t)
 	var conn grpc.ClientConnInterface
 	start := func() {
 		conn = eritest.Serve(t, host.plugin(t, dir, k).Register)
@@ -37,6 +37,7 @@ func TestConformanceFake(t *testing.T) {
 			k.set(func() { k.mapHang = held })
 			return held.arrived, sync.OnceFunc(func() { k.set(func() { k.mapHang = nil }); close(held.answer) })
 		},
+		BootID:      func(t *testing.T) string { id, _ := k.bootID(); return id },
 		LoseRecords: func(t *testing.T) func() { return loseRecords(t, dir, start) },
 		Statements: &conformance.StatementFixture{
 			Roots: host.cell.Roots, Host: host.incarnation,

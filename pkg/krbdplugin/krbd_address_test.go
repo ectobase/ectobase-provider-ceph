@@ -103,7 +103,7 @@ func TestKrbdFenceOfAClientThatNobodySees(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection()}
+		return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	}
 	write := func(req *volumepluginv1alpha1.StageRequest) (write func(byte) error, done func()) {
 		t.Helper()

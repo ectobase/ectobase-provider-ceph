@@ -45,7 +45,7 @@ func unstager(of string) error {
 	if len(args) != 3 {
 		return fmt.Errorf("%s=%s", unstagerEnv, of)
 	}
-	n, err := New(Options{StateDir: args[0], drainTimeout: 3 * time.Second, busyGrace: time.Second})
+	n, err := New(Options{StateDir: args[0], RunDir: runDir(args[0]), drainTimeout: 3 * time.Second, busyGrace: time.Second})
 	if err != nil {
 		return err
 	}
@@ -149,7 +149,7 @@ func TestKrbdKilledWhileItUnmaps(t *testing.T) {
 			}
 
 			next := *f
-			next.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 2, Mode: active}
+			next.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 2, Mode: active, Host: eritest.Incarnation("h")}
 			pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: next.att(), VolumeId: f.vol, Epoch: 2, Mode: active}, "h", eritest.HostAddr(t, cephtest.Shared(t).MonHost))
 			if err != nil {
 				t.Fatal(err)

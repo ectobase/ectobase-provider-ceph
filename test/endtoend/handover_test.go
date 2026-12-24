@@ -76,11 +76,8 @@ func newHost(t *testing.T, name string) *host {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	h := &host{name: name, dir: dir, opts: krbdplugin.Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(t.Output(), nil))}}
+	h := &host{name: name, dir: dir, opts: krbdplugin.Options{StateDir: dir, RunDir: t.TempDir(), Log: slog.New(slog.NewTextHandler(t.Output(), nil))}}
 	h.opts.CertFile, h.opts.KeyFile = cellCA(t).IssuePlugin(t, name, dir)
-	if err := krbdplugin.InitState(dir); err != nil {
-		t.Fatal(err)
-	}
 	h.restart(t)
 	return h
 }
@@ -175,7 +172,7 @@ func (p *provider) attach(t *testing.T, h *host, vol string, epoch int64, mode c
 		t.Fatalf("Publish and AuthorizeHost at epoch %d: %v", epoch, err)
 	}
 	t.Cleanup(func() { a.unstage(t) })
-	st, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: pub.GetConnection()})
+	st, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: pub.GetConnection(), Host: eritest.Incarnation(h.name)})
 	if err != nil {
 		t.Fatalf("Stage on %s at epoch %d: %v", h.name, epoch, err)
 	}

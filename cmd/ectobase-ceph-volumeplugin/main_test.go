@@ -20,8 +20,6 @@ import (
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/computelet"
-
-	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 )
 
 // TestRun: the agent serves a VolumePlugin that passes the computelet's endpoint
@@ -39,6 +37,7 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.node.RunDir = filepath.Join(dir, "boot")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, c, slog.New(slog.DiscardHandler)) }()
@@ -48,22 +47,8 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = conn.Close() }()
-	// Up, and not ready: nobody said yet that the host is new.
-	deadline := time.Now().Add(10 * time.Second)
-	for runMain([]string{"probe", "--live", "--endpoint=" + c.endpoint}) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the plugin does not come up")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if code := runMain([]string{"probe", "--endpoint=" + c.endpoint}); code == 0 {
-		t.Fatal("the plugin is ready without a state")
-	}
-	if code := runMain([]string{"state", "init", "--state-dir=" + c.node.StateDir}); code != 0 {
-		t.Fatalf("state init: exit %d", code)
-	}
 	var caps map[string]string
-	for {
+	for deadline := time.Now().Add(10 * time.Second); ; {
 		caps, err = computelet.CheckEndpoint(t.Context(), conn, volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName)
 		if err == nil || time.Now().After(deadline) {
 			break
@@ -123,43 +108,4 @@ func TestOnePluginPerState(t *testing.T) {
 		t.Fatal(err)
 	}
 	again()
-}
-
-// TestStateMustSurviveAReboot: a state directory in memory is refused.
-func TestStateMustSurviveAReboot(t *testing.T) {
-	dir, err := os.MkdirTemp("/dev/shm", "vn-")
-	if err != nil {
-		t.Skipf("no memory file system: %v", err)
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	if err := krbdplugin.CheckStateDir(dir); err == nil {
-		t.Fatal("a state directory in memory was accepted")
-	}
-	if got := runMain([]string{"--endpoint=unix://" + filepath.Join(dir, "s.sock"), "--state-dir=" + filepath.Join(dir, "state")}); got != 1 {
-		t.Fatalf("the plugin with its state in memory exited %d, want 1", got)
-	}
-}
-
-// TestStateInit: the word that a host is new is given by hand, for a state
-// directory that lasts.
-func TestStateInit(t *testing.T) {
-	// The package's directory is on a disk, a temporary one maybe not.
-	dir, err := os.MkdirTemp(".", "state-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	for _, tc := range []struct {
-		args []string
-		want int
-	}{
-		{[]string{"state"}, 2},
-		{[]string{"state", "reset"}, 2},
-		{[]string{"state", "init", "--state-dir=" + dir, "x"}, 2},
-		{[]string{"state", "init", "--state-dir=" + dir}, 0},
-	} {
-		if got := runMain(tc.args); got != tc.want {
-			t.Errorf("%v: exit %d, want %d", tc.args, got, tc.want)
-		}
-	}
 }

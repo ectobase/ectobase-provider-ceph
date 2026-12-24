@@ -310,6 +310,7 @@ provider's cephx caps, host requirements, Fencing and egress.
   what was tested in docs/operations.md, *Live migration*.
 - A host that rebooted cannot say that its volumes are flushed: writes that a guest was
   told are done may be missing.
+  A flush that had failed before counts as part of the crash if nobody asked for it.
   After a reboot no volume that was mapped read-write maps again on any host before
   the old client is cut off: the image's lock is still the old client's.
 - Live migration of a staged volume needs a hypervisor that drains

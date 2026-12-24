@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	identityv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/identity/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/statement"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
@@ -49,6 +51,12 @@ func (k *fakeKernel) refuse(id int) {
 	k.refused[id] = true
 }
 
+// testBoot is this machine's boot, and a fake kernel's first.
+var testBoot = func() string {
+	id, _, _ := strings.Cut(eritest.Incarnation("h").GetGeneration(), ".")
+	return id
+}()
+
 // testHost is a host with a certificate of its cell for its plugin.
 type testHost struct {
 	incarnation *corev1alpha1.HostIncarnation
@@ -60,7 +68,7 @@ type testHost struct {
 
 func newTestHost(t testing.TB) *testHost {
 	t.Helper()
-	h := &testHost{incarnation: &corev1alpha1.HostIncarnation{Name: "h", Uid: "host-uid", Generation: "gen-1"}, cell: eritest.NewCell(t), dir: t.TempDir()}
+	h := &testHost{incarnation: eritest.Incarnation("h"), cell: eritest.NewCell(t), dir: t.TempDir()}
 	h.issue(t)
 	return h
 }
@@ -74,7 +82,7 @@ func (h *testHost) issue(t testing.TB) {
 // plugin is the host's Plugin on a fake kernel.
 func (h *testHost) plugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()
-	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), CertFile: h.certFile, KeyFile: h.keyFile, kernel: k, dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace, drainTimeout: 2 * fakeBusyGrace})
+	n, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), CertFile: h.certFile, KeyFile: h.keyFile, kernel: k, dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace, drainTimeout: 2 * fakeBusyGrace})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +102,7 @@ type unstageFixture struct {
 
 func newUnstageFixture(t *testing.T) *unstageFixture {
 	t.Helper()
-	f := &unstageFixture{k: newFakeKernel(t), host: newTestHost(t), dir: newStateDir(t), req: fakeReq(newID("vol"), newID("att"), 1, active)}
+	f := &unstageFixture{k: newFakeKernel(t), host: newTestHost(t), dir: t.TempDir(), req: fakeReq(newID("vol"), newID("att"), 1, active)}
 	f.req.Host = proto.CloneOf(f.host.incarnation)
 	f.restart(t)
 	resp, err := f.n.Stage(t.Context(), f.req)
@@ -168,7 +176,7 @@ func TestUnstageOrder(t *testing.T) {
 	f := newUnstageFixture(t)
 	clients := f.clients(t)
 	saved := func() *record {
-		st, err := loadState(f.dir)
+		st, err := loadState(f.dir, f.n.bootID, false)
 		if err != nil {
 			t.Error(err)
 			return &record{}
@@ -243,10 +251,10 @@ func TestUnstageAfterACrash(t *testing.T) {
 				f.says(t, want, true, clients, "after the crash")
 				f.restart(t)
 			}
-			// The drained device is gone: a reboot changes nothing of it.
+			// Of an earlier boot the plugin says nothing better, however well it ended.
 			f.k.reboot()
 			f.restart(t)
-			f.says(t, want, true, clients, "after a reboot")
+			f.says(t, unsure, false, nil, "after a reboot")
 			if f.k.count() != 0 {
 				t.Fatal("the mapping stayed")
 			}
@@ -258,13 +266,12 @@ func TestUnstageAfterACrash(t *testing.T) {
 // was seen answered.
 func TestRebootDuringAnUnstage(t *testing.T) {
 	f := newUnstageFixture(t)
-	clients := f.clients(t)
 	reset := faults.Set("krbdplugin.unstage.started", func() error { return errCrash })
 	f.unavailable(t, "that dies")
 	reset()
 	f.k.reboot()
 	f.restart(t)
-	f.says(t, unsure, false, clients, "after the reboot")
+	f.says(t, unsure, false, nil, "after the reboot")
 }
 
 // TestUnstageOfADeviceInUse changes nothing: the guest goes on, and so does a
@@ -410,7 +417,7 @@ func TestTheReasonOfAnUnsureEnd(t *testing.T) {
 			f.restart(t)
 			f.k.reboot()
 			f.restart(t)
-		}, none},
+		}, over},
 		"cut off": {func(t *testing.T, f *unstageFixture) { f.k.refuse(f.k.idOf(t, f.att())) }, cut},
 		"cut off, and its flush fails for that": {func(t *testing.T, f *unstageFixture) {
 			f.k.refuse(f.k.idOf(t, f.att()))
@@ -424,13 +431,12 @@ func TestTheReasonOfAnUnsureEnd(t *testing.T) {
 			}))
 		}, none},
 		"the mapping was taken": {func(t *testing.T, f *unstageFixture) { f.k.forceUnmap(f.k.idOf(t, f.att())) }, none},
-		"the state was lost": {func(t *testing.T, f *unstageFixture) {
-			if err := os.Remove(filepath.Join(f.dir, stateFile)); err != nil {
-				t.Fatal(err)
-			}
+		"the state was lost":    {func(t *testing.T, f *unstageFixture) { f.loseState(t) }, none},
+		"the state was lost, and the host restarted": {func(t *testing.T, f *unstageFixture) {
+			f.loseState(t)
 			f.k.reboot()
 			f.restart(t)
-		}, none},
+		}, over},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newUnstageFixture(t)
@@ -455,58 +461,48 @@ func TestTheReasonOfAnUnsureEnd(t *testing.T) {
 	}
 }
 
-// TestAGenerationIsOfOneBoot: the first Stage under a generation, a target's too,
-// notes it with the boot before anything is mapped. In a later boot nothing is staged
-// under it, and an Unstage works. The generation that a caller names in the Unstage
-// does not count.
+// TestAGenerationIsOfOneBoot: under the name of another boot, or none, nothing is staged,
+// also of an attachment that this boot does not know, and its Unstage is never clean,
+// however often it comes and whatever came before it.
 func TestAGenerationIsOfOneBoot(t *testing.T) {
 	for _, mode := range []corev1alpha1.GrantMode{active, target} {
 		t.Run(mode.String(), func(t *testing.T) {
-			k, dir, host := newFakeKernel(t), newStateDir(t), newTestHost(t)
-			n := host.plugin(t, dir, k)
-			req := fakeReq(newID("vol"), newID("att"), 1, mode)
-			req.Host = proto.CloneOf(host.incarnation)
-			k.set(func() { k.mapErr = syscall.EIO })
-			if _, err := n.Stage(t.Context(), req); err == nil {
-				t.Fatal("Stage without a mapping is OK")
-			}
-			if st, err := loadState(dir); err != nil || len(st.Generations) != 1 {
-				t.Fatalf("generations %v (%v) on record after a Stage that failed, want one", st.Generations, err)
-			}
-			k.set(func() { k.mapErr = nil })
-			if _, err := n.Stage(t.Context(), req); err != nil {
+			f := &unstageFixture{k: newFakeKernel(t), host: newTestHost(t), dir: t.TempDir(), req: fakeReq(newID("vol"), newID("att"), 1, mode)}
+			f.restart(t)
+			if _, err := f.n.Stage(t.Context(), f.req); err != nil {
 				t.Fatal(err)
 			}
-			k.reboot()
-			n = host.plugin(t, dir, k)
-			for _, req := range []*volumepluginv1alpha1.StageRequest{req, {}} {
-				if req.GetAttachmentId() == "" {
-					req = fakeReq(newID("vol"), newID("att"), 1, mode)
-					req.Host = proto.CloneOf(host.incarnation)
-				}
-				if _, err := n.Stage(t.Context(), req); eristatus.Reason(err) != eristatus.ReasonStaleHostIncarnation {
-					t.Fatalf("Stage under the generation of the boot before: %v", err)
-				}
+			f.says(t, flushed, true, f.clients(t), "in the same boot")
+			f.k.reboot()
+			f.restart(t)
+			// What the plugin had said it forgot, so only the name keeps a late Stage out.
+			for range 2 {
+				f.refusesStage(t, f.req)
+				f.says(t, unsure, false, nil, "after the reboot")
+				f.restart(t)
 			}
-			if k.count() != 0 {
+			fresh := fakeReq(newID("vol"), newID("att"), 1, mode)
+			for _, g := range []string{f.host.incarnation.GetGeneration(), "", "a-name-without-a-boot"} {
+				fresh.Host.Generation = g
+				f.refusesStage(t, fresh)
+			}
+			if f.k.count() != 0 {
 				t.Fatal("a refused Stage mapped")
 			}
-			now := proto.CloneOf(host.incarnation)
-			now.Generation = "gen-2"
-			resp, err := n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1, Host: now, BindingRevision: 1})
-			if err != nil {
-				t.Fatal(err)
-			}
-			st := &corev1alpha1.ReleaseStatement{}
-			if err := proto.Unmarshal(resp.GetStatement().GetStatement(), st); err != nil || st.GetHost().GetGeneration() != host.incarnation.GetGeneration() {
-				t.Fatalf("the statement is of generation %q (%v), want the one it was staged under", st.GetHost().GetGeneration(), err)
-			}
-			next := fakeReq(newID("vol"), newID("att"), 1, mode)
-			next.Host = now
-			if _, err := n.Stage(t.Context(), next); err != nil {
-				t.Fatalf("Stage under the next generation: %v", err)
+			boot, _ := f.k.bootID()
+			fresh.Host.Generation = subject.NewGeneration(boot)
+			if _, err := f.n.Stage(t.Context(), fresh); err != nil {
+				t.Fatalf("Stage under a generation of this boot: %v", err)
 			}
 		})
+	}
+}
+
+// refusesStage checks that req is refused for its host's generation.
+func (f *unstageFixture) refusesStage(t *testing.T, req *volumepluginv1alpha1.StageRequest) {
+	t.Helper()
+	if _, err := f.n.Stage(t.Context(), req); eristatus.Reason(err) != eristatus.ReasonStaleHostIncarnation {
+		t.Fatalf("Stage under generation %q: %v, want STALE_HOST_INCARNATION", req.GetHost().GetGeneration(), err)
 	}
 }
 
@@ -535,9 +531,19 @@ func TestAForcedUnmapIsUnsure(t *testing.T) {
 	f.says(t, unsure, false, clients, "again")
 }
 
-// TestALostStateIsUnsure: the plugin lost its state. Whatever was here before may
-// have been written, by clients that nobody names any more: whether a device is
-// left or not, no end of it is clean, also after the word that the host is new.
+// loseState empties the state directory while the host runs, and restarts the plugin.
+func (f *unstageFixture) loseState(t *testing.T) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(f.dir, stateFile)); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
+}
+
+// TestALostStateIsUnsure: the plugin lost its state while the host ran. Whatever was
+// here before may have been written, by clients that nobody names any more: whether a
+// device is left or not, no end of it is clean, and nothing is staged. With the next
+// boot that is over.
 func TestALostStateIsUnsure(t *testing.T) {
 	for name, before := range map[string]func(t *testing.T, f *unstageFixture) (clients []string){
 		"the device is there": func(t *testing.T, f *unstageFixture) []string { return f.clients(t) },
@@ -545,64 +551,59 @@ func TestALostStateIsUnsure(t *testing.T) {
 			f.says(t, flushed, true, f.clients(t), "with its state")
 			return nil
 		},
-		"the host rebooted": func(_ *testing.T, f *unstageFixture) []string { f.k.reboot(); return nil },
 	} {
-		t.Run(name, func(t *testing.T) {
-			f := newUnstageFixture(t)
-			clients := before(t, f)
-			if err := os.Remove(filepath.Join(f.dir, stateFile)); err != nil {
-				t.Fatal(err)
-			}
-			other := fakeReq(newID("vol"), newID("att"), 1, active)
-			for range 2 {
-				f.restart(t)
-				if _, err := f.n.Stage(t.Context(), other); status.Code(err) != codes.FailedPrecondition {
-					t.Fatalf("Stage without a state: %v, want FailedPrecondition", err)
+		for how, lose := range map[string]func(t *testing.T, f *unstageFixture){
+			"deleted": func(t *testing.T, f *unstageFixture) { f.loseState(t) },
+			"of an earlier boot": func(t *testing.T, f *unstageFixture) {
+				if err := saveState(f.dir, &nodeState{Version: stateVersion, BootID: "earlier"}); err != nil {
+					t.Fatal(err)
 				}
-				f.ready(t, false, "without a state")
-				f.says(t, unsure, false, clients, "without a state")
-			}
-			if f.k.count() != 0 {
-				t.Fatal("the mapping stayed")
-			}
-			// A running plugin takes the word.
-			if err := writeInit(f.dir); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := f.n.Stage(t.Context(), other); err != nil {
-				t.Fatalf("Stage after the word that the host is new: %v", err)
-			}
-			f.ready(t, true, "after the word")
-			for range 2 {
-				f.says(t, unsure, false, clients, "again")
 				f.restart(t)
-			}
-			f.req = fakeReq(newID("vol"), newID("att"), 1, active)
-			f.says(t, neverStaged, true, nil, "of an attachment that came after the word")
-		})
+			},
+		} {
+			t.Run(name+", the state is "+how, func(t *testing.T) {
+				f := newUnstageFixture(t)
+				clients := before(t, f)
+				lose(t, f)
+				other := fakeReq(newID("vol"), newID("att"), 1, active)
+				for range 2 {
+					if _, err := f.n.Stage(t.Context(), other); status.Code(err) != codes.FailedPrecondition || eristatus.Reason(err) == eristatus.ReasonStaleHostIncarnation {
+						t.Fatalf("Stage without a state: %v, want FailedPrecondition", err)
+					}
+					f.ready(t, false, "without a state")
+					f.says(t, unsure, false, clients, "without a state")
+					f.restart(t)
+				}
+				if f.k.count() != 0 {
+					t.Fatal("the mapping stayed")
+				}
+				f.k.reboot()
+				f.restart(t)
+				f.ready(t, true, "after a reboot")
+				f.says(t, unsure, false, nil, "after a reboot")
+				boot, _ := f.k.bootID()
+				other.Host.Generation = subject.NewGeneration(boot)
+				if _, err := f.n.Stage(t.Context(), other); err != nil {
+					t.Fatalf("Stage after a reboot: %v", err)
+				}
+			})
+		}
 	}
 }
 
-// TestTheWordCountsOnce: that a host is new says nothing of a state lost later.
-func TestTheWordCountsOnce(t *testing.T) {
+// TestAPluginKilledAsItBegins: between the state and the mark of the boot. The next one
+// finds the state, and the mark counts from then on.
+func TestAPluginKilledAsItBegins(t *testing.T) {
 	f := newUnstageFixture(t)
-	// Said again, it is not kept; nor is one that was left over.
-	if err := writeInit(f.dir); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := takeInit(f.dir); ok || err != nil {
-		t.Fatalf("a complete state keeps the word: %v, %v", ok, err)
-	}
-	if err := os.WriteFile(filepath.Join(f.dir, initFile), nil, 0o600); err != nil {
+	clients := f.clients(t)
+	if err := os.RemoveAll(runDir(f.dir)); err != nil {
 		t.Fatal(err)
 	}
 	f.restart(t)
-	f.k.reboot()
-	if err := os.Remove(filepath.Join(f.dir, stateFile)); err != nil {
-		t.Fatal(err)
-	}
-	f.restart(t)
-	f.says(t, unsure, false, nil, "after the state was lost")
+	f.ready(t, true, "without the mark")
+	f.loseState(t)
+	f.ready(t, false, "without the state")
+	f.says(t, unsure, false, clients, "without the state")
 }
 
 // TestAStatementNamesEveryClient: also those of mappings that are gone: a
@@ -638,7 +639,7 @@ func TestAStatementNamesEveryClient(t *testing.T) {
 	f.says(t, flushed, true, clients, "of a promoted target")
 }
 
-// TestATargetIsWritableFromItsPromote: before it a reboot costs nothing, from the
+// TestATargetIsWritableFromItsPromote: before it a lost device costs nothing, from the
 // Promote's record on it does, though the device was not swapped yet.
 func TestATargetIsWritableFromItsPromote(t *testing.T) {
 	for point, want := range map[string]corev1alpha1.ReleaseOutcome{"": flushed, "mapped": flushed, "recorded": unsure} {
@@ -657,9 +658,15 @@ func TestATargetIsWritableFromItsPromote(t *testing.T) {
 				}
 			}
 			clients := slices.Clone(f.n.records[f.att()].Clients)
-			f.k.reboot()
+			ms, err := f.n.mappingsOf(f.att())
+			if err != nil || len(ms) == 0 {
+				t.Fatalf("mappings %v, %v", ms, err)
+			}
+			for _, m := range ms {
+				f.k.forceUnmap(m.ID)
+			}
 			f.restart(t)
-			f.says(t, want, want == flushed, clients, "after a reboot")
+			f.says(t, want, want == flushed, clients, "of a device that was taken away")
 		})
 	}
 }
@@ -739,17 +746,17 @@ func TestNoStatementWhileAClientLives(t *testing.T) {
 }
 
 // TestNoClientLeftSaysNothingOfWrites: after a failed Stage the host says that no
-// client is left, which nobody else could; it had no device. After a reboot the
-// kernel has none either, and that settles nothing. Without a record it is not said.
+// client is left, which nobody else could; it had no device. Without a record it is
+// not said, so not after a reboot either.
 func TestNoClientLeftSaysNothingOfWrites(t *testing.T) {
 	f := newUnstageFixture(t)
-	clients := f.clients(t)
 	f.k.reboot()
 	f.restart(t)
-	if !f.says(t, unsure, false, clients, "after a reboot").GetNoClientLeft() {
-		t.Error("the word of a rebooted host that no client is left is missing")
+	if f.says(t, unsure, false, nil, "after a reboot").GetNoClientLeft() {
+		t.Error("a rebooted host speaks of the attachment's clients")
 	}
 
+	f = newUnstageFixture(t)
 	f.req = fakeReq(newID("vol"), newID("att"), 1, active)
 	f.k.set(func() { f.k.mapErr = syscall.EROFS })
 	if _, err := f.n.Stage(t.Context(), f.req); err == nil {

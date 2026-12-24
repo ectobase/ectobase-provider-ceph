@@ -68,7 +68,7 @@ func TestAddString(t *testing.T) {
 
 // TestMapTimeout: the node's MapTimeout reaches the sysfs kernel.
 func TestMapTimeout(t *testing.T) {
-	n, err := New(Options{StateDir: t.TempDir(), MapTimeout: 7 * time.Second})
+	n, err := New(Options{StateDir: t.TempDir(), RunDir: t.TempDir(), MapTimeout: 7 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}

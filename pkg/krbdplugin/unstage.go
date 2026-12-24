@@ -18,6 +18,7 @@ import (
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/statement"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
@@ -52,15 +53,16 @@ import (
 //     flush brings it back. UNSURE for good, as with a write cache;
 //   - the plugin dies between 3 and 6: UNSURE too, as the kernel reports a failed
 //     write once, and that may have been to the dead plugin;
-//   - the host goes down before 6: UNSURE, and not settled, with the reason
+//   - the host restarted since, whatever came before: the plugin forgets with it, and
+//     goes by the generation's name. UNSURE, and not settled, with the reason
 //     GENERATION_OVER;
-//   - the plugin lost its state, and the attachment is not in the new one: UNSURE,
-//     and not settled, whether a device of it is left or not (InitState).
+//   - the plugin lost its state of this boot: UNSURE, and not settled, whether a
+//     device is left or not.
 //
 // The reason says that nothing is missing but what a crash would have cost. After a
 // failed flush, one whose end nobody knows, or a lost state, it is not given, and no
-// later cut or restart changes that: the backend then waits for an operator. A flush
-// that was under way when the host itself went down is a crash like any other.
+// later cut or restart of the plugin changes that: the backend then waits for an
+// operator. If the host restarts before anybody asked, it is a crash like any other.
 //
 // A device no guest could write, a read-only one or a target's before its
 // Promote, has only 1, 7 and 8, and is FLUSHED in any case.
@@ -123,7 +125,7 @@ func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageR
 }
 
 // letGo ends attachment att of volume vol on this host, and returns its record:
-// nil if it never was here. The caller holds the attachment's and the volume's
+// nil if it was not staged in this boot. The caller holds the attachment's and the volume's
 // locks.
 func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	n.mu.Lock()
@@ -143,19 +145,14 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	}
 	here, writer := info.Exists || len(ms) > 0, slices.ContainsFunc(ms, func(m mapping) bool { return !m.ReadOnly })
 	if rec == nil {
-		complete, err := n.complete()
-		if err != nil {
-			return nil, err
-		}
 		if !here && vol == "" {
 			return nil, nil
 		}
-		if !here && complete {
+		if !here && !n.incomplete {
 			return nil, n.update(func() { n.tracker.Tombstone(vol, att) })
 		}
 		// The state was lost. Whether a flush failed before, which clients there
-		// were, and whether they had an answer to everything: nobody knows. On
-		// record, so that it stays so after InitState.
+		// were, and whether they had an answer to everything: nobody knows.
 		n.log.Warn("the plugin has no record of an attachment that it may have staged", "attachment", att, "volume", vol, "device", here)
 		rec = &record{VolumeID: vol, Epoch: epoch, Writable: writer, Unsettled: true}
 		rec.doubt()
@@ -433,34 +430,9 @@ func (n *Plugin) recordClients(att string, ms []mapping) error {
 	return n.persist()
 }
 
-// afterReboot ends the stagings of an earlier boot: their devices are gone, and
-// nobody saw their requests answered. That is a crash, not a failure, also if a
-// flush was under way. An attachment that did not end may be staged again. The caller
-// saves the state.
-func (n *Plugin) afterReboot() {
-	for att, rec := range n.records {
-		if rec.Writable && !rec.Drained {
-			rec.Unsure, rec.Unsettled = true, true
-			n.log.Warn("the host went down with a staged volume: writes its guest was told are done may be missing", "attachment", att, "volume", rec.VolumeID)
-		}
-		rec.Flush, rec.Drained = "", true
-	}
-	clear(n.stagings)
-}
-
-// reason is why rec is unsure, if that is all there is to it. In a later boot than
-// that of the generation it was staged under, no client of the generation is left: the
-// kernel is another one, and Stage takes no such generation any more.
-func (n *Plugin) reason(rec *record) corev1alpha1.UnsureReason {
-	n.mu.Lock()
-	boot := n.generations[rec.Generation]
-	n.mu.Unlock()
-	switch {
-	case rec.Failed || boot == "":
-		return corev1alpha1.UnsureReason_UNSURE_REASON_UNSPECIFIED
-	case boot != n.bootID:
-		return corev1alpha1.UnsureReason_UNSURE_REASON_GENERATION_OVER
-	case rec.CutOff:
+// reason is why rec is unsure, if that is all there is to it.
+func (r *record) reason() corev1alpha1.UnsureReason {
+	if r.CutOff && !r.Failed {
 		return corev1alpha1.UnsureReason_UNSURE_REASON_CUT_OFF
 	}
 	return corev1alpha1.UnsureReason_UNSURE_REASON_UNSPECIFIED
@@ -482,13 +454,17 @@ func (n *Plugin) sign(req *volumepluginv1alpha1.UnstageRequest, vol string, rec 
 		// contradicts that.
 		st.NoClientLeft = noneLeft
 		if rec.Unsure {
-			st.Outcome, st.UnsureReason = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE, n.reason(rec)
+			st.Outcome, st.UnsureReason = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE, rec.reason()
 		}
 		if rec.Generation != "" && rec.Generation != st.GetHost().GetGeneration() {
 			// What it was staged under, whatever the caller says.
 			st.Host = proto.CloneOf(st.GetHost())
 			st.Host.Generation = rec.Generation
 		}
+	} else if !subject.OfBoot(st.GetHost().GetGeneration(), n.bootID) {
+		// Of that boot the plugin knows nothing, so it calls nothing clean.
+		st.Outcome, st.Settled = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE, false
+		st.UnsureReason = corev1alpha1.UnsureReason_UNSURE_REASON_GENERATION_OVER
 	}
 	// Read each time: the Secret's files change when the certificate is renewed.
 	cert, err := os.ReadFile(n.opts.CertFile)

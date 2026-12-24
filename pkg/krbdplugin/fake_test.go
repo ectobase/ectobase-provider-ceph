@@ -297,6 +297,9 @@ func (k *fakeKernel) reboot() {
 func (k *fakeKernel) bootID() (string, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.boot == 0 {
+		return testBoot, nil
+	}
 	return fmt.Sprintf("boot-%d", k.boot), nil
 }
 

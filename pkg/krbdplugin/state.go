@@ -11,38 +11,31 @@ import (
 	"path/filepath"
 
 	"github.com/ectobase/ectobase/eri/subject"
-
-	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 const (
 	// stateFile is the node's state, in the state directory.
 	stateFile = "node.json"
-	// initFile is InitState's word, until the plugin takes it.
-	initFile = "initialized"
-	// stateVersion 5: the host's generations, and why an attachment's end is unsure.
-	stateVersion = 5
+	// stateVersion 6: of one boot of the host.
+	stateVersion = 6
 )
 
-// nodeState is what the node persists.
+// nodeState is what the node persists. It is of one boot of the host: with the boot
+// go the devices, and a disk of an earlier one is told by the name of the generation
+// it was staged under (subject.OfBoot).
 type nodeState struct {
 	Version int `json:"version"`
-	// BootID is the host's boot the state was written in: with another one,
-	// every staging in it is gone.
+	// BootID is the host's boot the state was written in.
 	BootID string `json:"bootID"`
-	// Incomplete: the state began without InitState's word, so the host may have
-	// had attachments that are not in it. Nothing is staged until the word comes.
+	// Incomplete: the state of this boot was lost, so the host may have had
+	// attachments that are not in it. Nothing is staged until the host restarts.
 	Incomplete bool `json:"incomplete,omitempty"`
-	// Generations are the host generations that something was staged under here
-	// (HostIncarnation.generation), each with the boot of the first Stage. Never
-	// pruned: there is one for each start of the host.
-	Generations map[string]string `json:"generations,omitempty"`
 	// Subjects are the node-tier tracker's subjects.
 	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
 	// Stagings are the live and the pending stagings, by attachment id.
 	Stagings map[string]stagingState `json:"stagings,omitempty"`
-	// Records are the attachments this host ever staged. Like the tracker's
-	// tombstones they are never pruned.
+	// Records are the attachments staged in this boot. Like the tracker's
+	// tombstones they are not pruned before it ends.
 	Records map[string]*record `json:"records,omitempty"`
 }
 
@@ -67,12 +60,12 @@ type stagingState struct {
 }
 
 // record is what an attachment's end on this host is worth (unstage.go). It
-// outlives the staging, a restart and a reboot. No record in a complete state:
-// this host never staged the attachment.
+// outlives the staging and a restart of the plugin. No record in a complete state:
+// the attachment was not staged in this boot.
 type record struct {
 	VolumeID string `json:"volumeID"`
 	Epoch    int64  `json:"epoch"`
-	// Generation is the host generation that it was last staged under.
+	// Generation is the host generation, of this boot, that it was last staged under.
 	Generation string `json:"generation,omitempty"`
 	// Clients are the kernel clients of every mapping the attachment had
 	// here, as Ceph names them (rbdconn.ClientName). A client is on record
@@ -94,7 +87,7 @@ type record struct {
 	Unsettled bool `json:"unsettled,omitempty"`
 	// Failed: it is unsure for more than a cut or a restart. A flush failed or has no
 	// known end, somebody took the mapping, or the state was lost. It stays, and the
-	// statement gives no reason (Plugin.reason).
+	// statement gives no reason (record.reason).
 	Failed bool `json:"failed,omitempty"`
 	// CutOff: it is unsure because the backend had cut its client off.
 	CutOff bool `json:"cutOff,omitempty"`
@@ -113,48 +106,30 @@ const (
 	flushDone    flushState = "done"
 )
 
-// InitState says that this host is new to its volume plugin: whatever the state
-// in dir does not know, was never here. Only who set the host up knows that, or
-// who saw to it, after the state was lost, that every attachment of the host
-// ended. It refuses while an attachment is mapped, and does nothing for a state
-// that is complete. A running plugin takes the word at its next call.
-func InitState(dir string) error {
-	ms, err := (&sysfsKernel{bus: "/sys/bus/rbd"}).Mappings()
-	if err != nil {
-		return err
-	}
-	for _, m := range ms {
-		if att, ok := rbdconn.AttachmentOfUser(m.User); ok {
-			return fmt.Errorf("the host is not new: attachment %s is mapped as rbd device %d", att, m.ID)
-		}
-	}
-	return writeInit(dir)
+// bootFile is the mark that the plugin has begun in the present boot of the host: the
+// boot's id, in RunDir. A new boot's state and one that somebody deleted look alike;
+// only the first begins empty. It is written after the state: a plugin killed in
+// between finds the state. It does not name the state directory: another one is not
+// the state of this boot either.
+func (o *Options) bootFile() string {
+	return filepath.Join(o.RunDir, "ceph-volumeplugin.boot")
 }
 
-func writeInit(dir string) error {
-	if st, err := loadState(dir); err != nil || !st.Incomplete {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, initFile), os.O_WRONLY|os.O_CREATE, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		return err
-	}
-	return syncDir(dir)
-}
-
-// takeInit removes InitState's word for good, and reports whether there was one.
-func takeInit(dir string) (bool, error) {
-	err := os.Remove(filepath.Join(dir, initFile))
+// begun reports whether the plugin began before in boot bootID.
+func (o *Options) begun(bootID string) (bool, error) {
+	b, err := os.ReadFile(o.bootFile())
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
+	return string(b) == bootID, err
+}
+
+// begin notes that the plugin began in boot bootID.
+func (o *Options) begin(bootID string) error {
+	if err := os.MkdirAll(o.RunDir, 0o755); err != nil {
+		return err
 	}
-	return true, syncDir(dir)
+	return os.WriteFile(o.bootFile(), []byte(bootID), 0o600)
 }
 
 func syncDir(dir string) error {
@@ -165,12 +140,13 @@ func syncDir(dir string) error {
 	return errors.Join(d.Sync(), d.Close())
 }
 
-// loadState reads the node's state. Without a file it is empty, and incomplete:
-// a lost state looks like a new host's.
-func loadState(dir string) (*nodeState, error) {
+// loadState reads the node's state of boot bootID. If there is none, it is empty, and
+// incomplete if the plugin had begun in that boot.
+func loadState(dir, bootID string, begun bool) (*nodeState, error) {
+	empty := &nodeState{Version: stateVersion, BootID: bootID, Incomplete: begun}
 	b, err := os.ReadFile(filepath.Join(dir, stateFile))
 	if errors.Is(err, os.ErrNotExist) {
-		return &nodeState{Version: stateVersion, Incomplete: true}, nil
+		return empty, nil
 	}
 	if err != nil {
 		return nil, err
@@ -178,6 +154,9 @@ func loadState(dir string) (*nodeState, error) {
 	var st nodeState
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, fmt.Errorf("decoding %s: %w", stateFile, err)
+	}
+	if st.BootID != bootID {
+		return empty, nil
 	}
 	if st.Version != stateVersion {
 		return nil, fmt.Errorf("%s has version %d, want %d: it is of another release of the plugin (docs/operations.md)", stateFile, st.Version, stateVersion)

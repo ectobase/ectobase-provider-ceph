@@ -16,10 +16,9 @@
 # The VolumePlugin socket (--endpoint) is 0600: only root may connect,
 # so core's computelet runs as root.
 #
-# The state directory must survive a reboot: it tells which volumes the host
-# had, so that it does not sign that a volume it lost with the reboot is flushed.
-# On a new host run `ectobase-ceph-volumeplugin state init` once, by hand: until
-# then the plugin stages nothing. Never from this unit (docs/operations.md).
+# The state directory is of one boot of the host, and the plugin begins it by
+# itself. Do not delete it while the host runs: the plugin then stages nothing until
+# the host restarts (docs/operations.md).
 #
 # The certificate is the host's volume plugin's, issued by the cell's CA (core's
 # docs/deployment.md). Only root may read its key.

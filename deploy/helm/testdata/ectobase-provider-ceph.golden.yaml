@@ -353,7 +353,7 @@ spec:
               mountPath: /etc/ectobase/volumeplugin
               readOnly: true
       volumes:
-        # What is and was staged: it must survive a reboot of the host.
+        # What is and was staged since the host started.
         - name: state
           hostPath:
             path: /var/lib/ectobase/ceph-volumeplugin
@@ -500,7 +500,7 @@ spec:
               mountPath: /etc/ectobase/volumeplugin
               readOnly: true
       volumes:
-        # What is and was staged: it must survive a reboot of the host.
+        # What is and was staged since the host started.
         - name: state
           hostPath:
             path: /var/lib/ectobase/ceph-volumeplugin

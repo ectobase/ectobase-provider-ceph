@@ -54,9 +54,9 @@ Both are supported, for each part.
     The pod is privileged (mapping needs `CAP_SYS_ADMIN` and a writable
     `/sys/bus/rbd`), in the host network (krbd reaches the monitors and OSDs on
     the host's routes), with the host's `/dev`, `/sys`, `/run/ectobase` (the
-    socket) and `volumeplugin.flags.state-dir` (the state, which must survive a
-    reboot). A new host stages nothing until `state init` ran on it once (*A new
-    host* below). Core's computelet finds its socket
+    socket, and the mark of the host's boot: *Lost state* below) and
+    `volumeplugin.flags.state-dir`. A new host needs nothing else. Core's computelet
+    finds its socket
     (`volumeplugin.flags.endpoint`) in its `--plugin-dir`,
     `/run/ectobase/plugins`; nothing else belongs in that directory.
   - Loading `rbd` and `dm_mod`: an init container (`files/load-modules.sh`) runs
@@ -493,7 +493,7 @@ the mapping under a migrated guest (*Live migration*).
 | Flag | Default | Meaning |
 |---|---|---|
 | `--endpoint` | `unix:///run/ectobase/plugins/ceph-volume-plugin.sock` | the VolumePlugin socket, mode 0600 |
-| `--state-dir` | `/var/lib/ectobase/ceph-volumeplugin` | node state (`node.json`), which must survive a reboot: a directory in memory is refused. One plugin at a time: a second one waits for the first one's end |
+| `--state-dir` | `/var/lib/ectobase/ceph-volumeplugin` | node state (`node.json`), of one boot of the host. One plugin at a time: a second one waits for the first one's end |
 | `--cert-file`, `--key-file` | none | the certificate of this host's volume plugin and its key (PEM), which sign its release statements; read at every use. Without them volumes leave the host only by a Fence |
 | `--device-group` | none | group that may open the staged devices (mode 0660); none: root's, 0600 |
 | `--map-timeout` | `30s` | how long a mapping may take: the kernel client's `mount_timeout` (whole seconds; the add to `add_single_major` fails after it when no monitor answers) and the wait for `/dev/rbd<N>` |
@@ -542,33 +542,28 @@ Requirements:
   ```
   ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="rbd[0-9]*", ENV{DEVTYPE}=="disk", ATTRS{config_info}=="* name=ecto-*", GROUP="kvm", MODE="0660"
   ```
-- **Reboot.** The mappings go, the state directory stays. The plugin notices by
-  the kernel's boot id, and says from then on of each volume that was mapped
-  read-write that writes may be missing (`UNSURE`, not settled). Core
-  recovers such a volume with a Fence.
-- **A new host.** A plugin that starts without its state stages nothing
-  (`FailedPrecondition`), is not ready, and signs `UNSURE`, not settled and without a
-  reason, for whatever it is asked to let go of: a state directory that was
-  deleted, replaced or not mounted looks the same as a new one. One that it cannot
-  read ends the plugin at its start. Say once per host, when it is set up, that it is new:
-
-  ```
-  kubectl -n <namespace> exec deploy/<release>-volumeplugin-<host> -- ectobase-ceph-volumeplugin state init
-  ```
-
-  (or run `ectobase-ceph-volumeplugin state init` on the host; `--state-dir` as the
-  plugin's). A running plugin needs no restart, and becomes ready. Never put it
-  in a start script: it would say the same after a loss.
-
-  **After a loss** look for the old directory first, a wrong mount for example:
-  with it back, restart the plugin. Else take the host out of service, end every
-  attachment it had (each needs a `Fence`), and only then run `state init`. It
-  refuses while an attachment is still mapped; it cannot see one that was unmapped
-  or that a reboot took. An older copy of the state is worse than none: the plugin
-  takes it for complete.
-- **The state grows** by a few hundred bytes for each attachment ever staged on
-  the host, and is written anew at every Stage, Promote and Unstage: nothing
-  prunes it yet.
+- **Reboot.** The mappings go, and the plugin begins with an empty state by itself.
+  The name of the host's generation, which core gives with every call, begins with the
+  kernel's boot id. Under a name of another boot, or one without a boot id, the plugin
+  stages nothing (`STALE_HOST_INCARNATION`), and says of every volume that writes may be
+  missing (`UNSURE`, not settled, `GENERATION_OVER`), also of a read-only one and of one
+  that it had let go of cleanly. The provider then cuts the old client off and releases
+  the attachment, without an operator. A flush that failed before the reboot, and that
+  nobody had asked for by then, counts as a crash too.
+- **An update to this release** needs a reboot of the host: until then core's name for
+  it has no boot id, and nothing is staged. The plugin does not read the state that an
+  earlier release wrote in the same boot, and ends at its start.
+- **Lost state.** Do not delete, replace or restore the state directory while the host
+  runs. A plugin that began in this boot, by its mark in `/run/ectobase`
+  (`ceph-volumeplugin.boot`), and finds no state of it does not know what was here: it
+  stages nothing (`FailedPrecondition`), is not ready, and signs `UNSURE`, not settled
+  and without a reason, for whatever it is asked to let go of; each of these needs a
+  Fence. Look for the old directory first, a wrong mount for example: with it back,
+  restart the plugin. Else restart the host, which ends it. An older copy of the same
+  boot's state is worse than none: the plugin takes it for complete. A state that it
+  cannot read ends the plugin at its start.
+- **The state grows** by a few hundred bytes for each attachment staged since the host
+  started, and is written anew at every Stage, Promote and Unstage.
 
 Restart: a restarted agent re-adopts each staging's mapping, found in
 sysfs by pool, namespace, image, the client name of its `config_info`
@@ -652,7 +647,7 @@ says how the writes ended:
 | Outcome | Meaning |
 |---|---|
 | `FLUSHED` | every write the guest was told is done is in Ceph |
-| `NEVER_STAGED` | the volume never was on this host |
+| `NEVER_STAGED` | the volume never was on this host. Said only in the boot that it was authorized in |
 | `UNSURE` | writes may be missing: a flush failed, Ceph had cut the client off, or the host went down |
 
 `UNSURE` without one of the two reasons above (a flush that failed, or whose end
@@ -674,8 +669,8 @@ again, and with no map or unmap of it under way. The provider then needs no name
 the clients that had a monitor session of the attachment's user from an address of the
 binding's host.
 
-- It says nothing about writes. After a reboot no client is left either, and the
-  statement is still `UNSURE` and not settled, which covers nobody.
+- It says nothing about writes. The plugin does not say it of an attachment that it has
+  no record of, so not after a reboot either.
 - If debugfs is not mounted at `/sys/kernel/debug`, or a client in it has no name, the
   plugin logs `cannot tell whether a client of an ended attachment is left` and does not
   say it. A client without a name on record is then `RELEASE_REQUIRED` until a Fence,
@@ -710,12 +705,12 @@ binding's host.
 | a read fails, and the client is not blocklisted (a damaged object, caps that do not cover the host's address) | `Unavailable`, the device stays: its writes can still be flushed once the cause is gone |
 | the client is blocklisted, and Ceph answers it | `UNSURE`, settled: Ceph answered every request with an error |
 | the client was fenced, and has to authenticate again | the same: a Fence keeps the user for that (*Fencing*). Where its user is gone all the same (an incident, a deleted volume, an operator's release), the plugin cannot tell that from a cluster out of reach: `Unavailable` until the host reboots |
-| the host rebooted with the volume mapped | `UNSURE`, not settled: what the guest had written last may never have left the host. This stays so if the volume is staged again. That fails first, though, as the image's lock is still the old client's (*Locks* above) |
+| the host rebooted | `UNSURE`, not settled: what the guest had written last may never have left the host. A repeated `Unstage` says the same (*Reboot* above) |
 | the plugin dies during the flush | `UNSURE`: the kernel reports a failed write once |
-| the state directory was lost | `UNSURE`, not settled, for every attachment that the plugin has no record of, whether its device is still there or not (*A new host* below) |
+| the state directory was lost while the host ran | `UNSURE`, not settled and without a reason, for every attachment that the plugin has no record of, whether its device is still there or not (*Lost state* above) |
 
 A volume that is read-only, or a migration target before its `Promote`, had no
-writes: it is `FLUSHED` in any case, also after a reboot.
+writes: it is `FLUSHED` in any case, but for a reboot.
 
 **The lock of a client that is gone.** The kernel gives the image's lock back as it
 unmaps. If the plugin was killed while that request waited for Ceph, the kernel gives

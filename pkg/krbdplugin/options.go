@@ -18,9 +18,9 @@ import (
 )
 
 const (
-	// DefaultStateDir holds node.json. It must survive a reboot of the host
-	// (CheckStateDir).
+	// DefaultStateDir holds node.json.
 	DefaultStateDir = "/var/lib/ectobase/ceph-volumeplugin"
+	defaultRunDir   = "/run/ectobase"
 	// DefaultMapTimeout bounds a mapping: the kernel client's wait for the
 	// monitors (its mount_timeout, in whole seconds) and, from the start of
 	// the map, the wait for the new device.
@@ -31,6 +31,10 @@ const (
 type Options struct {
 	// StateDir holds node.json. Required. New creates it, mode 0700.
 	StateDir string
+	// RunDir, another directory, holds the mark that the plugin began in this boot of
+	// the host (bootFile): with it, a StateDir that was emptied or exchanged is told
+	// from a new boot's. Default /run/ectobase.
+	RunDir string
 	// DeviceGroup, a group name or id, may open the staged devices: they
 	// are chowned to root and that group, mode 0660. Empty: root's, 0600.
 	DeviceGroup string
@@ -66,6 +70,9 @@ func (o *Options) complete() error {
 		return err
 	}
 	o.StateDir = abs
+	if o.RunDir == "" {
+		o.RunDir = defaultRunDir
+	}
 	if o.MapTimeout <= 0 {
 		o.MapTimeout = DefaultMapTimeout
 	}
@@ -100,23 +107,6 @@ func (o *Options) complete() error {
 			return fmt.Errorf("krbdplugin options: DeviceGroup %q: %w", o.DeviceGroup, err)
 		}
 		o.deviceGID = gid
-	}
-	return nil
-}
-
-// CheckStateDir refuses a state directory on a memory file system, which a
-// reboot empties: the plugin would then sign that it never staged what its guests
-// had written.
-func CheckStateDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	var st unix.Statfs_t
-	if err := unix.Statfs(dir, &st); err != nil {
-		return fmt.Errorf("the state directory %s: %w", dir, err)
-	}
-	if st.Type == unix.TMPFS_MAGIC || st.Type == unix.RAMFS_MAGIC {
-		return fmt.Errorf("the state directory %s is in memory: it must survive a reboot of the host", dir)
 	}
 	return nil
 }
