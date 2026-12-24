@@ -220,6 +220,15 @@ func (a *attachment) readOnlyCaps() bool {
 	return a.ReadOnly || (a.Mode == subject.MigrationTarget && !a.Promoted)
 }
 
+// neverRaised reports whether a is a migration target whose user only ever had a
+// reader's caps, and that no call may still give more. Only a Promote does, and it
+// saves UpgradeBegun first. RaisePending alone does not count: it is then an
+// AuthorizeHost's that died while it changed the addresses, and that gives a
+// target a reader's caps too (reissue).
+func (a *attachment) neverRaised() bool {
+	return a != nil && a.Mode == subject.MigrationTarget && !a.Promoted && !a.UpgradeBegun
+}
+
 // subject returns volume id's epochs, holders and delegation, which judge every
 // request before it has an effect.
 func (r *record) subject(id string) (*subject.Record, error) {

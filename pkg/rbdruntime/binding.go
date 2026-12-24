@@ -419,7 +419,9 @@ func (r *Runtime) notReady(err error) error {
 
 // reissue returns the key of attachment att's issued user, its caps scoped
 // to networks: the host's addresses may have changed since. It never makes
-// a user: one deleted meanwhile fails it, and the next call sees it gone.
+// a user: one deleted meanwhile fails it, and the next call sees it gone. Nor may
+// it ever give a target before its Promote more than a reader's caps: the target
+// would be released without its host's word all the same (neverRaised).
 func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, imageID string, networks []string) (string, error) {
 	a := rec.Attachments[att]
 	entity := a.entity(att)

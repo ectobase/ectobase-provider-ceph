@@ -145,6 +145,9 @@ func conform(t *testing.T, delegation bool) {
 			HoldExclusion: func(*testing.T, string) func() {
 				return faults.Set("rbdruntime.entries.recorded", func() error { return errors.New("held by the test") })
 			},
+			HoldPromotion: func(*testing.T, string) func() {
+				return faults.Set("rbdruntime.grant.given", func() error { return errors.New("held by the test") })
+			},
 		},
 	})
 

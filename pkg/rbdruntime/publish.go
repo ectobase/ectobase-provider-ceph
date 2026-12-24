@@ -106,7 +106,9 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 // and deletes its users. It blocklists nobody. An attachment that is fenced or
 // released already, or that no host was given a credential for, needs no
 // statement; one that comes all the same ends the obligations of the clients it
-// says are gone.
+// says are gone. Neither does a migration target that no Promote began to give
+// write access (attachment.neverRaised): its host may be lost, and its credential
+// can change nothing (rbdconn.Caps).
 //
 // The tombstone it leaves refuses a Publish it overtook, also on a volume that
 // does not exist (yet). In a live migration the guest waits for the Promote that
@@ -153,6 +155,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			return err
 		}
 		ended := rc.Ended(req)
+		reader := rc.NeverWrote(att) && rec.Attachments[att].neverRaised()
 		gone, err := rc.Release(req)
 		if err != nil {
 			return err
@@ -164,7 +167,14 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			return err
 		}
 		if !ended && req.GetEndsDelegation() == nil && slices.Contains(gone, att) {
-			if err := r.letGo(ctx, l, rec, id, att, req.GetStatements()); err != nil {
+			err := r.letGo(ctx, l, rec, id, att, req.GetStatements())
+			if a := rec.Attachments[att]; reader && slices.Contains([]string{eristatus.ReasonReleaseRequired, eristatus.ReasonReleaseUnsure}, eristatus.Reason(err)) {
+				r.log.Info("a migration target that never could write is released without its host's word", "volume", id, "attachment", att, "clients", a.Clients)
+				// Nobody has to exclude them. What an incident excluded stays, until
+				// the host lets go of it.
+				a.Clients, a.Networks, err = nil, nil, nil
+			}
+			if err != nil {
 				return err
 			}
 		} else if err := r.late(ctx, rec, id, att, req.GetStatements()); err != nil {
@@ -192,7 +202,9 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		if err := faults.Hit("rbdruntime.release.recorded"); err != nil {
 			return err
 		}
-		if rec.targetWaits() {
+		// The user of a target that never could write goes in any case: its host
+		// may still have the key.
+		if rec.targetWaits() && !rec.Attachments[att].neverRaised() {
 			return nil
 		}
 		return r.tidy(ctx, l, id)

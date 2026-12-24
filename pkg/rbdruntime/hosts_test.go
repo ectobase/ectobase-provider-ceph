@@ -232,8 +232,8 @@ func blocklistOf(t testing.TB) []string {
 	return listed
 }
 
-// connectAs connects a client with credential that writes the volume's image, and
-// returns its name once the monitors list its session.
+// connectAs connects a client with credential that writes the volume's image, if
+// it may, and returns its name once the monitors list its session.
 func connectAs(t *testing.T, rt *Runtime, credential, id string) string {
 	t.Helper()
 	user, key, _ := strings.Cut(credential, ":")
@@ -242,7 +242,9 @@ func connectAs(t *testing.T, rt *Runtime, credential, id string) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(conn.Shutdown)
-	newWriter(t, conn, id)
+	if strings.Contains(osdCapsOf(t, user), "rwx") {
+		newWriter(t, conn, id)
+	}
 	var name string
 	waitSession(t, rt, int64(conn.GetInstanceID()), func(s *monSession) bool { //nolint:gosec // A global id.
 		if s == nil || len(s.Addrs) == 0 {
