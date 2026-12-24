@@ -269,6 +269,20 @@ func TestAFencedSourceHandsOver(t *testing.T) {
 		}
 	}
 	f.targetWrites(t)
+	// FLUSHED makes good for UNSURE, and nothing takes it back.
+	for _, outcome := range []corev1alpha1.ReleaseOutcome{flushed, unsure} {
+		if signed, err = says(f.rt, f.src, f.vol, outcome, true, clients...); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, Statements: signed})
+		if err != nil || resp.GetOutcome() != flushed {
+			t.Fatalf("Unpublish with a later %v: %v, %v; want flushed", outcome, resp, err)
+		}
+		again, err := f.rt.Promote(t.Context(), promoteReq(f.tgt, f.vol, 2))
+		if w := again.GetPreviousWriter(); err != nil || w.GetAttachmentId() != f.src || !w.GetFenced() || w.GetOutcome() != flushed {
+			t.Fatalf("Promote again: %v, %v; want the source, fenced and flushed", w, err)
+		}
+	}
 }
 
 // TestAHandoverAfterACrash: a provider that dies at any step of a handover
@@ -428,6 +442,10 @@ func TestARefusedPromoteLeavesAKnownWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.expectCutOff(t, "the Fence of the target")
+	// It is no previous writer: no guest got its device.
+	if rec, _ := recordOf(t, f.rt, f.vol); len(rec.Tracker.Writers) != 1 || rec.Tracker.Writers[0].ID != f.src {
+		t.Fatalf("writers %+v, want the source", rec.Tracker.Writers)
+	}
 	authorize(t, f.rt, bindReq(next))
 }
 

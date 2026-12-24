@@ -103,7 +103,9 @@ func (r *Runtime) late(ctx context.Context, rec *record, id, att string, signed 
 		return nil
 	}
 	outcome, gone := statement.Late(signed, r.cellCA(a.Binding.CellUID), time.Now(), a.holder(id, att))
-	if outcome != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED {
+	// Nothing takes back that every write is in the volume.
+	if had := a.outcome(); outcome != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED &&
+		had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED && had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED {
 		a.Outcome = outcome.String()
 	}
 	return r.releaseClients(ctx, id, att, a, gone)
@@ -115,6 +117,23 @@ func (a *attachment) outcome() corev1alpha1.ReleaseOutcome {
 		return corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED
 	}
 	return corev1alpha1.ReleaseOutcome(corev1alpha1.ReleaseOutcome_value[a.Outcome])
+}
+
+// said notes in the volume's subject how attachment att of volume id ended, if it
+// is one of the last writers: its Outcome is of its binding, or of an earlier one,
+// which the subject tells apart.
+func (r *record) said(id, att string) error {
+	a := r.Attachments[att]
+	if a == nil || a.Binding == nil {
+		return nil
+	}
+	rc, err := r.subject(id)
+	if err != nil {
+		return err
+	}
+	rc.Said(att, a.Binding.Revision, a.outcome())
+	r.setSubject(rc)
+	return nil
 }
 
 // EvidenceHostStatement is not an operator's: the host's plugin signed that the

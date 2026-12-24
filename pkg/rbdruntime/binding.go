@@ -222,6 +222,9 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 			if err := r.letGo(ctx, l, rec, id, att, req.GetStatements()); err != nil {
 				return err
 			}
+			if err := rec.said(id, att); err != nil {
+				return err
+			}
 			// Before the checks below: a delayed request for an earlier
 			// binding is stale from here on, also if this one is refused.
 			if err := r.recordBinding(l, rec, a, want); err != nil {
@@ -238,7 +241,7 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		if err := r.checkAdmission("AuthorizeHost", id, want.Networks); err != nil {
 			return err
 		}
-		credential, err = r.authorize(ctx, l, rec, id, att, want.Networks)
+		credential, err = r.authorize(ctx, l, rec, rc, id, att, want.Networks)
 		return err
 	})
 	if errors.Is(err, errNoVolume) {
@@ -280,8 +283,9 @@ func (r *Runtime) recordBinding(l *locked, rec *record, a *attachment, want *bin
 func staleHost(cell, uid string) string { return cell + "/" + uid }
 
 // authorize brings the recorded binding of attachment att to issued (steps
-// 2 to 5) and returns its credential.
-func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att string, networks []string) ([]byte, error) {
+// 2 to 5) and returns its credential. rc has the attachment as the writer that it
+// becomes with a credential.
+func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *subject.Record, id, att string, networks []string) ([]byte, error) {
 	a := rec.Attachments[att]
 	b := a.Binding
 	imageID, err := r.checkImage(l.ioctx, id, rec)
@@ -345,6 +349,10 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	if err := r.deleteUsers(id, att, a); err != nil {
 		return nil, r.notReady(err)
 	}
+	// With the serial, before the credential exists: who may write, and that what
+	// an earlier binding's host said of its writes says nothing of this one's.
+	a.Outcome = ""
+	rec.setSubject(rc)
 	a.Serial++
 	b.Networks = networks
 	a.grantNetworks(networks)
@@ -382,8 +390,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, id, att
 	if err := faults.Hit("rbdruntime.authorize.created"); err != nil {
 		return nil, err
 	}
-	// What an earlier binding's host said of its writes is not said of this one's.
-	b.State, b.Given, a.Outcome = bindingIssued, true, ""
+	b.State, b.Given = bindingIssued, true
 	if err := save("issued"); err != nil {
 		// No other call issues this serial: had one taken the lock over, it
 		// went on to the next.

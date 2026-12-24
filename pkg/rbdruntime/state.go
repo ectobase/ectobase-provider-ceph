@@ -145,7 +145,9 @@ type attachment struct {
 	// hostexclusion.go).
 	Networks []string `json:"networks,omitempty"`
 	// Outcome is what the last host that was given a credential said when it let
-	// go: a core.ReleaseOutcome's name. Another host's credential empties it.
+	// go, a core.ReleaseOutcome's name, for the answer of Unpublish: Tracker keeps
+	// the last two writers' only (record.said). It is emptied before another host
+	// gets a credential.
 	Outcome string `json:"outcome,omitempty"`
 	// UsersLeft: the attachment is released, and its users are not deleted yet
 	// (tidy).

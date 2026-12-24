@@ -25,6 +25,7 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
@@ -423,9 +424,11 @@ func TestReleaseOfAnIncidentsObligation(t *testing.T) {
 // exactly one user is left, and a delayed request of the earlier binding is
 // stale.
 func TestAuthorizeAfterACrash(t *testing.T) {
-	for _, point := range []string{
-		"rbdruntime.authorize.recorded", "rbdruntime.release.deleted", "rbdruntime.authorize.revoked",
-		"rbdruntime.authorize.numbered", "rbdruntime.grant.given", "rbdruntime.authorize.created", "rbdruntime.authorize.issued",
+	earlier := subject.WriterState{Epoch: 1, BindingRevision: 1, Outcome: flushed}
+	newer := subject.WriterState{Epoch: 1, BindingRevision: 2}
+	for point, writer := range map[string]subject.WriterState{
+		"rbdruntime.authorize.recorded": earlier, "rbdruntime.release.deleted": earlier, "rbdruntime.authorize.revoked": earlier,
+		"rbdruntime.authorize.numbered": newer, "rbdruntime.grant.given": newer, "rbdruntime.authorize.created": newer, "rbdruntime.authorize.issued": newer,
 	} {
 		t.Run(point, func(t *testing.T) {
 			f := newBoundFixture(t, newRuntime(t))
@@ -439,6 +442,11 @@ func TestAuthorizeAfterACrash(t *testing.T) {
 			reset()
 			if err == nil || len(resp.GetCredential()) > 0 || !hit {
 				t.Fatalf("AuthorizeHost passed its fault: %v (hit %v)", err, hit)
+			}
+			// On record before the user that may write exists.
+			writer.ID = f.att
+			if rec, _ := recordOf(t, f.rt, f.vol); !slices.Equal(rec.Tracker.Writers, []subject.WriterState{writer}) {
+				t.Fatalf("the crash left the writers %+v on record, want %+v", rec.Tracker.Writers, writer)
 			}
 			f.rt = newRuntime(t)
 			f.refused(t, f.req, eristatus.ReasonStaleBindingRevision, "a delayed AuthorizeHost of the earlier binding after the crash")

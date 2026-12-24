@@ -176,6 +176,9 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			}
 		}
 		rec.setSubject(rc)
+		if err := rec.said(id, att); err != nil {
+			return err
+		}
 		epoch := req.GetEpoch()
 		if a := rec.Attachments[att]; a != nil {
 			epoch = a.Epoch
@@ -217,6 +220,10 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 // counts as a writer. Only it could write then. The caps are given only once no
 // earlier holder is left, and nobody else gets write access before the target
 // itself is released, by a statement that names its client, or fenced.
+//
+// As the previous writer of a later target it does not count (rc.PreviousWriter):
+// its host makes the device writable only after a Promote that was OK, and that
+// is on record before the answer.
 func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.PromoteRequest) (*volumeruntimev1alpha1.PromoteResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -231,6 +238,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		return nil, err
 	}
 	usersLeft := false
+	resp := &volumeruntimev1alpha1.PromoteResponse{}
 	err := r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
@@ -253,6 +261,8 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		// The epoch first, then the binding the caller promotes on; whether an
 		// earlier holder is left, last.
 		held := rc.Promote(req)
+		// Counts only if the call is OK.
+		resp.PreviousWriter = rc.PreviousWriter(a.Epoch)
 		if held != nil && eristatus.Reason(held) != eristatus.ReasonReleaseRequired {
 			return held
 		}
@@ -334,5 +344,5 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 	if usersLeft {
 		r.tidyLater(id)
 	}
-	return &volumeruntimev1alpha1.PromoteResponse{}, nil
+	return resp, nil
 }
