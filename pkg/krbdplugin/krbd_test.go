@@ -9,11 +9,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +26,8 @@ import (
 	"time"
 
 	"github.com/ceph/go-ceph/rbd"
+	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -150,7 +155,7 @@ func TestKrbdStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := device(t, resp)
-	if !strings.HasPrefix(path, "/dev/rbd") {
+	if path != "/dev/mapper/"+dmName(req.GetAttachmentId()) {
 		t.Fatalf("device %s", path)
 	}
 	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
@@ -172,10 +177,7 @@ func TestKrbdStage(t *testing.T) {
 		t.Fatalf("a key stayed in a keyring:\n%s", strings.Join(keys, "\n"))
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
-	m, ok, err := n.findUser(req.GetAttachmentId())
-	if err != nil || !ok {
-		t.Fatalf("the mapping: %v, %v", ok, err)
-	}
+	m := oneMapping(t, n, req.GetAttachmentId())
 	config, _ := os.ReadFile("/sys/bus/rbd/devices/" + strconv.Itoa(m.ID) + "/config_info")
 	if strings.Contains(string(config), conn.Key) || !strings.Contains(string(config), "noshare") {
 		t.Fatalf("config_info: %s", config)
@@ -247,8 +249,8 @@ func TestKrbdReadOnly(t *testing.T) {
 	}
 	// sysfs tells the mapping's ro (config_info), so it is adopted as
 	// read-only only.
-	if m, ok, err := n.findUser(req.GetAttachmentId()); err != nil || !ok || !m.ReadOnly {
-		t.Fatalf("the mapping: found %v, read-only %v, %v", ok, m.ReadOnly, err)
+	if m := oneMapping(t, n, req.GetAttachmentId()); !m.ReadOnly {
+		t.Fatalf("the mapping %+v is not read-only", m)
 	}
 	got := make([]byte, 64<<10)
 	if _, err := openDev(t, device(t, resp), true).ReadAt(got, 0); err != nil || !bytes.Equal(got, pattern(3)) {
@@ -289,8 +291,8 @@ func TestKrbdUnstageOfAnOpenDevice(t *testing.T) {
 	if _, err := n.Unstage(t.Context(), un); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := n.findUser(req.GetAttachmentId()); ok {
-		t.Fatal("the mapping stayed")
+	if ms, err := n.mappingsOf(req.GetAttachmentId()); err != nil || len(ms) != 0 {
+		t.Fatalf("the mapping stayed: %v, %v", ms, err)
 	}
 }
 
@@ -308,23 +310,24 @@ func TestKrbdRestartReadopts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(logs.String(), "re-adopted the mapping") {
+	if !strings.Contains(logs.String(), "found a staging's device") {
 		t.Fatalf("the restart's log:\n%s", logs.String())
 	}
 	again, err := n2.Stage(t.Context(), req)
 	if err != nil || device(t, again) != device(t, resp) {
 		t.Fatalf("Stage after a restart: %v, %v; want %s", again, err, device(t, resp))
 	}
-	ms, _ := n2.k.Mappings()
-	count := 0
-	for _, m := range ms {
-		if m.User == rbdconn.User(req.GetAttachmentId(), 1) {
-			count++
-		}
+	oneMapping(t, n2, req.GetAttachmentId())
+}
+
+// oneMapping is the only mapping of attachment att.
+func oneMapping(t testing.TB, n *Plugin, att string) mapping {
+	t.Helper()
+	ms, err := n.mappingsOf(att)
+	if err != nil || len(ms) != 1 {
+		t.Fatalf("the mappings of %s: %+v, %v; want one", att, ms, err)
 	}
-	if count != 1 {
-		t.Fatalf("%d mappings of the attachment", count)
-	}
+	return ms[0]
 }
 
 func TestKrbdUnsupportedFeature(t *testing.T) {
@@ -432,13 +435,58 @@ func TestKrbdFenceCutsOffTheClient(t *testing.T) {
 	}
 }
 
+// undrainedMapper is device-mapper with a device whose requests stay without an
+// answer.
+type undrainedMapper struct {
+	devMapper
+	undrained atomic.Bool
+}
+
+func (m *undrainedMapper) Suspend(name string, timeout time.Duration) error {
+	if m.undrained.Load() {
+		return errUndrained
+	}
+	return m.devMapper.Suspend(name, timeout)
+}
+
 func TestConformance(t *testing.T) {
 	requireKrbd(t)
 	c := cephtest.Shared(t)
-	n, _ := newPlugin(t)
+	host, dir, boot, dm := newTestHost(t), t.TempDir(), "boot-0", &undrainedMapper{devMapper: &ioctlMapper{dev: "/dev", mknod: mknod}}
+	var n *Plugin
+	var conn grpc.ClientConnInterface
+	start := func(t *testing.T) {
+		var err error
+		if n, err = New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), CertFile: host.certFile, KeyFile: host.keyFile,
+			dm: dm, bootID: func() (string, error) { return boot, nil }, drainTimeout: 3 * time.Second}); err != nil {
+			t.Fatal(err)
+		}
+		conn = eritest.Serve(t, n.Register)
+	}
+	start(t)
 	var made sync.Map
 	conformance.VolumePlugin(t, conformance.VolumePluginFixture{
-		Dial: eritest.Dialer(eritest.Serve(t, n.Register)),
+		Dial: func(*testing.T) grpc.ClientConnInterface { return conn },
+		Statements: &conformance.StatementFixture{
+			Roots: host.cell.Roots, Host: host.incarnation,
+			Restart: start,
+			// The devices of the whole host go, and its boot id is another.
+			Reboot: func(t *testing.T) {
+				for _, att := range slices.Collect(maps.Keys(n.stagings)) {
+					rebootKrbd(t, n, att)
+				}
+				boot = newID("boot")
+				start(t)
+			},
+			FailFlush: func(t *testing.T, _ string) func() { return pauseOSDs(t) },
+			CutOff: func(t *testing.T, att string, answered bool) {
+				blocklistAddr(t, oneMapping(t, n, att).ClientAddr)
+				// krbd answers every request of a client that is cut off: a device
+				// that does not is made up.
+				dm.undrained.Store(!answered)
+				t.Cleanup(func() { dm.undrained.Store(false) })
+			},
+		},
 		NewConnection: func(t *testing.T, volumeID, attachmentID string) *corev1alpha1.VolumeConnection {
 			if _, loaded := made.LoadOrStore(volumeID, true); !loaded {
 				c.NewVolume(t, volumeID, 16<<20)
@@ -680,13 +728,25 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 }
 
 // verifyDevice checks that the block device at path is krbd's mapping of
-// pool/ns/image, from sysfs, before the test writes to it, and returns its
-// device id (N of /dev/rbdN) and its client's address (ip:port/nonce).
+// pool/ns/image, or a dm device over that alone, from sysfs, before the test
+// writes to it, and returns the mapping's device id (N of /dev/rbdN) and its
+// client's address (ip:port/nonce).
 func verifyDevice(t testing.TB, path, pool, ns, image string) (string, string) {
 	t.Helper()
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if strings.HasPrefix(path, "/dev/mapper/") {
+		var st unix.Stat_t
+		if err := unix.Stat(path, &st); err != nil {
+			t.Fatal(err)
+		}
+		under, err := filepath.Glob(fmt.Sprintf("/sys/dev/block/%d:%d/slaves/*", unix.Major(st.Rdev), unix.Minor(st.Rdev)))
+		if err != nil || len(under) != 1 {
+			t.Fatalf("%s is over %v, %v; want one mapping", path, under, err)
+		}
+		real = "/dev/" + filepath.Base(under[0])
 	}
 	id, ok := strings.CutPrefix(real, "/dev/rbd")
 	if _, err := strconv.Atoi(id); !ok || err != nil {

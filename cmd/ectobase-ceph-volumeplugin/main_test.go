@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,6 +17,8 @@ import (
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/computelet"
+
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 )
 
 // TestRun: the agent serves a VolumePlugin that passes the computelet's endpoint
@@ -72,5 +75,40 @@ func TestRun(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("run did not stop")
+	}
+}
+
+// TestOnePluginPerState: a second plugin does nothing before the first ended.
+func TestOnePluginPerState(t *testing.T) {
+	dir, log := t.TempDir(), slog.New(slog.DiscardHandler)
+	unlock, err := lockState(t.Context(), dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	if _, err := lockState(ctx, dir, log); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a second plugin: %v, want it to wait", err)
+	}
+	unlock()
+	again, err := lockState(t.Context(), dir, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again()
+}
+
+// TestStateMustSurviveAReboot: a state directory in memory is refused.
+func TestStateMustSurviveAReboot(t *testing.T) {
+	dir, err := os.MkdirTemp("/dev/shm", "vn-")
+	if err != nil {
+		t.Skipf("no memory file system: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if err := krbdplugin.CheckStateDir(dir); err == nil {
+		t.Fatal("a state directory in memory was accepted")
+	}
+	if got := runMain([]string{"--endpoint=unix://" + filepath.Join(dir, "s.sock"), "--state-dir=" + filepath.Join(dir, "state")}); got != 1 {
+		t.Fatalf("the plugin with its state in memory exited %d, want 1", got)
 	}
 }

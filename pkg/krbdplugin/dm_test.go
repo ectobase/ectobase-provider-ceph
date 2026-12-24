@@ -61,6 +61,7 @@ func (f *targetFixture) stage(t *testing.T) string {
 func (f *targetFixture) promote(t *testing.T) error {
 	t.Helper()
 	_, err := f.n.Promote(t.Context(), &volumepluginv1alpha1.PromoteRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: f.req.GetEpoch()})
+	f.n.background.Wait()
 	return err
 }
 
@@ -131,8 +132,8 @@ func TestStageTargetReadOnly(t *testing.T) {
 	}
 }
 
-// TestPromoteTargetWaitsForTheBackend: before the backend handed the
-// volume over, the target's Promote fails Unavailable (its user may not
+// TestPromoteTargetWaitsForTheBackend: before the backend promoted
+// the target, its Promote fails Unavailable (its user may not
 // write; or the source holds the lock) and leaves the staging as it was.
 // After it, the dm device runs over an exclusive read-write mapping, the
 // read-only one and the held key are gone; Promote and Stage again are
@@ -190,7 +191,7 @@ func TestPromoteTargetWaitsForTheBackend(t *testing.T) {
 // finishes it with the next Promote; every resume is onto the read-write
 // mapping's table.
 func TestPromoteTargetAfterACrash(t *testing.T) {
-	for _, point := range []string{"mapped", "suspended", "loaded", "resumed", "unmapped"} {
+	for _, point := range []string{"mapped", "recorded", "suspended", "loaded", "resumed"} {
 		t.Run(point, func(t *testing.T) {
 			f := newTargetFixture(t)
 			f.stage(t)
@@ -278,11 +279,10 @@ func TestPromoteTargetNeverResumesOntoAnotherDevice(t *testing.T) {
 	}
 }
 
-// TestUnstageTargetBeforeTheHandoff: aborting a migration before its
-// handoff retires the target: an error table, its read-only mapping
-// unmapped, the dm device and the held key gone; the released record
-// names the unmapped client.
-func TestUnstageTargetBeforeTheHandoff(t *testing.T) {
+// TestUnstageTargetBeforeItsPromote: an aborted migration's target had no write:
+// its device goes without a flush, and with it the read-only mapping and the
+// held key. The record names its client.
+func TestUnstageTargetBeforeItsPromote(t *testing.T) {
 	f := newTargetFixture(t)
 	f.stage(t)
 	ro, _ := f.mappings(t)
@@ -292,45 +292,39 @@ func TestUnstageTargetBeforeTheHandoff(t *testing.T) {
 	if _, ok := f.k.dm.state(f.name()); ok || f.k.count() != 0 || f.k.heldCount() != 0 {
 		t.Fatalf("after the Unstage: dm device %v, %d mappings, %d held keys", ok, f.k.count(), f.k.heldCount())
 	}
-	if !slices.Contains(f.k.dm.calls, "load error "+f.name()) {
-		t.Fatalf("no error table before the unmap: %v", f.k.dm.calls)
-	}
-	if r := f.n.released[f.att()]; !slices.Equal(r.Unmapped, []string{ro[0].ClientAddr}) || r.At == nil {
-		t.Fatalf("released %+v, want the evidence of %s", r, ro[0].ClientAddr)
+	want := &record{}
+	want.addClients(ro)
+	if r := f.n.records[f.att()]; !slices.Equal(r.Clients, want.Clients) || r.Writable || r.Unsure || f.k.flushes != 0 {
+		t.Fatalf("record %+v after %d flushes, want the client of %s and no flush", r, f.k.flushes, ro[0].ClientAddr)
 	}
 }
 
-// TestRetireAPromotedTargetStillOpen: the source of the next hop is a
-// promoted target whose hypervisor has not closed its device yet. Its
-// Unstage loads an error table (the hypervisor gets errors, the mapping
-// is let go), unmaps, and removes the device once closed (deferred);
-// the unmapped client is the evidence.
-func TestRetireAPromotedTargetStillOpen(t *testing.T) {
+// TestUnstageAPromotedTargetStillOpen: the source of the next hop is a promoted
+// target whose hypervisor has not closed its device yet: it keeps it, unharmed,
+// and the Unstage is Unavailable until it is closed.
+func TestUnstageAPromotedTargetStillOpen(t *testing.T) {
 	f := newTargetFixture(t)
 	f.stage(t)
 	f.grant()
-	ro, _ := f.mappings(t)
 	if err := f.promote(t); err != nil {
 		t.Fatal(err)
 	}
 	_, rw := f.mappings(t)
 	f.k.dm.setOpen(f.name(), true)
-	if _, err := f.n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: 2}); err != nil {
+	unstage := func() error {
+		_, err := f.n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: 2})
+		return err
+	}
+	if err := unstage(); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Unstage of the open device: %v, want Unavailable", err)
+	}
+	f.liveOver(t, rw[0])
+	f.k.dm.setOpen(f.name(), false)
+	if err := unstage(); err != nil {
 		t.Fatal(err)
 	}
-	d, ok := f.k.dm.state(f.name())
-	if !ok || d.live == nil || d.live.Type != "error" || !d.deferredRemoval {
-		t.Fatalf("the open dm device: %+v (exists %v), want an error table and a deferred removal", d, ok)
-	}
-	if f.k.count() != 0 {
-		t.Fatal("a mapping stayed")
-	}
-	if r := f.n.released[f.att()]; !slices.Equal(r.Unmapped, []string{ro[0].ClientAddr, rw[0].ClientAddr}) {
-		t.Fatalf("released %+v, want the evidence of %s and %s", r, ro[0].ClientAddr, rw[0].ClientAddr)
-	}
-	f.k.dm.setOpen(f.name(), false)
-	if _, ok := f.k.dm.state(f.name()); ok {
-		t.Fatal("the dm device stayed after its close")
+	if _, ok := f.k.dm.state(f.name()); ok || f.k.count() != 0 {
+		t.Fatal("the device or a mapping stayed after its close")
 	}
 }
 
@@ -351,24 +345,6 @@ func TestStageExclusiveConflict(t *testing.T) {
 	}
 	if k.mapCalls-calls != 1 {
 		t.Fatalf("%d maps, want one", k.mapCalls-calls)
-	}
-}
-
-// TestUnstagePlainRecordsEvidence: a plain staging's Unstage records the
-// client it unmapped.
-func TestUnstagePlainRecordsEvidence(t *testing.T) {
-	k := newFakeKernel(t)
-	n := fakePlugin(t, t.TempDir(), k)
-	req := fakeReq(newID("vol"), newID("att"), 1, active)
-	if _, err := n.Stage(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	ms, _ := k.Mappings()
-	if _, err := n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if r := n.released[req.GetAttachmentId()]; len(ms) != 1 || !slices.Equal(r.Unmapped, []string{ms[0].ClientAddr}) {
-		t.Fatalf("released %+v", r)
 	}
 }
 

@@ -110,8 +110,8 @@ func TestKrbdExclusiveMaps(t *testing.T) {
 		t.Fatalf("a second read-write Stage of the mapped image: %v, want CONFLICT", err)
 	}
 	t.Logf("the second read-write Stage was refused in %v: %v", time.Since(start), err)
-	if m, ok, _ := n2.findUser(b.GetAttachmentId()); ok {
-		t.Fatalf("the refused Stage left a mapping, rbd%d", m.ID)
+	if ms, _ := n2.mappingsOf(b.GetAttachmentId()); len(ms) != 0 {
+		t.Fatalf("the refused Stage left the mappings %+v", ms)
 	}
 	if _, err := d.WriteAt(pattern(2), 64<<10); err != nil {
 		t.Fatalf("the first mapping's write after the refused one: %v", err)

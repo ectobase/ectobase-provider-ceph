@@ -70,7 +70,7 @@ VMTEST_RUN ?=
 # of one volume staged on one host at once (a supersession, or a dual
 # hold promoted there): on krbd every read-write mapping is exclusive, so
 # the second is refused, by design (§4.24). TestConformanceFake runs them;
-# the writer handoff's own specs run the dual hold across hosts.
+# test/endtoend runs the dual hold across hosts.
 KRBD_CONFORMANCE_SKIP := TestConformance/(a_superseded_holder|dual-hold|Promote_is_a_no-op|Promote_below_the_active_epoch|a_promoted_holder_is_re-acquired|Unstage_always_succeeds)
 
 # vmtest-driver runs flake check $(1)'s test driver, with the binaries of

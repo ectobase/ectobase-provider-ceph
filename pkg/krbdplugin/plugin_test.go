@@ -43,11 +43,22 @@ func newID(prefix string) string {
 // fakePlugin is a Plugin on a fake kernel.
 func fakePlugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()
-	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm})
+	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(n.background.Wait)
 	return n
+}
+
+// liveOver checks that the dm device of attachment att runs over mapping id, and
+// that path is its node.
+func liveOver(t testing.TB, k *fakeKernel, att string, id int, path string) {
+	t.Helper()
+	d, ok := k.dm.state(dmName(att))
+	if !ok || d.suspended || d.live == nil || *d.live != linearOver(fakeDev(id), fakeSize/512) || path != k.dm.Path(dmName(att)) {
+		t.Fatalf("the staged device %s: %+v (exists %v), want it to run over mapping %d", path, d, ok, id)
+	}
 }
 
 // fakeKey is a cephx-key-shaped secret.
@@ -94,14 +105,7 @@ func TestStageMapsOnceAndAgain(t *testing.T) {
 	if fi, err := os.Stat(device(t, first)); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the device: %v, %v; want mode 0600", fi.Mode(), err)
 	}
-	// The mapping went away behind the node's back: the next Stage maps
-	// again.
-	if err := k.Unmap(0); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := n.Stage(t.Context(), req); err != nil || k.count() != 1 || k.mapCalls != 2 {
-		t.Fatalf("Stage after the mapping vanished: %v, %d mappings, %d maps", err, k.count(), k.mapCalls)
-	}
+	liveOver(t, k, req.GetAttachmentId(), 0, device(t, first))
 }
 
 func TestStageReadOnly(t *testing.T) {
@@ -119,6 +123,13 @@ func TestStageReadOnly(t *testing.T) {
 	rw.Connection = req.GetConnection()
 	if _, err := n.Stage(t.Context(), rw); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("the same attachment read-write: %v, want CONFLICT", err)
+	}
+	// The mapping went away behind the node's back: the next Stage maps again.
+	if err := k.Unmap(0); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := n.Stage(t.Context(), req); err != nil || k.count() != 1 || device(t, resp) != k.Device(1) {
+		t.Fatalf("Stage after the mapping vanished: %v, %v, %d mappings", resp, err, k.count())
 	}
 }
 
@@ -192,7 +203,7 @@ func TestCrashBetweenMapAndRecord(t *testing.T) {
 	if err := n.tracker.Acquire(req.GetVolumeId(), req.GetAttachmentId(), 1, subject.Active); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.update(func() { n.stagings[req.GetAttachmentId()] = &staging{req: bare, keySHA256: digest, pending: true} }); err != nil {
+	if err := n.update(func() { n.stagings[req.GetAttachmentId()] = pendingStaging(bare, digest); n.recordOf(req) }); err != nil {
 		t.Fatal(err)
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
@@ -224,7 +235,7 @@ func TestReissuedKey(t *testing.T) {
 	reissued.Connection = conn.Proto()
 
 	// In use: the mapping keeps its key.
-	k.setOpen(0, true)
+	k.dm.setOpen(dmName(req.GetAttachmentId()), true)
 	if _, err := n.Stage(t.Context(), reissued); eristatus.Reason(err) != eristatus.ReasonConflict {
 		t.Fatalf("a re-issued key while the device is open: %v, want CONFLICT", err)
 	}
@@ -232,7 +243,7 @@ func TestReissuedKey(t *testing.T) {
 		t.Fatal("the open mapping was removed")
 	}
 	// Not in use: mapped again with the new key.
-	k.setOpen(0, false)
+	k.dm.setOpen(dmName(req.GetAttachmentId()), false)
 	resp, err := n.Stage(t.Context(), reissued)
 	if err != nil {
 		t.Fatal(err)
@@ -240,9 +251,10 @@ func TestReissuedKey(t *testing.T) {
 	if _, ok := k.spec(0); ok || k.count() != 1 {
 		t.Fatal("the old mapping stayed")
 	}
-	if s, _ := k.spec(1); s.User != conn.User || s.Conn.Key != conn.Key || device(t, resp) != k.Device(1) {
-		t.Fatalf("the new mapping: %s, the new key %v, %s", s.Conn.Handle(), s.Conn.Key == conn.Key, device(t, resp))
+	if s, _ := k.spec(1); s.User != conn.User || s.Conn.Key != conn.Key {
+		t.Fatalf("the new mapping: %s, the new key %v", s.Conn.Handle(), s.Conn.Key == conn.Key)
 	}
+	liveOver(t, k, req.GetAttachmentId(), 1, device(t, resp))
 }
 
 // TestStageChecksTheCredentialsUser: a credential of another attachment's
@@ -268,11 +280,11 @@ func TestUnstage(t *testing.T) {
 		t.Fatal(err)
 	}
 	un := &volumepluginv1alpha1.UnstageRequest{AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: 1}
-	k.setOpen(0, true)
+	k.dm.setOpen(dmName(req.GetAttachmentId()), true)
 	if _, err := n.Unstage(t.Context(), un); status.Code(err) != codes.Unavailable {
 		t.Fatalf("Unstage of an open device: %v, want Unavailable", err)
 	}
-	k.setOpen(0, false)
+	k.dm.setOpen(dmName(req.GetAttachmentId()), false)
 	for range 2 {
 		if _, err := n.Unstage(t.Context(), un); err != nil {
 			t.Fatal(err)
@@ -311,6 +323,15 @@ func TestDeviceGroup(t *testing.T) {
 	}
 }
 
+// pendingStaging is a staging whose Stage has not mapped yet.
+func pendingStaging(bare *volumepluginv1alpha1.StageRequest, digest string) *staging {
+	s := &staging{req: bare, keySHA256: digest, pending: true}
+	if !bare.GetReadOnly() {
+		s.dm = &dmState{Name: dmName(bare.GetAttachmentId()), UUID: dmUUID(bare.GetAttachmentId())}
+	}
+	return s
+}
+
 // pendingWithMapping makes the state a crash after the map, before the
 // record, leaves: a pending staging of req (its key's digest persisted),
 // and a mapping of its image by its user, read-only as given.
@@ -320,7 +341,7 @@ func pendingWithMapping(t *testing.T, n *Plugin, k *fakeKernel, req *volumeplugi
 	if err := n.tracker.Acquire(req.GetVolumeId(), req.GetAttachmentId(), 1, subject.Active); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.update(func() { n.stagings[req.GetAttachmentId()] = &staging{req: bare, keySHA256: digest, pending: true} }); err != nil {
+	if err := n.update(func() { n.stagings[req.GetAttachmentId()] = pendingStaging(bare, digest); n.recordOf(req) }); err != nil {
 		t.Fatal(err)
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
@@ -337,7 +358,8 @@ func TestAdoptedMappingIsShared(t *testing.T) {
 	k := newFakeKernel(t)
 	dir := t.TempDir()
 	req := fakeReq(newID("vol"), newID("att"), 1, active)
-	id := pendingWithMapping(t, fakePlugin(t, dir, k), k, req, false)
+	req.ReadOnly = true
+	id := pendingWithMapping(t, fakePlugin(t, dir, k), k, req, true)
 	if fi, err := os.Stat(k.Device(id)); err != nil || fi.Mode().Perm() != 0o644 {
 		t.Fatalf("the kernel's device: %v, %v; want mode 0644", fi.Mode(), err)
 	}
@@ -397,9 +419,10 @@ func TestMappingWithoutRecordIsRemapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := k.spec(0); ok || k.count() != 1 || k.mapCalls != 2 || device(t, resp) != k.Device(1) {
-		t.Fatalf("the mapping was adopted: %d mappings, %d maps, %s", k.count(), k.mapCalls, device(t, resp))
+	if _, ok := k.spec(0); ok || k.count() != 1 || k.mapCalls != 2 {
+		t.Fatalf("the mapping was adopted: %d mappings, %d maps", k.count(), k.mapCalls)
 	}
+	liveOver(t, k, req.GetAttachmentId(), 1, device(t, resp))
 	want, _ := rbdconn.Parse(req.GetConnection())
 	if s, _ := k.spec(1); s.Conn.Key != want.Key {
 		t.Fatal("the new mapping does not have the Stage's key")
@@ -433,9 +456,10 @@ func TestCrashBeforeUnrecordedMappingIsRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := k.spec(0); ok || k.count() != 1 || device(t, resp) != k.Device(1) {
-		t.Fatalf("the other key's mapping was adopted: %d mappings, %s", k.count(), device(t, resp))
+	if _, ok := k.spec(0); ok || k.count() != 1 {
+		t.Fatalf("the other key's mapping was adopted: %d mappings", k.count())
 	}
+	liveOver(t, k, req.GetAttachmentId(), 1, device(t, resp))
 	want, _ := rbdconn.Parse(req.GetConnection())
 	if s, _ := k.spec(1); s.Conn.Key != want.Key {
 		t.Fatal("the new mapping does not have the Stage's key")
@@ -457,9 +481,10 @@ func TestMapThenFail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if k.count() != 1 || k.mapCalls != 2 || device(t, resp) != k.Device(1) {
-		t.Fatalf("after a failed map: %d mappings, %d maps, %s", k.count(), k.mapCalls, device(t, resp))
+	if k.count() != 1 || k.mapCalls != 2 {
+		t.Fatalf("after a failed map: %d mappings, %d maps", k.count(), k.mapCalls)
 	}
+	liveOver(t, k, req.GetAttachmentId(), 1, device(t, resp))
 }
 
 // TestRestartLogsReadoption: a restarted node finds a staging's mapping
@@ -471,10 +496,10 @@ func TestRestartLogsReadoption(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	if _, err := New(Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(&logs, nil)), kernel: k, dm: k.dm}); err != nil {
+	if _, err := New(Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(&logs, nil)), kernel: k, dm: k.dm, bootID: k.bootID}); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(logs.String(), "re-adopted the mapping") || strings.Contains(logs.String(), "is gone") {
+	if !strings.Contains(logs.String(), "found a staging's device") || strings.Contains(logs.String(), "is gone") {
 		t.Fatalf("the restart's log:\n%s", logs.String())
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/ectobase/ectobase/eri/subject"
 )
@@ -17,22 +16,23 @@ import (
 const (
 	// stateFile is the node's state, in the state directory.
 	stateFile = "node.json"
-	// stateVersion 3: krbd stagings (version 2 was qemu-storage-daemon's).
-	stateVersion = 3
+	// stateVersion 4: records of what each attachment's end is worth.
+	stateVersion = 4
 )
 
 // nodeState is what the node persists.
 type nodeState struct {
 	Version int `json:"version"`
+	// BootID is the host's boot the state was written in: with another one,
+	// every staging in it is gone.
+	BootID string `json:"bootID"`
 	// Subjects are the node-tier tracker's subjects.
 	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
 	// Stagings are the live and the pending stagings, by attachment id.
 	Stagings map[string]stagingState `json:"stagings,omitempty"`
-	// Released are the unstaged attachments, for a repeated Promote and to
-	// keep a released id off other volumes. Like the tracker's tombstones
-	// they are never pruned; the state directory on /run starts empty at
-	// each boot.
-	Released map[string]released `json:"released,omitempty"`
+	// Records are the attachments this host ever staged. Like the tracker's
+	// tombstones they are never pruned.
+	Records map[string]*record `json:"records,omitempty"`
 }
 
 // stagingState is one staging.
@@ -50,23 +50,46 @@ type stagingState struct {
 	// Device is the mapping's device id: /dev/rbd<Device>. Valid unless
 	// Pending.
 	Device int `json:"device"`
-	// Target is a read-write migration target's device-mapper staging
-	// (target.go); nil for a plain mapping.
-	Target *targetState `json:"target,omitempty"`
+	// DM is the staging's device-mapper device (dm.go); nil for a read-only
+	// staging, whose device is the mapping itself.
+	DM *dmState `json:"dm,omitempty"`
 }
 
-// released is an unstaged attachment, and the retirement evidence of its
-// staging: the kernel clients its Unstage unmapped, and when.
-type released struct {
+// record is what an attachment's end on this host is worth (unstage.go). It
+// outlives the staging, a restart and a reboot. No record: this host never
+// staged the attachment.
+type record struct {
 	VolumeID string `json:"volumeID"`
 	Epoch    int64  `json:"epoch"`
-	// Unmapped are the client addresses (ip:port/nonce) of the mappings
-	// the Unstage removed, the instances a fence of the attachment
-	// blocklists: evidence that they write no more (design §4.24, source
-	// retire). Empty when it found none.
-	Unmapped []string   `json:"unmapped,omitempty"`
-	At       *time.Time `json:"at,omitempty"`
+	// Clients are the kernel clients of every mapping the attachment had
+	// here, as Ceph names them (rbdconn.ClientName). A client is on record
+	// before its device may be written.
+	Clients []string `json:"clients,omitempty"`
+	// Writable: a guest may have written. Saved before the device can take a
+	// write.
+	Writable bool `json:"writable,omitempty"`
+	// Ended: an Unstage came. The host never stages the attachment again.
+	Ended bool `json:"ended,omitempty"`
+	// Flush is how far the flush of the ending device is.
+	Flush flushState `json:"flush,omitempty"`
+	// Drained: the flush is over, and every request of the device was
+	// answered. Nothing is written after it: what the record says is final.
+	Drained bool `json:"drained,omitempty"`
+	// Unsure: writes the guest was told are done may be missing. Unsettled:
+	// nobody saw every request of a client answered. Both stay.
+	Unsure    bool `json:"unsure,omitempty"`
+	Unsettled bool `json:"unsettled,omitempty"`
 }
+
+// flushState is how far a flush is.
+type flushState string
+
+const (
+	// flushStarted: its outcome is not known. A plugin that starts with it
+	// never learns: the kernel reports a failed write of the page cache once.
+	flushStarted flushState = "started"
+	flushDone    flushState = "done"
+)
 
 // loadState reads the node's state; a missing file is an empty state.
 func loadState(dir string) (*nodeState, error) {
@@ -82,7 +105,7 @@ func loadState(dir string) (*nodeState, error) {
 		return nil, fmt.Errorf("decoding %s: %w", stateFile, err)
 	}
 	if st.Version != stateVersion {
-		return nil, fmt.Errorf("%s version %d, want %d (version 2 is qemu-storage-daemon's: stop its daemons and remove the state directory)", stateFile, st.Version, stateVersion)
+		return nil, fmt.Errorf("%s has version %d, want %d: it is of another release of the plugin (docs/operations.md)", stateFile, st.Version, stateVersion)
 	}
 	return &st, nil
 }

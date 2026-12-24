@@ -10,18 +10,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-// A migration target's staging is a device-mapper device over its krbd
-// mappings (writer handoff, design §4.24): a linear table over a read-only
-// mapping while staged, swapped onto a read-write one by Promote, an error
-// table at its retirement. The plugin talks to device-mapper through its
+// The device-mapper devices of dm.go. The plugin talks to device-mapper through its
 // ioctls (linux/dm-ioctl.h), with no dmsetup and no udev: it makes the
 // /dev/mapper/<name> node itself, as libdevmapper does without udev rules.
 
@@ -68,17 +68,18 @@ type devMapper interface {
 	Load(name string, t dmTarget) error
 	// Clear drops name's inactive table.
 	Clear(name string) error
-	// Suspend suspends name: I/O queues until Resume.
-	Suspend(name string) error
+	// Suspend suspends name: I/O queues until Resume. It waits until every
+	// request under way is answered; if that takes longer than timeout, it is
+	// errUndrained and the device runs on.
+	Suspend(name string, timeout time.Duration) error
 	// Resume makes the inactive table, if any, the live one, and
 	// resumes I/O.
 	Resume(name string) error
 	// Table returns name's live (or inactive) table; ok is false when
 	// there is none.
 	Table(name string, inactive bool) (t dmTarget, ok bool, err error)
-	// Remove removes name; deferred: once its last opener closes it,
-	// when it is open.
-	Remove(name string, deferred bool) error
+	// Remove removes name, suspended or not: errBusy while it is open.
+	Remove(name string) error
 	// Path is name's node, /dev/mapper/<name>.
 	Path(name string) string
 	// MakeNode makes name's node for device dev, unless one of dev is
@@ -113,7 +114,6 @@ const (
 	dmInactivePresentFlag  = 1 << 6
 	dmBufferFullFlag       = 1 << 8
 	dmQueryInactiveTableFl = 1 << 12
-	dmDeferredRemove       = 1 << 17
 )
 
 // dmIoctlNum is _IOWR(0xfd, nr, struct dm_ioctl).
@@ -247,11 +247,46 @@ func (m *ioctlMapper) Clear(name string) error {
 	return nil
 }
 
-func (m *ioctlMapper) Suspend(name string) error {
-	if _, err := m.call(dmDevSuspend, name, "", dmSuspendFlag, nil, 0); err != nil {
-		return fmt.Errorf("suspending %s: %w", name, err)
+func (m *ioctlMapper) Suspend(name string, timeout time.Duration) error {
+	// The kernel waits for the requests as long as no signal comes, and takes the
+	// suspend back if one does. SIGURG is the Go runtime's own, which it takes at
+	// any time.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	thread := unix.Gettid()
+	over := make(chan struct{})
+	var signals sync.WaitGroup
+	defer signals.Wait()
+	defer close(over)
+	signals.Go(func() {
+		select {
+		case <-over:
+			return
+		case <-time.After(timeout):
+		}
+		// Again, should it come before the ioctl waits.
+		for tick := time.NewTicker(100 * time.Millisecond); ; {
+			_ = unix.Tgkill(os.Getpid(), thread, unix.SIGURG)
+			select {
+			case <-over:
+				tick.Stop()
+				return
+			case <-tick.C:
+			}
+		}
+	})
+	deadline := time.Now().Add(timeout)
+	for {
+		_, err := m.call(dmDevSuspend, name, "", dmSuspendFlag, nil, 0)
+		switch {
+		case err == nil:
+			return nil
+		case !errors.Is(err, syscall.EINTR):
+			return fmt.Errorf("suspending %s: %w", name, err)
+		case time.Now().After(deadline):
+			return fmt.Errorf("suspending %s: %w within %v", name, errUndrained, timeout)
+		}
 	}
-	return nil
 }
 
 func (m *ioctlMapper) Resume(name string) error {
@@ -292,12 +327,8 @@ func (m *ioctlMapper) Table(name string, inactive bool) (dmTarget, bool, error) 
 	}, true, nil
 }
 
-func (m *ioctlMapper) Remove(name string, deferred bool) error {
-	var flags uint32
-	if deferred {
-		flags = dmDeferredRemove
-	}
-	_, err := m.call(dmDevRemove, name, "", flags, nil, 0)
+func (m *ioctlMapper) Remove(name string) error {
+	_, err := m.call(dmDevRemove, name, "", 0, nil, 0)
 	if errors.Is(err, syscall.ENXIO) {
 		return nil
 	}

@@ -14,7 +14,7 @@ func TestParseFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.endpoint != "unix:///run/ectobase/plugins/ceph-volume-plugin.sock" || c.node.StateDir != "/run/ectobase/ceph-volumeplugin" ||
+	if c.endpoint != "unix:///run/ectobase/plugins/ceph-volume-plugin.sock" || c.node.StateDir != "/var/lib/ectobase/ceph-volumeplugin" ||
 		c.node.DeviceGroup != "" || c.node.MapTimeout != 30*time.Second || c.level != slog.LevelInfo {
 		t.Fatalf("defaults %+v", c)
 	}
@@ -31,7 +31,7 @@ func TestParseFlags(t *testing.T) {
 }
 
 func TestParseFlagsRejects(t *testing.T) {
-	for _, args := range [][]string{{"--log-level=loud"}, {"--bogus"}, {"--map-timeout=soon"}, {"--endpoint=unix://relative.sock"}} {
+	for _, args := range [][]string{{"--cert-file=/tls.crt"}, {"--log-level=loud"}, {"--bogus"}, {"--map-timeout=soon"}, {"--endpoint=unix://relative.sock"}} {
 		if _, err := parseFlags(args); err == nil {
 			t.Errorf("parseFlags(%q) succeeded", args)
 		}

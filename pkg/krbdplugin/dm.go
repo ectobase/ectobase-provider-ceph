@@ -20,59 +20,55 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
-// A read-write migration target's staging (writer handoff, design §4.24).
+// Every staging a guest may write is a device-mapper device,
+// ectobase-<attachment>, with a linear table over the krbd mapping: the
+// hypervisor opens /dev/mapper/<it>. dm can wait until every request of the
+// device is answered, which krbd itself offers nobody (unstage.go), and it can
+// swap the mapping under an open device, which a live migration needs:
 //
-// Stage maps the image read-only: no exclusive lock, no watch, so the
-// source keeps its exclusive mapping and its authority. Over that
-// mapping it makes a device-mapper device, ectobase-<attachment>, with a
-// read-write linear table: the hypervisor opens /dev/mapper/<it> as it
-// receives the guest, which writes nothing while paused. The target's
-// cephx user has read-only caps until the backend's Promote (rbdruntime)
-// excludes the old writer and upgrades them. Stage holds the target's
-// key in the kernel's keyring (HoldKey) for the Promote.
+// Stage of a read-write migration target maps the image read-only: no
+// exclusive lock, no watch, so the source keeps both. The table over it is
+// read-write, as the hypervisor opens the device so when it receives the guest,
+// which writes nothing while it is paused. The target's cephx user has read-only
+// caps until the backend's Promote (rbdruntime). Stage holds the target's key in
+// the kernel's keyring (HoldKey) for the plugin's Promote.
 //
-// Promote maps the image read-write and exclusive with that key, which
+// Promote runs while the guest is paused, so it does no more than it must: it
+// maps the image read-write and exclusive with the held key, which
 // takes the exclusive lock (a lock held by anyone else, or caps not yet
-// upgraded, fails the map: the backend's Promote has not handed the
-// volume over, and the Promote answers Unavailable), then swaps the dm
-// device onto it: suspend (I/O queues), load the linear table over the
-// read-write mapping, resume; the hypervisor's file descriptor never
-// changes. It verifies the table and unmaps the read-only mapping. Every
+// upgraded, fails the map: the backend has not promoted the target, and the
+// Promote answers Unavailable), records that the guest may write from now on,
+// and by which client, and swaps the dm device onto the mapping: suspend (I/O
+// queues), load the linear table over it, resume; the hypervisor's file
+// descriptor never changes. The read-only mapping and the held key go after the
+// answer (settleLater). Every
 // step is checked against the kernel's state first, so a Promote again
 // after a crash anywhere finishes the swap; it never resumes the device
 // onto a table it did not verify to be the read-write mapping of this
 // attachment's image.
-//
-// Unstage retires the staging: an error table first (whatever still has
-// the dm device open gets errors, and the krbd devices are let go), then
-// every mapping is unmapped, then the device is removed (deferred while
-// open). The unmapped clients are the retirement's evidence (released).
 
-// targetState is a target staging's device-mapper state.
-type targetState struct {
+// dmState is a staging's dm device.
+type dmState struct {
 	// Name and UUID are the dm device's: dmName and dmUUID of the
 	// attachment.
 	Name string `json:"name"`
 	UUID string `json:"uuid"`
-	// ReadUser is the cephx user of the read-only mapping: a credential
-	// issued since is only held, for the Promote.
-	ReadUser string `json:"readUser,omitempty"`
 	// Sectors is the table's length.
 	Sectors uint64 `json:"sectors"`
-	// Promoted: the table is over the read-write mapping, and the
-	// read-only one is gone.
+	// Target: a read-write migration target's.
+	Target bool `json:"target,omitempty"`
+	// ReadUser is the cephx user of a target's read-only mapping: a credential
+	// issued since is only held, for the Promote.
+	ReadUser string `json:"readUser,omitempty"`
+	// Promoted: the table is over the read-write mapping.
 	Promoted bool `json:"promoted,omitempty"`
-	// Unmapped are the clients of the mappings Promote unmapped (the
-	// read-only one): part of the staging's retirement evidence.
-	Unmapped []string `json:"unmapped,omitempty"`
 }
 
 // dmName and dmUUID name attachment att's dm device.
 func dmName(att string) string { return "ectobase-" + att }
 func dmUUID(att string) string { return "ectobase-krbd-" + att }
 
-// isTarget reports whether req stages a read-write migration target: the
-// stagings with a writer handoff.
+// isTarget reports whether req stages a read-write migration target.
 func isTarget(req *volumepluginv1alpha1.StageRequest) bool {
 	return req.GetMode() == corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET && !req.GetReadOnly()
 }
@@ -107,7 +103,7 @@ func (n *Plugin) verifyMapping(id int, spec mapSpec) (mapping, error) {
 
 // verifyDM returns the dm device of t, checked by its name and UUID; Exists
 // is false when there is none.
-func (n *Plugin) verifyDM(t *targetState) (dmInfo, error) {
+func (n *Plugin) verifyDM(t *dmState) (dmInfo, error) {
 	info, err := n.dm.Info(t.Name)
 	if err != nil || !info.Exists {
 		return info, err
@@ -118,28 +114,26 @@ func (n *Plugin) verifyDM(t *targetState) (dmInfo, error) {
 	return info, nil
 }
 
-// targetResponse is a target staging's device: its dm node.
-func (n *Plugin) targetResponse(t *targetState) *volumepluginv1alpha1.StageResponse {
-	return &volumepluginv1alpha1.StageResponse{Device: &corev1alpha1.VolumeDevice{
-		Kind: &corev1alpha1.VolumeDevice_BlockPath{BlockPath: n.dm.Path(t.Name)},
-	}}
-}
-
 // stageTarget stages (or stages again) a read-write migration target: its
 // key held, its read-only mapping, its dm device over it. A new staging is
 // recorded pending first; a failure removes what it made and forgets the
 // staging (forget).
 func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Connection, stored *staging, bare *volumepluginv1alpha1.StageRequest, digest string, forget func() error) (*volumepluginv1alpha1.StageResponse, error) {
 	if stored != nil {
-		t := stored.target
-		if t == nil {
+		if !stored.isTarget() {
 			return nil, eristatus.Conflict("attachment %s is staged as a plain mapping, not as a migration target", att)
 		}
-		if t.Promoted {
-			if err := n.checkPromoted(stored); err != nil {
+		t := stored.dm
+		n.mu.Lock()
+		writable := n.records[att].Writable
+		n.mu.Unlock()
+		if t.Promoted || writable {
+			// A Promote that died after its record is finished here too.
+			if err := n.promoteTarget(ctx, stored); err != nil {
 				return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 			}
-			return n.targetResponse(t), nil
+			n.settleLater(att)
+			return blockPath(n.dm.Path(t.Name)), nil
 		}
 		if digest != stored.keySHA256 {
 			// A re-issued credential: the read-only mapping keeps the user
@@ -154,34 +148,28 @@ func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Conne
 				return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 			}
 		}
-		return n.targetResponse(t), nil
+		return blockPath(n.dm.Path(t.Name)), nil
 	}
 	// No staging: a dm device of the attachment, or a mapping of its user,
 	// is a lost state's, of an unknown key; it goes first.
-	t := &targetState{Name: dmName(att), UUID: dmUUID(att)}
-	if _, err := n.retire(att, &conn, t); err != nil {
+	t := &dmState{Name: dmName(att), UUID: dmUUID(att), Target: true}
+	if err := n.removeDevices(att, t); err != nil {
 		if ferr := forget(); ferr != nil {
 			n.log.Warn("saving the node state after a failed Stage", "attachment", att, "error", ferr)
 		}
 		return nil, targetErr(att, err)
 	}
-	s := &staging{req: bare, keySHA256: digest, pending: true, target: t}
-	if err := n.update(func() { n.stagings[att] = s }); err != nil {
+	s := &staging{req: bare, keySHA256: digest, pending: true, dm: t}
+	if err := n.update(func() { n.stagings[att] = s; n.recordOf(bare) }); err != nil {
 		_ = forget()
 		return nil, status.Errorf(codes.Internal, "staging %s: saving the node state: %v", att, err)
 	}
 	if err := n.ensureTarget(ctx, s, conn); err != nil {
-		if _, rerr := n.retire(att, &conn, t); rerr != nil {
-			n.log.Warn("removing a failed target staging; the staging stays pending", "attachment", att, "error", rerr)
-			return nil, targetErr(att, err)
-		}
-		if ferr := forget(); ferr != nil {
-			n.log.Warn("saving the node state after a failed Stage; the staging stays pending", "attachment", att, "error", ferr)
-		}
+		n.dropFailed(att, t, forget)
 		return nil, targetErr(att, err)
 	}
 	n.log.Info("staged a migration target read-only", "attachment", att, "volume", bare.GetVolumeId(), "epoch", bare.GetEpoch(), "device", n.dm.Path(t.Name))
-	return n.targetResponse(t), nil
+	return blockPath(n.dm.Path(t.Name)), nil
 }
 
 // ensureTarget makes what a target staging s needs and is missing: conn's
@@ -189,8 +177,8 @@ func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Conne
 // over it, its node. What exists is checked, never replaced: the read-only
 // mapping may be by an earlier user of the attachment.
 func (n *Plugin) ensureTarget(ctx context.Context, s *staging, conn rbdconn.Connection) error {
-	t := s.target
-	if err := n.k.HoldKey(n.heldKey(s.req.GetAttachmentId()), conn.Key); err != nil {
+	t, att := s.dm, s.req.GetAttachmentId()
+	if err := n.k.HoldKey(n.heldKey(att), conn.Key); err != nil {
 		return err
 	}
 	ms, err := n.k.Mappings()
@@ -217,46 +205,17 @@ func (n *Plugin) ensureTarget(ctx context.Context, s *staging, conn rbdconn.Conn
 		return err
 	}
 	want := linearOver(m.Dev, m.Size/512)
-	info, err := n.verifyDM(t)
-	if err != nil {
-		return err
-	}
-	if !info.Exists {
-		if info, err = n.dm.Create(t.Name, t.UUID); err != nil {
+	if s.pending || t.Sectors != want.Length || s.device != m.ID || t.ReadUser != ro.User {
+		if err := n.update(func() {
+			s.pending, s.device, t.Sectors, t.ReadUser = false, m.ID, want.Length, ro.User
+			rec := n.records[att]
+			rec.Flush, rec.Drained = "", false
+			rec.addClients([]mapping{m})
+		}); err != nil {
 			return err
 		}
 	}
-	live, ok, err := n.dm.Table(t.Name, false)
-	switch {
-	case err != nil:
-		return err
-	case ok && live != want:
-		return fmt.Errorf("%w: device-mapper device %s has table %q, not %q over the read-only mapping %s", errUnverified, t.Name, live, want, n.k.Device(m.ID))
-	case !ok:
-		if err := n.dm.Load(t.Name, want); err != nil {
-			return err
-		}
-		if err := n.dm.Resume(t.Name); err != nil {
-			return err
-		}
-	case info.Suspended:
-		if err := n.dm.Resume(t.Name); err != nil {
-			return err
-		}
-	}
-	if info, err = n.verifyDM(t); err != nil {
-		return err
-	}
-	if err := n.dm.MakeNode(t.Name, info.Dev); err != nil {
-		return err
-	}
-	if err := n.share(n.dm.Path(t.Name)); err != nil {
-		return err
-	}
-	if !s.pending && t.Sectors == want.Length && s.device == m.ID && t.ReadUser == ro.User {
-		return nil
-	}
-	return n.update(func() { s.pending, s.device, t.Sectors, t.ReadUser = false, m.ID, want.Length, ro.User })
+	return n.ensureDM(t, want)
 }
 
 // checkPromoted verifies a promoted target staging: its dm device's live
@@ -270,17 +229,46 @@ func (n *Plugin) checkPromoted(s *staging) error {
 	if err != nil {
 		return err
 	}
-	if _, err := n.verifyDM(s.target); err != nil {
-		return err
-	}
-	live, ok, err := n.dm.Table(s.target.Name, false)
+	return n.verifyLive(s.dm, linearOver(m.Dev, s.dm.Sectors))
+}
+
+// ensureDM makes the dm device d with the live linear table want, its node, and
+// shares it. A device with another live table is not touched: errUnverified.
+func (n *Plugin) ensureDM(d *dmState, want dmTarget) error {
+	info, err := n.verifyDM(d)
 	if err != nil {
 		return err
 	}
-	if want := linearOver(m.Dev, s.target.Sectors); !ok || live != want {
-		return fmt.Errorf("%w: %s's table is %q, not %q", errUnverified, s.target.Name, live, want)
+	if !info.Exists {
+		if info, err = n.dm.Create(d.Name, d.UUID); err != nil {
+			return err
+		}
 	}
-	return nil
+	live, ok, err := n.dm.Table(d.Name, false)
+	switch {
+	case err != nil:
+		return err
+	case ok && live != want:
+		return fmt.Errorf("%w: device-mapper device %s has table %q, not %q", errUnverified, d.Name, live, want)
+	case !ok:
+		if err := n.dm.Load(d.Name, want); err != nil {
+			return err
+		}
+		if err := n.dm.Resume(d.Name); err != nil {
+			return err
+		}
+	case info.Suspended:
+		if err := n.dm.Resume(d.Name); err != nil {
+			return err
+		}
+	}
+	if info, err = n.verifyDM(d); err != nil {
+		return err
+	}
+	if err := n.dm.MakeNode(d.Name, info.Dev); err != nil {
+		return err
+	}
+	return n.share(n.dm.Path(d.Name))
 }
 
 // spec is the mapping of target staging s, read-only or read-write, without
@@ -293,8 +281,8 @@ func (n *Plugin) spec(s *staging, readOnly bool) (mapSpec, error) {
 	spec := mapSpec{Conn: conn, User: conn.User, ReadOnly: readOnly}
 	if !readOnly {
 		spec.HeldKey = n.heldKey(s.req.GetAttachmentId())
-	} else if s.target.ReadUser != "" {
-		spec.User = s.target.ReadUser
+	} else if s.dm.ReadUser != "" {
+		spec.User = s.dm.ReadUser
 	}
 	return spec, nil
 }
@@ -303,7 +291,7 @@ func (n *Plugin) spec(s *staging, readOnly bool) (mapSpec, error) {
 // exclusive mapping (see the top of this file). The caller holds the
 // attachment's and the volume's locks.
 func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
-	t := s.target
+	t := s.dm
 	att := s.req.GetAttachmentId()
 	if t.Promoted {
 		return n.checkPromoted(s)
@@ -337,42 +325,74 @@ func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
 	if m.Size/512 < t.Sectors {
 		return fmt.Errorf("%w: the read-write mapping %s has %d sectors, fewer than the staging's %d", errUnverified, n.k.Device(m.ID), m.Size/512, t.Sectors)
 	}
+	// Before the device takes a write: that the guest may have written, and the
+	// tracker's promotion.
+	var perr error
+	if err := n.update(func() {
+		if perr = n.tracker.Promote(s.req.GetVolumeId(), s.req.GetEpoch()); perr == nil {
+			rec := n.records[att]
+			rec.Writable, rec.Flush, rec.Drained = true, "", false
+			rec.addClients([]mapping{m})
+		}
+	}); perr != nil {
+		return perr
+	} else if err != nil {
+		return err
+	}
+	if err := faults.Hit("krbdplugin.promote.recorded"); err != nil {
+		return err
+	}
 	if err := n.swap(s, m); err != nil {
 		return err
 	}
-	// The read-only mapping, which the dm device no longer uses.
-	ro, err := n.spec(s, true)
+	// Saved by settleLater: a Promote again finds the device as it is.
+	n.mu.Lock()
+	t.Promoted, s.device = true, m.ID
+	n.mu.Unlock()
+	n.log.Info("promoted the migration target: its device is over the exclusive read-write mapping", "attachment", att, "device", n.dm.Path(t.Name), "mapping", n.k.Device(m.ID))
+	return nil
+}
+
+// settleLater finishes the Promote of attachment att, the guest running already:
+// its read-only mapping and its held key go. What fails is left to the next
+// Stage or Promote, or to the Unstage.
+func (n *Plugin) settleLater(att string) {
+	n.background.Go(func() {
+		unlock, err := n.locks.lock(context.Background(), "attachment/"+att)
+		if err != nil {
+			return
+		}
+		defer unlock()
+		if err := n.settle(att); err != nil {
+			n.log.Warn("removing the read-only mapping of a promoted target", "attachment", att, "error", err)
+		}
+	})
+}
+
+func (n *Plugin) settle(att string) error {
+	n.mu.Lock()
+	s := n.stagings[att]
+	n.mu.Unlock()
+	if !s.isTarget() || !s.dm.Promoted {
+		return nil // Unstaged since.
+	}
+	ms, err := n.mappingsOf(att)
 	if err != nil {
 		return err
 	}
-	if ms, err = n.k.Mappings(); err != nil {
-		return err
-	}
-	for _, old := range ms {
-		if !old.matches(ro) {
+	for _, m := range ms {
+		if !m.ReadOnly {
 			continue
 		}
-		if _, err := n.verifyMapping(old.ID, ro); err != nil {
+		if err := n.k.Unmap(m.ID); err != nil {
 			return err
 		}
-		if err := n.k.Unmap(old.ID); err != nil {
-			return fmt.Errorf("unmapping the read-only mapping %s: %w", n.k.Device(old.ID), err)
-		}
-		if err := n.update(func() { t.Unmapped = append(t.Unmapped, old.ClientAddr) }); err != nil {
-			return err
-		}
+		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", true)
 	}
-	if err := faults.Hit("krbdplugin.promote.unmapped"); err != nil {
+	if err := n.k.DropKey(n.heldKey(att)); err != nil {
 		return err
 	}
-	if err := n.update(func() { t.Promoted, s.device = true, m.ID }); err != nil {
-		return err
-	}
-	if err := n.k.DropKey(rw.HeldKey); err != nil {
-		n.log.Warn("dropping the promoted target's held key", "attachment", att, "error", err)
-	}
-	n.log.Info("promoted the migration target: its device is over the exclusive read-write mapping", "attachment", att, "device", n.dm.Path(t.Name), "mapping", n.k.Device(m.ID))
-	return nil
+	return n.update(func() {})
 }
 
 // swap makes the live table of s's dm device the linear table over the
@@ -382,7 +402,7 @@ func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
 // inactive table is checked (and loaded) to be exactly the wanted one
 // before the resume.
 func (n *Plugin) swap(s *staging, rw mapping) error {
-	t := s.target
+	t := s.dm
 	want := linearOver(rw.Dev, t.Sectors)
 	info, err := n.verifyDM(t)
 	if err != nil {
@@ -417,7 +437,7 @@ func (n *Plugin) swap(s *staging, rw mapping) error {
 		return err
 	}
 	if !info.Suspended {
-		if err := n.dm.Suspend(t.Name); err != nil {
+		if err := n.dm.Suspend(t.Name, n.opts.drainTimeout); err != nil {
 			return err
 		}
 	}
@@ -481,15 +501,15 @@ func (n *Plugin) isStagedTable(s *staging, table dmTarget) error {
 		return err
 	}
 	for _, m := range ms {
-		if m.matches(ro) && linearOver(m.Dev, s.target.Sectors) == table {
+		if m.matches(ro) && linearOver(m.Dev, s.dm.Sectors) == table {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w: %s's live table %q is not over the attachment's read-only mapping", errUnverified, s.target.Name, table)
+	return fmt.Errorf("%w: %s's live table %q is not over the attachment's read-only mapping", errUnverified, s.dm.Name, table)
 }
 
 // verifyLive checks that t's dm device runs, not suspended, on table want.
-func (n *Plugin) verifyLive(t *targetState, want dmTarget) error {
+func (n *Plugin) verifyLive(t *dmState, want dmTarget) error {
 	info, err := n.verifyDM(t)
 	if err != nil {
 		return err
@@ -502,91 +522,6 @@ func (n *Plugin) verifyLive(t *targetState, want dmTarget) error {
 		return fmt.Errorf("%w: %s after the swap: suspended %v, table %q, want %q", errUnverified, t.Name, info.Suspended, live, want)
 	}
 	return nil
-}
-
-// retire removes the dm device t (when t is set and it exists) and every
-// mapping of attachment att's users of conn's image (any image, conn nil:
-// a lost state's), and drops its held
-// key: the dm device gets an error table first, so whatever has it open
-// gets errors and its mappings are let go; then the mappings are unmapped,
-// then the device removed, deferred while it is open. It returns the
-// client addresses of the mappings it unmapped: the evidence that those
-// clients write no more.
-func (n *Plugin) retire(att string, conn *rbdconn.Connection, t *targetState) ([]string, error) {
-	var info dmInfo
-	if t != nil {
-		var err error
-		if info, err = n.verifyDM(t); err != nil {
-			return nil, err
-		}
-	}
-	if info.Exists {
-		live, ok, err := n.dm.Table(t.Name, false)
-		if err != nil {
-			return nil, err
-		}
-		length := t.Sectors
-		if ok {
-			length = live.Length
-		}
-		switch {
-		case ok && live.Type == "error":
-			if info.Suspended {
-				if err := n.dm.Resume(t.Name); err != nil {
-					return nil, err
-				}
-			}
-		case length > 0:
-			if info.Inactive {
-				if err := n.dm.Clear(t.Name); err != nil {
-					return nil, err
-				}
-			}
-			if err := n.dm.Load(t.Name, errorTable(length)); err != nil {
-				return nil, err
-			}
-			if err := n.dm.Resume(t.Name); err != nil {
-				return nil, err
-			}
-		}
-		// A device with no table at all (a Stage cut short) holds no
-		// mapping: it is only removed.
-		if err := faults.Hit("krbdplugin.retire.errortable"); err != nil {
-			return nil, err
-		}
-	}
-	ms, err := n.k.Mappings()
-	if err != nil {
-		return nil, err
-	}
-	var unmapped []string
-	for _, m := range ms {
-		if !m.ofAttachment(att) {
-			continue
-		}
-		// The attachment's users are the attachment's alone: its mapping of
-		// another image is a lost state's, and goes too.
-		if conn != nil && (m.Pool != conn.Pool || m.Namespace != conn.Namespace || m.Image != conn.Image) {
-			n.log.Warn("unmapping a mapping of the attachment's user of another image", "attachment", att, "device", n.k.Device(m.ID), "maps", m.Pool+"/"+m.Namespace+"/"+m.Image)
-		}
-		if err := n.k.Unmap(m.ID); err != nil {
-			return unmapped, fmt.Errorf("unmapping %s: %w", n.k.Device(m.ID), err)
-		}
-		unmapped = append(unmapped, m.ClientAddr)
-		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", m.ReadOnly)
-	}
-	if info.Exists {
-		if err := n.dm.Remove(t.Name, true); err != nil {
-			return unmapped, err
-		}
-		if err := n.dm.RemoveNode(t.Name, info.Dev); err != nil {
-			return unmapped, err
-		}
-	}
-	if err := n.k.DropKey(n.heldKey(att)); err != nil {
-		return unmapped, err
-	}
-	return unmapped, nil
 }
 
 // targetErr is a target staging's error as a status: a mapping refused

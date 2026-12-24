@@ -6,7 +6,9 @@ package endtoend
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,6 +25,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -36,13 +39,12 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
-// The writer handoff of a live migration (design §4.24), on krbd: the
-// reduced qualification run (plan B CW.4, reduced). Each host is a
+// The handover of a live migration, on krbd. Each host is a
 // VolumePlugin of its own state directory on the VM's kernel, its
 // mappings its own kernel clients (noshare): what the provider fences and
 // hands over are client instances, as across hosts. The guest is a
 // writer of numbered blocks through the staged device, paused across the
-// handoff as a migrating guest is.
+// handover as a migrating guest is.
 
 const (
 	active = corev1alpha1.GrantMode_GRANT_MODE_ACTIVE
@@ -55,10 +57,14 @@ const (
 	maxBlocks = poison/blockSize - 2
 )
 
+// cell is the CA of the hosts' plugins, which the providers trust.
+var cell *eritest.Cell
+
 // host is one host's VolumePlugin, with its own state directory.
 type host struct {
 	name string
 	dir  string
+	opts krbdplugin.Options
 	p    *krbdplugin.Plugin
 	vn   volumepluginv1alpha1.VolumePluginClient
 }
@@ -70,16 +76,25 @@ func newHost(t *testing.T, name string) *host {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	h := &host{name: name, dir: dir}
+	h := &host{name: name, dir: dir, opts: krbdplugin.Options{StateDir: dir, Log: slog.New(slog.NewTextHandler(t.Output(), nil))}}
+	h.opts.CertFile, h.opts.KeyFile = cellCA(t).IssuePlugin(t, name, dir)
 	h.restart(t)
 	return h
+}
+
+func cellCA(t *testing.T) *eritest.Cell {
+	t.Helper()
+	if cell == nil {
+		cell = eritest.NewCell(t)
+	}
+	return cell
 }
 
 // restart is the host's agent dying and starting again, on its state
 // directory: what it made in the kernel stays.
 func (h *host) restart(t *testing.T) {
 	t.Helper()
-	p, err := krbdplugin.New(krbdplugin.Options{StateDir: h.dir, Log: slog.New(slog.DiscardHandler)})
+	p, err := krbdplugin.New(h.opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +112,10 @@ type provider struct {
 func newProvider(t *testing.T) *provider {
 	t.Helper()
 	c := cephtest.Shared(t)
+	roots := cellCA(t).Roots
 	p := &provider{cfg: rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(),
+		CellCA:              func(string) (*x509.CertPool, error) { return roots, nil },
+		AttachmentKeyType:   os.Getenv(keyTypeEnv),
 		PlainHTTPRegistries: []string{registry.Host}, Log: slog.New(slog.DiscardHandler)}}
 	p.restart(t)
 	return p
@@ -139,6 +157,8 @@ type attachment struct {
 	h     *host
 	path  string
 	disk  *blockio.Device
+	// said is what the host said once it let go.
+	said []*corev1alpha1.SignedStatement
 }
 
 // attach publishes and stages vol at epoch in mode on h, and opens its
@@ -146,9 +166,7 @@ type attachment struct {
 func (p *provider) attach(t *testing.T, h *host, vol string, epoch int64, mode corev1alpha1.GrantMode) *attachment {
 	t.Helper()
 	a := &attachment{id: id("att"), vol: vol, epoch: epoch, h: h}
-	t.Cleanup(func() {
-		_, _ = p.vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch})
-	})
+	t.Cleanup(func() { _ = p.unpublish(context.Background(), a) })
 	pub, err := eritest.PublishBound(t.Context(), p.vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode}, h.name, eritest.HostAddr(t, cephtest.Shared(t).MonHost))
 	if err != nil {
 		t.Fatalf("Publish and AuthorizeHost at epoch %d: %v", epoch, err)
@@ -210,6 +228,22 @@ func (a *attachment) verify(t *testing.T) []string {
 	return rbds
 }
 
+// letGo has a's host let go of it, and keeps the host's statement.
+func (a *attachment) letGo(ctx context.Context) error {
+	resp, err := a.h.vn.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: a.id, VolumeId: a.vol, Epoch: a.epoch,
+		Host: eritest.Bind(&volumeruntimev1alpha1.PublishRequest{}, a.h.name, "").GetHost(), BindingRevision: 1})
+	if err == nil {
+		a.said = []*corev1alpha1.SignedStatement{resp.GetStatement()}
+	}
+	return err
+}
+
+// unpublish releases a on its host's word.
+func (p *provider) unpublish(ctx context.Context, a *attachment) error {
+	_, err := p.vr.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: a.id, VolumeId: a.vol, Epoch: a.epoch, Statements: a.said})
+	return err
+}
+
 // unstage closes the device and unstages the attachment, once.
 func (a *attachment) unstage(t *testing.T) {
 	t.Helper()
@@ -218,7 +252,7 @@ func (a *attachment) unstage(t *testing.T) {
 	}
 	_ = a.disk.Close()
 	a.disk = nil
-	if _, err := a.h.vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: a.id, VolumeId: a.vol, Epoch: a.epoch}); err != nil {
+	if err := a.letGo(context.Background()); err != nil {
 		t.Errorf("Unstage on %s: %v", a.h.name, err)
 	}
 }
@@ -357,8 +391,8 @@ func clientOf(t *testing.T, n string) string {
 	return "client." + strings.TrimPrefix(strings.TrimSpace(string(b)), "client")
 }
 
-// unrelated is a volume another workload of the hosts writes: a handoff
-// must not touch it (per-instance blocklisting, design A26).
+// unrelated is a volume another workload of the hosts writes: a handover
+// must not touch it.
 type unrelated struct {
 	a *attachment
 	n int64
@@ -372,34 +406,32 @@ func (u *unrelated) write(t *testing.T, when string) {
 	u.n++
 }
 
-// handoff is one hop's knobs.
-type handoff struct {
-	// crashProvider and crashPlugin name a fault point (faults) at which
-	// the provider's, or the target agent's, Promote dies; it is then
-	// restarted and promotes again.
-	crashProvider, crashPlugin string
+// handover is one hop's knobs.
+type handover struct {
+	// crash names a fault point (faults) at which the provider or a plugin dies;
+	// it is then restarted and does the step again.
+	crash string
 	// queued: a write into the target's device while its dm device is
-	// suspended (crashPlugin "suspended" or later), which must land on
-	// the read-write mapping once resumed.
+	// suspended (crash "krbdplugin.promote.suspended" or later), which must land
+	// on the read-write mapping once resumed.
 	queued bool
 }
 
-// migrate moves the guest of vol from src to a new target at epoch on h:
-// the target staged (read-only, no lock, no write) while the guest writes
-// on, the guest paused, the handoff (the provider's Promote, then the
-// target's), the guest resumed on the target, the source's late write
-// refused and never landing, the source retired with its evidence, and
-// the source's fence released on it.
-func (p *provider) migrate(t *testing.T, g *guest, src *attachment, h *host, epoch int64, o handoff) *attachment {
+// migrate moves the guest of vol from src to a new target at epoch on h, as
+// core does: the target staged (read-only, no lock, no write) while the guest
+// writes on, the guest paused, the source let go by its host, the provider told
+// so with the host's statement, the target promoted by the provider and then on
+// its host, the guest resumed there. It takes no blocklist entry.
+func (p *provider) migrate(t *testing.T, g *guest, src *attachment, h *host, epoch int64, o handover) *attachment {
 	t.Helper()
 	vol := src.vol
-	owners := lockOwners(t, vol)
+	owners, blocked := lockOwners(t, vol), blocklisted(t)
 	dst := p.attach(t, h, vol, epoch, target)
 	rbds := dst.verify(t)
 	if len(rbds) != 1 || !strings.Contains(readSys(t, rbds[0], "config_info"), ",ro ") {
 		t.Fatalf("the staged target is over %v, want one read-only mapping", rbds)
 	}
-	// Staged: no lock taken, no write possible (§4.24 tests 1, 2, 3).
+	// Staged: no lock taken, no write possible.
 	if err := tryWrite(dst.disk, block(0), poison); err == nil {
 		t.Fatal("the staged target writes")
 	}
@@ -416,8 +448,15 @@ func (p *provider) migrate(t *testing.T, g *guest, src *attachment, h *host, epo
 		_, err := h.vn.Promote(t.Context(), &volumepluginv1alpha1.PromoteRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: epoch})
 		return err
 	}
-	// The target's Promote before the provider's: its user may not write
-	// and the source holds the lock, so it maps nothing and changes nothing.
+	promoteBackend := func() error {
+		_, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, epoch, h.name))
+		return err
+	}
+	// Beside the source neither promotes, and nothing changes: the target's user
+	// may not write, and the source holds the lock.
+	if err := promoteBackend(); eristatus.Reason(err) != eristatus.ReasonReleaseRequired {
+		t.Fatalf("the provider's Promote beside the source: %v, want RELEASE_REQUIRED", err)
+	}
 	if err := promoteNode(); status.Code(err) != codes.Unavailable {
 		t.Fatalf("%s's Promote before the provider's: %v, want Unavailable", h.name, err)
 	}
@@ -428,44 +467,44 @@ func (p *provider) migrate(t *testing.T, g *guest, src *attachment, h *host, epo
 		t.Fatalf("the refused Promote moved the lock: %v, was %v", got, owners)
 	}
 
-	start := time.Now()
-	promoteBackend := func() error {
-		_, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, epoch, h.name))
-		return err
-	}
-	if o.crashProvider != "" {
-		reset := faults.Set("rbdruntime.handoff."+o.crashProvider, func() error { return errors.New("the provider died") })
-		if err := promoteBackend(); err == nil {
-			t.Fatal("the provider's Promote passed its fault")
+	// step runs f twice, the second time for a lost answer, and before that once
+	// with a crash at point, if it is one of prefix's, after which again runs.
+	step := func(what, prefix, point string, again func(), f func() error) {
+		t.Helper()
+		if name, ok := strings.CutPrefix(point, prefix); ok {
+			reset := faults.Set(point, func() error { return errors.New("it died") })
+			err := f()
+			reset()
+			if err == nil {
+				t.Fatalf("%s passed its fault %s", what, name)
+			}
+			again()
 		}
-		reset()
-		p.restart(t)
-	}
-	for i := range 2 { // the second: a lost answer, repeated
-		if err := promoteBackend(); err != nil {
-			t.Fatalf("the provider's Promote (%d): %v", i, err)
+		for i := range 2 {
+			if err := f(); err != nil {
+				t.Fatalf("%s (%d): %v", what, i, err)
+			}
 		}
 	}
+	if err := src.disk.Close(); err != nil {
+		t.Fatal(err)
+	}
+	src.disk = nil
+	step("the source's Unstage", "krbdplugin.unstage.", o.crash, func() { src.h.restart(t) }, func() error { return src.letGo(t.Context()) })
+	if _, err := os.Stat(src.path); !os.IsNotExist(err) {
+		t.Fatalf("the source's device %s stays: %v", src.path, err)
+	}
+	step("the source's Unpublish", "rbdruntime.release.", o.crash, func() { p.restart(t) }, func() error { return p.unpublish(t.Context(), src) })
+	step("the provider's Promote", "rbdruntime.promote.", o.crash, func() { p.restart(t) }, promoteBackend)
 	var queued chan error
-	if o.crashPlugin != "" {
-		reset := faults.Set("krbdplugin.promote."+o.crashPlugin, func() error { return errors.New("the agent died") })
-		if err := promoteNode(); err == nil {
-			t.Fatal("the agent's Promote passed its fault")
-		}
-		reset()
+	step(h.name+"'s Promote", "krbdplugin.promote.", o.crash, func() {
 		if o.queued {
 			queued = make(chan error, 1)
 			go func() { queued <- tryWrite(dst.disk, block(-1), poison-blockSize) }()
 			time.Sleep(500 * time.Millisecond)
 		}
 		h.restart(t)
-	}
-	for i := range 2 {
-		if err := promoteNode(); err != nil {
-			t.Fatalf("%s's Promote (%d): %v", h.name, i, err)
-		}
-	}
-	t.Logf("handoff to %s at epoch %d took %v", h.name, epoch, time.Since(start))
+	}, promoteNode)
 	if queued != nil {
 		if err := <-queued; err != nil {
 			t.Fatalf("the write queued in the suspended device: %v", err)
@@ -474,36 +513,60 @@ func (p *provider) migrate(t *testing.T, g *guest, src *attachment, h *host, epo
 			t.Fatal("the write queued in the suspended device did not land")
 		}
 	}
+	g.resume(dst.disk)
+	h.settled(t, dst)
 	rbds = dst.verify(t)
 	if len(rbds) != 1 || strings.Contains(readSys(t, rbds[0], "config_info"), ",ro ") || !strings.Contains(readSys(t, rbds[0], "config_info"), ",exclusive") {
 		t.Fatalf("the promoted target is over %v, want one exclusive read-write mapping", rbds)
 	}
 	if got := lockOwners(t, vol); len(got) != 1 || got[0] != clientOf(t, rbds[0]) {
-		t.Fatalf("the lock after the handoff: %v, want the target's %s", got, clientOf(t, rbds[0]))
+		t.Fatalf("the lock after the handover: %v, want the target's %s", got, clientOf(t, rbds[0]))
 	}
-
-	// The source's delayed write: refused, and never on the image.
-	if err := tryWrite(src.disk, block(-2), poison); err == nil {
-		t.Fatal("the source writes after the handoff")
-	}
-	g.resume(dst.disk)
-	time.Sleep(300 * time.Millisecond)
-
-	// The source retires: its hypervisor gone, its Unstage unmaps, and
-	// reports the evidence; an operator releases its fence on it.
-	src.unstage(t)
-	ev, ok := src.h.p.Retired(src.id)
-	if !ok || len(ev.Unmapped) == 0 {
-		t.Fatalf("no retirement evidence of the source on %s: %+v", src.h.name, ev)
-	}
-	if _, err := p.vr.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: src.id, VolumeId: vol, Epoch: src.epoch}); err != nil {
-		t.Fatal(err)
-	}
-	p.release(t, src, ev)
-	if bytes.Equal(readImage(t, vol, poison, blockSize), block(-2)) {
-		t.Fatal("the source's late write landed")
+	if now := blocklisted(t); !slices.Equal(now, blocked) {
+		t.Fatalf("the handover changed the blocklist: %v, was %v", now, blocked)
 	}
 	return dst
+}
+
+// settled waits until h unmapped the read-only mapping of the promoted a.
+func (h *host) settled(t *testing.T, a *attachment) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		n := 0
+		infos, _ := filepath.Glob("/sys/bus/rbd/devices/*/config_info")
+		for _, f := range infos {
+			if b, _ := os.ReadFile(f); strings.Contains(string(b), "name="+rbdconn.User(a.id, 1)+",") {
+				n++
+			}
+		}
+		if n == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d mappings of the promoted %s stay", n, a.id)
+		}
+	}
+}
+
+// blocklisted returns the entries of the OSD blocklist, sorted.
+func blocklisted(t *testing.T) []string {
+	t.Helper()
+	out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"osd blocklist ls","format":"json"}`))
+	if err != nil {
+		t.Fatalf("osd blocklist ls: %v (%s)", err, info)
+	}
+	var entries []struct {
+		Addr string `json:"addr"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(out)).Decode(&entries); err != nil {
+		t.Fatal(err)
+	}
+	var addrs []string
+	for _, e := range entries {
+		addrs = append(addrs, e.Addr)
+	}
+	slices.Sort(addrs)
+	return addrs
 }
 
 func readSys(t *testing.T, n, f string) string {
@@ -515,44 +578,14 @@ func readSys(t *testing.T, n, f string) string {
 	return strings.TrimSpace(string(b))
 }
 
-// release releases the fence obligations of attachment a, which its
-// retirement ev evidences: every entry is a client it unmapped.
-func (p *provider) release(t *testing.T, a *attachment, ev krbdplugin.Retirement) {
-	t.Helper()
-	obs, seq, err := p.rt.FenceObligations(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids []string
-	for _, o := range obs {
-		if o.Holder != "attachment/"+a.id {
-			continue
-		}
-		addr, ok := strings.CutPrefix(o.Entry, "addr ")
-		if !ok || !slices.Contains(ev.Unmapped, addr) {
-			t.Fatalf("obligation %s (%s) is not of a client the retirement unmapped (%v)", o.ID, o.Entry, ev.Unmapped)
-		}
-		ids = append(ids, o.ID)
-	}
-	if len(ids) == 0 {
-		t.Fatalf("no fence obligation cuts attachment %s off", a.id)
-	}
-	if _, err := p.rt.ReleaseFence(t.Context(), rbdruntime.FenceRelease{Obligations: ids, AsOf: seq, Evidence: rbdruntime.EvidenceUnmapped,
-		Note: fmt.Sprintf("the test: %s unmapped %v at %s", a.h.name, ev.Unmapped, ev.At.Format(time.RFC3339))}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestHandoffABCA: a guest writing on, moved A→B→C→A, each hop a writer
-// handoff (§4.24 tests 1–5, 14, 17, 18): the target staged without
-// writer authority; the source excluded at the handoff, its late write
-// refused; a lost answer repeated at each hop; at B→C the provider dies
-// in the middle of the handoff, and C's agent with its dm device
-// suspended and the new table loaded, a guest write queued in it; at the
-// end every block the guest wrote is on the image, no stale write is,
-// and no fence entry, mapping, dm device or held key is left over.
+// TestHandoverRing: a guest writing on, moved A→B→C→A twice: the target staged
+// without writer authority, every answer repeated as if it was lost, and at each
+// hop but the first a process dying at another step, once with C's dm device
+// suspended and the new table loaded, a guest write queued in it. At the
+// end every block the guest wrote is on the image,
+// and no blocklist entry, mapping, dm device or held key is left over.
 // Volumes of other workloads on the same hosts keep writing throughout.
-func TestHandoffABCA(t *testing.T) {
+func TestHandoverRing(t *testing.T) {
 	p := newProvider(t)
 	hosts := map[string]*host{}
 	for _, n := range []string{"A", "B", "C"} {
@@ -576,17 +609,20 @@ func TestHandoffABCA(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	for i, hop := range []struct {
 		to string
-		o  handoff
+		o  handover
 	}{
-		{"B", handoff{}},
-		{"C", handoff{crashProvider: "revoked", crashPlugin: "loaded", queued: true}},
-		{"A", handoff{crashPlugin: "mapped"}},
+		{"B", handover{}},
+		{"C", handover{crash: "krbdplugin.promote.loaded", queued: true}},
+		{"A", handover{crash: "krbdplugin.promote.mapped"}},
+		{"B", handover{crash: "krbdplugin.unstage.removed"}},
+		{"C", handover{crash: "rbdruntime.release.recorded"}},
+		{"A", handover{crash: "rbdruntime.promote.recorded"}},
 	} {
 		cur = p.migrate(t, g, cur, hosts[hop.to], int64(i+2), hop.o)
-		writeOthers("after the handoff to " + hop.to)
+		writeOthers("after the handover to " + hop.to)
 	}
 	n := g.pause(t)
-	t.Logf("the guest wrote %d blocks across A→B→C→A", n)
+	t.Logf("the guest wrote %d blocks", n)
 	got := readImage(t, vol, 0, int(n)*blockSize)
 	for b := range n {
 		if !bytes.Equal(got[b*blockSize:(b+1)*blockSize], block(b)) {
@@ -619,11 +655,11 @@ func TestHandoffABCA(t *testing.T) {
 	}
 }
 
-// TestHandoffAbortBeforeTheTransfer: a migration aborted before the
-// handoff (the target unstaged and unpublished, §4.24 test 7) revokes the
+// TestHandoverAborted: a migration aborted before the
+// handover (the target unstaged and unpublished) revokes the
 // target only: the source writes on, keeps its lock, is fenced by no
 // entry, and is published again.
-func TestHandoffAbortBeforeTheTransfer(t *testing.T) {
+func TestHandoverAborted(t *testing.T) {
 	p := newProvider(t)
 	a, b := newHost(t, "host-A"), newHost(t, "host-B")
 	vol := p.volume(t, 64<<20)
@@ -634,7 +670,7 @@ func TestHandoffAbortBeforeTheTransfer(t *testing.T) {
 	dst := p.attach(t, b, vol, 2, target)
 	time.Sleep(300 * time.Millisecond)
 	dst.unstage(t)
-	if _, err := p.vr.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: 2}); err != nil {
+	if err := p.unpublish(t.Context(), dst); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -681,11 +717,11 @@ func liveCephKeys(t *testing.T) []string {
 	return out
 }
 
-// TestHandoffDestinationDiesAfterPromotion: the target dies after its
-// storage handoff (§4.24 test 8). Recovery fences the target's epoch and
+// TestHandoverDestinationDies: the target dies after its
+// Promote. Recovery fences the target's epoch and
 // the volume goes to a new holder elsewhere, never back to the source:
 // the source's client stays cut off and its attachment stale.
-func TestHandoffDestinationDiesAfterPromotion(t *testing.T) {
+func TestHandoverDestinationDies(t *testing.T) {
 	p := newProvider(t)
 	a, b, c := newHost(t, "host-A"), newHost(t, "host-B"), newHost(t, "host-C")
 	vol := p.volume(t, 64<<20)
@@ -694,6 +730,10 @@ func TestHandoffDestinationDiesAfterPromotion(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := p.attach(t, b, vol, 2, target)
+	src.unstage(t)
+	if err := p.unpublish(t.Context(), src); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, 2, dst.h.name)); err != nil {
 		t.Fatal(err)
 	}
@@ -720,13 +760,10 @@ func TestHandoffDestinationDiesAfterPromotion(t *testing.T) {
 			t.Fatalf("block %d after the recovery", n)
 		}
 	}
-	if err := tryWrite(src.disk, block(-4), poison); err == nil {
-		t.Fatal("the source writes again")
-	}
 	if _, err := p.vr.Publish(t.Context(), &volumeruntimev1alpha1.PublishRequest{AttachmentId: src.id, VolumeId: vol, Epoch: 1, Mode: active}); status.Code(err) == codes.OK {
 		t.Fatal("the source was published again")
 	}
-	if bytes.Equal(readImage(t, vol, poison, blockSize), block(-4)) || bytes.Equal(readImage(t, vol, poison, blockSize), block(-3)) {
+	if bytes.Equal(readImage(t, vol, poison, blockSize), block(-3)) {
 		t.Fatal("a stale write landed")
 	}
 }

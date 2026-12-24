@@ -1,0 +1,434 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdplugin
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
+	"github.com/ectobase/ectobase/eri/statement"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+// How the host lets go of an attachment. Ceph is told nothing by an unmap that
+// it could rely on, so the plugin says it, signed: a statement releases the
+// attachment without a blocklist entry (rbdruntime, statement.go).
+//
+// Unstage of a device that a guest may have written, in this order:
+//  1. nobody has the device open. Else Unavailable, and nothing has changed;
+//  2. Ceph still answers this client: one read of the mapping (kernel.Probe);
+//  3. on record: the attachment ended, and its flush started;
+//  4. the flush: the kernel writes back what it cached of the device. krbd has
+//     no write cache of its own, and a VMM that opens the device O_DIRECT leaves
+//     nothing in the kernel's;
+//  5. dm suspends the device, and waits for the answer to every request under
+//     way: that is what makes the statement settled;
+//  6. on record: how it went. From here on the outcome is final;
+//  7. the device is removed, and the mapping unmapped: Ceph's exclusive lock is
+//     given back, and the kernel client is gone;
+//  8. the statement is signed, with the certificate as it is now.
+//
+// What stands in the way decides the outcome:
+//   - Ceph does not answer (2, 5): the device stays, and the call is Unavailable,
+//     until it does. A plugin killed meanwhile goes on after its restart;
+//   - Ceph refuses the client (2): it was cut off, by a Fence say. UNSURE;
+//   - the flush fails (4): the kernel drops what it could not write, so no later
+//     flush brings it back. UNSURE for good, as with a write cache;
+//   - the plugin dies between 3 and 6: UNSURE too, as the kernel reports a failed
+//     write once, and that may have been to the dead plugin;
+//   - the host goes down before 6: UNSURE, and not settled.
+//
+// A device no guest could write, a read-only one or a target's before its
+// Promote, has only 1, 7 and 8, and is FLUSHED in any case.
+
+// errRefused: Ceph answered the client's request with an error: it cut the
+// client off.
+var errRefused = errors.New("krbdplugin: Ceph refuses the client")
+
+// errUndrained: requests of the device stay without an answer.
+var errUndrained = errors.New("krbdplugin: requests of the device are not answered")
+
+// probeGrace is how long the read of step 2 may take before the attachment's end
+// is recorded without it.
+const probeGrace = 100 * time.Millisecond
+
+// Unstage lets go of an attachment for good, and says how it ended. It succeeds
+// for unknown attachments; a device of one that the plugin has no record of, a
+// lost state's, goes too.
+func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageRequest) (*volumepluginv1alpha1.UnstageResponse, error) {
+	att := req.GetAttachmentId()
+	if !rbdconn.ValidID(att) {
+		return nil, status.Errorf(codes.InvalidArgument, "attachment_id %q is not a valid id", att)
+	}
+	unlock, err := n.locks.lock(ctx, "attachment/"+att)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	n.mu.Lock()
+	rec := n.records[att]
+	n.mu.Unlock()
+	vol := req.GetVolumeId()
+	if rec != nil {
+		vol = rec.VolumeID
+	}
+	if vol != "" {
+		unlock, err := n.locks.lock(ctx, "volume/"+vol)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+	}
+	switch rec, err = n.letGo(att, vol, req.GetEpoch()); {
+	case errors.Is(err, errBusy):
+		return nil, status.Errorf(codes.Unavailable, "unstaging %s: its device is still open: %v", att, err)
+	case errors.Is(err, errUnverified):
+		return nil, status.Errorf(codes.FailedPrecondition, "unstaging %s: %v", att, err)
+	case err != nil:
+		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
+	}
+	signed, err := n.sign(req, vol, rec)
+	if err != nil {
+		return nil, status.Errorf(codes.Unavailable, "unstaging %s: its device is gone, but the release statement is not signed: %v", att, err)
+	}
+	return &volumepluginv1alpha1.UnstageResponse{Statement: signed}, nil
+}
+
+// letGo ends attachment att of volume vol on this host, and returns its record:
+// nil if it never was here. The caller holds the attachment's and the volume's
+// locks.
+func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
+	n.mu.Lock()
+	rec, s := n.records[att], n.stagings[att]
+	n.mu.Unlock()
+	d := &dmState{Name: dmName(att), UUID: dmUUID(att)}
+	if s != nil && s.dm != nil {
+		d = s.dm
+	}
+	info, err := n.verifyDM(d)
+	if err != nil {
+		return nil, err
+	}
+	ms, err := n.mappingsOf(att)
+	if err != nil {
+		return nil, err
+	}
+	here, writer := info.Exists || len(ms) > 0, slices.ContainsFunc(ms, func(m mapping) bool { return !m.ReadOnly })
+	if rec == nil {
+		if !here {
+			if vol == "" {
+				return nil, nil
+			}
+			return nil, n.update(func() { n.tracker.Tombstone(vol, att) })
+		}
+		// The state was lost: whether a flush failed before, nobody knows.
+		n.log.Warn("a device of an attachment without a record", "attachment", att, "volume", vol)
+		rec = &record{VolumeID: vol, Epoch: epoch, Writable: writer, Unsure: true}
+	}
+	ended := func(change func()) error {
+		return n.update(func() {
+			if vol != "" {
+				n.tracker.Tombstone(vol, att)
+			}
+			n.records[att], rec.Ended = rec, true
+			rec.addClients(ms)
+			change()
+		})
+	}
+	switch {
+	case rec.Writable && !rec.Drained && !writer:
+		// Unmapped by hand, by force maybe.
+		n.log.Warn("the mapping of an attachment is gone, and the plugin did not remove it", "attachment", att, "volume", vol)
+		if err := ended(func() { rec.Unsure, rec.Unsettled, rec.Drained = true, true, true }); err != nil {
+			return nil, err
+		}
+	case rec.Writable && !rec.Drained && info.Exists:
+		if err := n.drain(att, d, rec, ms, true, ended); err != nil {
+			return nil, err
+		}
+	case !rec.Ended || !rec.Drained:
+		// Nothing to flush: it is read-only, a target before its Promote, a mapping
+		// whose Stage never answered, or drained already.
+		if err := n.waitClosed(d.Name); err != nil {
+			return nil, err
+		}
+		if err := ended(func() { rec.Drained = true }); err != nil {
+			return nil, err
+		}
+	}
+	if err := n.removeDevices(att, d); err != nil {
+		return nil, err
+	}
+	// Not saved now: a plugin that starts with the staging still in its state
+	// finds the record final, and no device.
+	n.mu.Lock()
+	delete(n.stagings, att)
+	n.mu.Unlock()
+	if here {
+		n.log.Info("let go of the attachment", "attachment", att, "volume", vol, "clients", rec.Clients, "unsure", rec.Unsure, "unsettled", rec.Unsettled)
+	}
+	return rec, nil
+}
+
+// drain flushes the dm device d of a staging that a guest may have written, and
+// waits until every request of it is answered (steps 1 to 6 above). save saves
+// the record with a change. ending: the attachment ends; else its device is only
+// made anew.
+func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending bool, save func(change func()) error) error {
+	if err := n.waitClosed(d.Name); err != nil {
+		return err
+	}
+	refused := false
+	if ending {
+		err := n.probe(att, ms, func() error { return save(func() {}) })
+		if refused = errors.Is(err, errRefused); err != nil && !refused {
+			return errors.Join(err, save(func() {}))
+		}
+	}
+	// A call before this one got no further than the suspend.
+	info, err := n.verifyDM(d)
+	if err != nil {
+		return err
+	}
+	if info.Suspended {
+		if err := n.dm.Resume(d.Name); err != nil {
+			return err
+		}
+	}
+	if err := save(func() { rec.Flush, rec.Unsure = flushStarted, rec.Unsure || refused }); err != nil {
+		return err
+	}
+	if err := faults.Hit("krbdplugin.unstage.started"); err != nil {
+		return err
+	}
+	failed := n.k.Flush(n.dm.Path(d.Name))
+	if failed != nil {
+		n.log.Error("flushing the device: writes the guest was told are done may be missing", "device", d.Name, "error", failed)
+	}
+	flushed := func() { rec.Flush, rec.Unsure = flushDone, rec.Unsure || failed != nil }
+	undrained := n.dm.Suspend(d.Name, n.opts.drainTimeout)
+	if undrained != nil && (!refused || !errors.Is(undrained, errUndrained)) {
+		return errors.Join(undrained, save(flushed))
+	}
+	if err := faults.Hit("krbdplugin.unstage.suspended"); err != nil {
+		return err
+	}
+	return save(func() {
+		flushed()
+		rec.Drained, rec.Unsettled = true, rec.Unsettled || undrained != nil
+	})
+}
+
+// probe asks Ceph for a block of the read-write mapping in ms of attachment att:
+// errRefused if it does not serve the client any more. slow is called once if
+// that takes long.
+func (n *Plugin) probe(att string, ms []mapping, slow func() error) error {
+	i := slices.IndexFunc(ms, func(m mapping) bool { return !m.ReadOnly })
+	if i < 0 {
+		return fmt.Errorf("%w: it has no read-write mapping", errUnverified)
+	}
+	// The kernel does not take a read back. One that an earlier call gave up is
+	// waited for, instead of a second one.
+	n.mu.Lock()
+	answer := n.probes[att]
+	if answer == nil {
+		answer = make(chan error, 1)
+		n.probes[att] = answer
+		go func() { answer <- n.k.Probe(ms[i].ID) }()
+	}
+	n.mu.Unlock()
+	answered := func(err error) error {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		delete(n.probes, att)
+		return err
+	}
+	select {
+	case err := <-answer:
+		return answered(err)
+	case <-time.After(probeGrace):
+	}
+	if err := slow(); err != nil {
+		return err
+	}
+	select {
+	case err := <-answer:
+		return answered(err)
+	case <-time.After(n.opts.drainTimeout):
+		return fmt.Errorf("the device is not read within %v: does the cluster answer?", n.opts.drainTimeout)
+	}
+}
+
+// waitClosed waits until nobody has dm device name open. udev looks at a new
+// device for a moment, so it waits for busyGrace before it is errBusy.
+func (n *Plugin) waitClosed(name string) error {
+	for deadline := time.Now().Add(n.opts.busyGrace); ; time.Sleep(10 * time.Millisecond) {
+		info, err := n.dm.Info(name)
+		if err != nil {
+			return err
+		}
+		if info.OpenCount == 0 {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errBusy
+		}
+	}
+}
+
+// removeDevices removes the dm device d, every mapping of attachment att's users
+// and its held key; errBusy while one is open. The clients are on record before
+// they are gone.
+func (n *Plugin) removeDevices(att string, d *dmState) error {
+	info, err := n.verifyDM(d)
+	if err != nil {
+		return err
+	}
+	if info.Exists {
+		if err := n.waitClosed(d.Name); err != nil {
+			return err
+		}
+		if err := n.dm.Remove(d.Name); errors.Is(err, errBusy) {
+			// Somebody looked at it, and may now wait for the suspended device: an
+			// error table answers.
+			if err = n.errorTable(d, info); err == nil {
+				err = n.waitClosed(d.Name)
+			}
+			if err == nil {
+				err = n.dm.Remove(d.Name)
+			}
+			if err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		if err := n.dm.RemoveNode(d.Name, info.Dev); err != nil {
+			return err
+		}
+	}
+	if err := faults.Hit("krbdplugin.unstage.removed"); err != nil {
+		return err
+	}
+	ms, err := n.mappingsOf(att)
+	if err != nil {
+		return err
+	}
+	if err := n.recordClients(att, ms); err != nil {
+		return err
+	}
+	for _, m := range ms {
+		if err := n.k.Unmap(m.ID); err != nil {
+			return fmt.Errorf("unmapping %s: %w", n.k.Device(m.ID), err)
+		}
+		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", m.ReadOnly)
+	}
+	return n.k.DropKey(n.heldKey(att))
+}
+
+// errorTable gives the dm device d, suspended or not, an error table.
+func (n *Plugin) errorTable(d *dmState, info dmInfo) error {
+	length := d.Sectors
+	if live, ok, err := n.dm.Table(d.Name, false); err != nil {
+		return err
+	} else if ok {
+		length = live.Length
+	}
+	if info.Inactive {
+		if err := n.dm.Clear(d.Name); err != nil {
+			return err
+		}
+	}
+	if err := n.dm.Load(d.Name, errorTable(length)); err != nil {
+		return err
+	}
+	return n.dm.Resume(d.Name)
+}
+
+// mappingsOf are the mappings of attachment att's users.
+func (n *Plugin) mappingsOf(att string) ([]mapping, error) {
+	ms, err := n.k.Mappings()
+	return slices.DeleteFunc(ms, func(m mapping) bool { return !m.ofAttachment(att) }), err
+}
+
+// addClients puts the clients of ms on record.
+func (r *record) addClients(ms []mapping) {
+	for _, m := range ms {
+		if c, err := rbdconn.ClientName(m.ClientAddr); err == nil && !slices.Contains(r.Clients, c) {
+			r.Clients = append(r.Clients, c)
+		}
+	}
+}
+
+// recordClients puts the clients of ms on attachment att's record, if it has one,
+// and saves it if one is new.
+func (n *Plugin) recordClients(att string, ms []mapping) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	rec := n.records[att]
+	if rec == nil {
+		return nil
+	}
+	before := len(rec.Clients)
+	rec.addClients(ms)
+	if len(rec.Clients) == before {
+		return nil
+	}
+	return n.persist()
+}
+
+// afterReboot ends the stagings of an earlier boot: their devices are gone, and
+// nobody saw their requests answered. An attachment that did not end may be
+// staged again. The caller saves the state.
+func (n *Plugin) afterReboot() {
+	for att, rec := range n.records {
+		if rec.Writable && !rec.Drained {
+			rec.Unsure, rec.Unsettled = true, true
+			n.log.Warn("the host went down with a staged volume: writes its guest was told are done may be missing", "attachment", att, "volume", rec.VolumeID)
+		}
+		rec.Flush, rec.Drained = "", true
+	}
+	clear(n.stagings)
+}
+
+// sign makes the statement of what the record rec of attachment req names says;
+// none without a certificate, or for a request that names no host or binding.
+func (n *Plugin) sign(req *volumepluginv1alpha1.UnstageRequest, vol string, rec *record) (*corev1alpha1.SignedStatement, error) {
+	if n.opts.CertFile == "" || req.GetHost() == nil || req.GetBindingRevision() == 0 || vol == "" {
+		return nil, nil
+	}
+	st := &corev1alpha1.ReleaseStatement{VolumeId: vol, AttachmentId: req.GetAttachmentId(), Epoch: req.GetEpoch(), BindingRevision: req.GetBindingRevision(),
+		Host: req.GetHost(), BootId: n.bootID, Outcome: corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED, Settled: true}
+	if rec != nil {
+		st.Outcome, st.Clients, st.Settled = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED, rec.Clients, !rec.Unsettled
+		if rec.Unsure {
+			st.Outcome = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE
+		}
+	}
+	// Read each time: the Secret's files change when the certificate is renewed.
+	cert, err := os.ReadFile(n.opts.CertFile)
+	if err != nil {
+		return nil, err
+	}
+	key, err := os.ReadFile(n.opts.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	signer, err := statement.NewSigner(cert, key)
+	if err != nil {
+		return nil, err
+	}
+	return signer.Sign(st)
+}

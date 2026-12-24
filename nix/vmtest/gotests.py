@@ -12,6 +12,7 @@ bindir = os.environ["ECTOBASE_VMTEST_BIN"]
 path = os.environ.get("ECTOBASE_VMTEST_PATH", "")
 run = os.environ.get("ECTOBASE_VMTEST_RUN", "")
 env = ("ECTOBASE_KRBD_TEST=1 ECTOBASE_CEPH_TEST_CONF=/etc/ceph/ceph.conf "
+       f"ECTOBASE_HANDOVER_TIMES={os.environ.get('ECTOBASE_HANDOVER_TIMES', '')} "
        f"ECTOBASE_CEPH_TEST_KEYRING=/etc/ceph/ceph.client.admin.keyring PATH={path}:$PATH")
 failed = []
 for test in sorted(os.listdir(bindir)):

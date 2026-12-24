@@ -18,6 +18,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -94,6 +95,12 @@ type kernel interface {
 	Mappings() ([]mapping, error)
 	// Device is mapping id's block device.
 	Device(id int) string
+	// Probe reads a block of mapping id from Ceph, past every cache: errRefused
+	// if the answer is an error, as it is for a client that is blocklisted or
+	// whose user is gone. It waits as long as there is no answer.
+	Probe(id int) error
+	// Flush has the kernel write back what it cached of the block device dev.
+	Flush(dev string) error
 	// HoldKey keeps a key (base64) in the kernel's keyring as desc (which
 	// starts with heldKeyPrefix), for a later Map with HeldKey: a migration
 	// target's key, until its Promote. The kernel keeps it across
@@ -378,6 +385,32 @@ func (k *sysfsKernel) makeNode(id int) (there, made bool, err error) {
 // new device for a moment to probe it, and EBUSY then says nothing about
 // the hypervisor.
 const busyGrace = 3 * time.Second
+
+// probeSize is what Probe reads: a multiple of every logical block size.
+const probeSize = 4096
+
+func (k *sysfsKernel) Probe(id int) error {
+	f, err := os.OpenFile(k.Device(id), os.O_RDONLY|unix.O_DIRECT, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, 2*probeSize)
+	at := int(-uintptr(unsafe.Pointer(&buf[0])) % probeSize) // O_DIRECT wants it aligned
+	if _, err := unix.Pread(int(f.Fd()), buf[at:at+probeSize], 0); err != nil {
+		return fmt.Errorf("%w: reading %s: %w", errRefused, k.Device(id), err)
+	}
+	return nil
+}
+
+func (k *sysfsKernel) Flush(dev string) error {
+	f, err := os.Open(dev)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return f.Sync()
+}
 
 func (k *sysfsKernel) Unmap(id int) error {
 	deadline := time.Now().Add(busyGrace)

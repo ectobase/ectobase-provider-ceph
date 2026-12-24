@@ -15,7 +15,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"log/slog"
 	"os"
 	"testing"
 	"time"
@@ -28,9 +27,7 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
 var registry *ocitest.Registry
@@ -75,40 +72,16 @@ func TestImportPublishStageRead(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rt, err := rbdruntime.New(rbdruntime.Config{
-		ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(),
-		PlainHTTPRegistries: []string{registry.Host}, Log: slog.New(slog.DiscardHandler),
-		AttachmentKeyType: os.Getenv(keyTypeEnv),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(rt.Close)
-	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
-	stateDir, err := os.MkdirTemp("/tmp", "e2e-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(stateDir) })
-	node, err := krbdplugin.New(krbdplugin.Options{StateDir: stateDir, Log: slog.New(slog.DiscardHandler)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	vn := volumepluginv1alpha1.NewVolumePluginClient(eritest.Serve(t, node.Register))
-
+	p, h := newProvider(t), newHost(t, "host-A")
+	vr, vn := p.vr, h.vn
 	vol, att := id("vol"), id("att")
+	held := &attachment{id: att, vol: vol, epoch: 1, h: h}
 	deleteVolume := func() error {
 		_, err := vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
 		return err
 	}
-	unpublish := func() error {
-		_, err := vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
-		return err
-	}
-	unstage := func() error {
-		_, err := vn.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
-		return err
-	}
+	unpublish := func() error { return p.unpublish(context.Background(), held) }
+	unstage := func() error { return held.letGo(context.Background()) }
 	t.Cleanup(func() { _ = deleteVolume() })
 	t.Cleanup(func() { _ = unpublish() })
 	t.Cleanup(func() { _ = unstage() })

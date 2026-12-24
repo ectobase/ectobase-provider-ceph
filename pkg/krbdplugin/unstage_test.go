@@ -1,0 +1,433 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdplugin
+
+import (
+	"bytes"
+	"encoding/pem"
+	"log/slog"
+	"os"
+	"slices"
+	"syscall"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
+	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
+	"github.com/ectobase/ectobase/eri/statement"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+)
+
+const (
+	flushed     = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED
+	neverStaged = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED
+	unsure      = corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE
+)
+
+func (k *fakeKernel) setProbeErr(err error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.probeErr = err
+}
+
+func (k *fakeKernel) refuse(id int) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.refused[id] = true
+}
+
+// testHost is a host with a certificate of its cell for its plugin.
+type testHost struct {
+	incarnation *corev1alpha1.HostIncarnation
+	cell        *eritest.Cell
+	dir         string
+
+	certFile, keyFile string
+}
+
+func newTestHost(t testing.TB) *testHost {
+	t.Helper()
+	h := &testHost{incarnation: &corev1alpha1.HostIncarnation{Name: "h", Uid: "host-uid"}, cell: eritest.NewCell(t), dir: t.TempDir()}
+	h.issue(t)
+	return h
+}
+
+// issue gives the host a new certificate.
+func (h *testHost) issue(t testing.TB) {
+	t.Helper()
+	h.certFile, h.keyFile = h.cell.IssuePlugin(t, h.incarnation.GetName(), h.dir)
+}
+
+// plugin is the host's Plugin on a fake kernel.
+func (h *testHost) plugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
+	t.Helper()
+	n, err := New(Options{StateDir: dir, Log: slog.New(slog.DiscardHandler), CertFile: h.certFile, KeyFile: h.keyFile, kernel: k, dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace, drainTimeout: 2 * fakeBusyGrace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(n.background.Wait)
+	return n
+}
+
+// unstageFixture is an attachment staged read-write on a host.
+type unstageFixture struct {
+	k    *fakeKernel
+	host *testHost
+	dir  string
+	n    *Plugin
+	req  *volumepluginv1alpha1.StageRequest
+	dev  string
+}
+
+func newUnstageFixture(t *testing.T) *unstageFixture {
+	t.Helper()
+	f := &unstageFixture{k: newFakeKernel(t), host: newTestHost(t), dir: t.TempDir(), req: fakeReq(newID("vol"), newID("att"), 1, active)}
+	f.restart(t)
+	resp, err := f.n.Stage(t.Context(), f.req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.dev = device(t, resp)
+	return f
+}
+
+func (f *unstageFixture) restart(t *testing.T) {
+	t.Helper()
+	f.n = f.host.plugin(t, f.dir, f.k)
+}
+
+func (f *unstageFixture) att() string { return f.req.GetAttachmentId() }
+
+func (f *unstageFixture) unstage(t *testing.T) (*corev1alpha1.SignedStatement, error) {
+	t.Helper()
+	resp, err := f.n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: f.req.GetEpoch(), Host: f.host.incarnation, BindingRevision: 1})
+	return resp.GetStatement(), err
+}
+
+// says unstages, and checks what the statement says.
+func (f *unstageFixture) says(t *testing.T, outcome corev1alpha1.ReleaseOutcome, settled bool, clients []string, when string) {
+	t.Helper()
+	signed, err := f.unstage(t)
+	if err != nil {
+		t.Fatalf("Unstage %s: %v", when, err)
+	}
+	st, err := statement.Verify(signed, f.host.cell.Roots, time.Now(), statement.Holder{VolumeID: f.req.GetVolumeId(), AttachmentID: f.att(), Epoch: f.req.GetEpoch(),
+		BindingRevision: 1, HostName: f.host.incarnation.GetName(), HostUID: f.host.incarnation.GetUid(), Clients: clients})
+	if err != nil {
+		t.Fatalf("the statement of an Unstage %s: %v", when, err)
+	}
+	if st.GetOutcome() != outcome || st.GetSettled() != settled || !slices.Equal(st.GetClients(), clients) {
+		t.Fatalf("Unstage %s says %v, settled %v, of %v; want %v, %v, %v", when, st.GetOutcome(), st.GetSettled(), st.GetClients(), outcome, settled, clients)
+	}
+}
+
+func (f *unstageFixture) unavailable(t *testing.T, when string) {
+	t.Helper()
+	if signed, err := f.unstage(t); status.Code(err) != codes.Unavailable || signed != nil {
+		t.Fatalf("Unstage %s: %v, %v; want Unavailable", when, signed, err)
+	}
+}
+
+func (f *unstageFixture) clients(t *testing.T) []string {
+	t.Helper()
+	ms, err := f.n.mappingsOf(f.att())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &record{}
+	r.addClients(ms)
+	return r.Clients
+}
+
+// TestUnstageOrder: the end is on record before the flush, the outcome after the
+// requests are drained and before the device goes; it is signed last.
+func TestUnstageOrder(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	saved := func() *record {
+		st, err := loadState(f.dir)
+		if err != nil {
+			t.Error(err)
+			return &record{}
+		}
+		return st.Records[f.att()]
+	}
+	var points []string
+	check := func(point string, ok func() bool) {
+		t.Cleanup(faults.Set("krbdplugin.unstage."+point, func() error {
+			points = append(points, point)
+			if !ok() {
+				t.Errorf("at %s: record %+v, dm calls %v, %d flushes", point, saved(), f.k.dm.calls, f.k.flushes)
+			}
+			return nil
+		}))
+	}
+	check("started", func() bool {
+		r := saved()
+		return r.Ended && r.Flush == flushStarted && !r.Drained && f.k.flushes == 0 && f.k.count() == 1
+	})
+	check("suspended", func() bool {
+		d, ok := f.k.dm.state(dmName(f.att()))
+		return ok && d.suspended && f.k.flushes == 1 && !saved().Drained
+	})
+	check("removed", func() bool {
+		_, ok := f.k.dm.state(dmName(f.att()))
+		return !ok && saved().Drained && f.k.count() == 1
+	})
+	f.says(t, flushed, true, clients, "")
+	if !slices.Equal(points, []string{"started", "suspended", "removed"}) || f.k.count() != 0 {
+		t.Fatalf("passed %v, %d mappings left", points, f.k.count())
+	}
+	if _, err := f.n.Stage(t.Context(), f.req); eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Fatalf("Stage after the Unstage: %v, want CONFLICT", err)
+	}
+}
+
+// TestUnstageAfterACrash: a plugin that dies on the way finishes after its
+// restart, with what is known: UNSURE if it died before the outcome of the flush
+// was on record, else what it was.
+func TestUnstageAfterACrash(t *testing.T) {
+	for point, want := range map[string]corev1alpha1.ReleaseOutcome{"started": unsure, "suspended": unsure, "removed": flushed} {
+		t.Run(point, func(t *testing.T) {
+			f := newUnstageFixture(t)
+			clients := f.clients(t)
+			reset := faults.Set("krbdplugin.unstage."+point, func() error { return errCrash })
+			f.unavailable(t, "that dies")
+			reset()
+			f.restart(t)
+			if _, err := f.n.Stage(t.Context(), f.req); eristatus.Reason(err) != eristatus.ReasonConflict {
+				t.Fatalf("Stage after the crash: %v, want CONFLICT", err)
+			}
+			for range 2 {
+				f.says(t, want, true, clients, "after the crash")
+				f.restart(t)
+			}
+			// The drained device is gone: a reboot changes nothing of it.
+			f.k.reboot()
+			f.restart(t)
+			f.says(t, want, true, clients, "after a reboot")
+			if f.k.count() != 0 {
+				t.Fatal("the mapping stayed")
+			}
+		})
+	}
+}
+
+// TestRebootDuringAnUnstage: the device went with the host before every request
+// was seen answered.
+func TestRebootDuringAnUnstage(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	reset := faults.Set("krbdplugin.unstage.started", func() error { return errCrash })
+	f.unavailable(t, "that dies")
+	reset()
+	f.k.reboot()
+	f.restart(t)
+	f.says(t, unsure, false, clients, "after the reboot")
+}
+
+// TestUnstageOfADeviceInUse changes nothing: the guest goes on, and so does a
+// repeated Stage.
+func TestUnstageOfADeviceInUse(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	f.k.dm.setOpen(dmName(f.att()), true)
+	f.unavailable(t, "of an open device")
+	if d, _ := f.k.dm.state(dmName(f.att())); d.suspended || f.k.flushes != 0 {
+		t.Fatalf("the open device is suspended (%v) or was flushed (%d)", d.suspended, f.k.flushes)
+	}
+	if resp, err := f.n.Stage(t.Context(), f.req); err != nil || device(t, resp) != f.dev {
+		t.Fatalf("Stage of the device in use: %v, %v", resp, err)
+	}
+	f.k.dm.setOpen(dmName(f.att()), false)
+	f.says(t, flushed, true, clients, "once it is closed")
+}
+
+// TestUnstageWithoutAnAnswer: while the cluster does not answer, the device
+// stays, also over a restart. With the answer, everything is flushed.
+func TestUnstageWithoutAnAnswer(t *testing.T) {
+	for _, what := range []string{"the probe", "a request of the device"} {
+		t.Run(what, func(t *testing.T) {
+			f := newUnstageFixture(t)
+			clients := f.clients(t)
+			hang := func(on bool) { f.k.dm.setUndrained(dmName(f.att()), on) }
+			if what == "the probe" {
+				answer := make(chan struct{})
+				hang = func(on bool) {
+					if f.k.mu.Lock(); on {
+						f.k.probeHang = answer
+					} else {
+						close(answer)
+						f.k.probeHang = nil
+					}
+					f.k.mu.Unlock()
+				}
+			}
+			hang(true)
+			for range 2 {
+				f.unavailable(t, "without an answer")
+				f.unavailable(t, "again")
+				if what == "the probe" && f.k.probes > 2 { // One of each plugin.
+					t.Fatalf("%d reads wait for an answer", f.k.probes)
+				}
+				if f.k.count() != 1 {
+					t.Fatal("the mapping went")
+				}
+				if _, err := f.n.Stage(t.Context(), f.req); eristatus.Reason(err) != eristatus.ReasonConflict {
+					t.Fatalf("Stage of the ending attachment: %v, want CONFLICT", err)
+				}
+				f.restart(t)
+			}
+			hang(false)
+			f.says(t, flushed, true, clients, "once the cluster answers")
+		})
+	}
+}
+
+// TestALostWriteStaysUnsure: the kernel reports a failed write of its cache
+// once. A later flush that succeeds does not bring the write back.
+func TestALostWriteStaysUnsure(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	f.k.flushErr = syscall.EIO
+	f.k.dm.setUndrained(dmName(f.att()), true)
+	f.unavailable(t, "whose flush fails while a request hangs")
+	f.k.flushErr = nil
+	f.k.dm.setUndrained(dmName(f.att()), false)
+	f.restart(t)
+	f.says(t, unsure, true, clients, "after the flush succeeds")
+}
+
+// TestAForcedUnmapIsUnsure: somebody took the mapping from under the device, with
+// whatever requests it had.
+func TestAForcedUnmapIsUnsure(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	f.k.forceUnmap(f.k.idOf(t, f.att()))
+	f.says(t, unsure, false, clients, "after a forced unmap")
+	f.restart(t)
+	f.says(t, unsure, false, clients, "again")
+}
+
+// TestALostStateIsUnsure: the plugin finds a device it has no record of.
+func TestALostStateIsUnsure(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	f.dir = t.TempDir()
+	f.restart(t)
+	f.says(t, unsure, true, clients, "of a device without a record")
+	if f.k.count() != 0 {
+		t.Fatal("the mapping stayed")
+	}
+	f.restart(t)
+	f.says(t, unsure, true, clients, "again")
+}
+
+// TestAStatementNamesEveryClient: also those of mappings that are gone: a
+// re-issued key's, and the read-only one of a promoted target.
+func TestAStatementNamesEveryClient(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	conn, _ := rbdconn.Parse(f.req.GetConnection())
+	conn.User, conn.Key = rbdconn.User(f.att(), 2), fakeKey()
+	f.req.Connection = conn.Proto()
+	if _, err := f.n.Stage(t.Context(), f.req); err != nil {
+		t.Fatal(err)
+	}
+	clients = append(clients, f.clients(t)...)
+	if len(clients) != 2 || clients[0] == clients[1] {
+		t.Fatalf("clients %v, want two", clients)
+	}
+	f.says(t, flushed, true, clients, "after a re-issued key")
+
+	f.req = fakeReq(newID("vol"), newID("att"), 2, target)
+	if _, err := f.n.Stage(t.Context(), f.req); err != nil {
+		t.Fatal(err)
+	}
+	clients = f.clients(t)
+	if _, err := f.n.Promote(t.Context(), &volumepluginv1alpha1.PromoteRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: 2}); err != nil {
+		t.Fatal(err)
+	}
+	f.n.background.Wait()
+	clients = append(clients, f.clients(t)...)
+	if len(clients) != 2 {
+		t.Fatalf("clients %v, want two", clients)
+	}
+	f.says(t, flushed, true, clients, "of a promoted target")
+}
+
+// TestATargetIsWritableFromItsPromote: before it a reboot costs nothing, from the
+// Promote's record on it does, though the device was not swapped yet.
+func TestATargetIsWritableFromItsPromote(t *testing.T) {
+	for point, want := range map[string]corev1alpha1.ReleaseOutcome{"": flushed, "mapped": flushed, "recorded": unsure} {
+		t.Run("the Promote dies at: "+point, func(t *testing.T) {
+			f := newUnstageFixture(t)
+			f.req = fakeReq(newID("vol"), newID("att"), 2, target)
+			if _, err := f.n.Stage(t.Context(), f.req); err != nil {
+				t.Fatal(err)
+			}
+			if point != "" {
+				reset := faults.Set("krbdplugin.promote."+point, func() error { return errCrash })
+				_, err := f.n.Promote(t.Context(), &volumepluginv1alpha1.PromoteRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: 2})
+				reset()
+				if err == nil {
+					t.Fatal("Promote passed its fault")
+				}
+			}
+			clients := slices.Clone(f.n.records[f.att()].Clients)
+			f.k.reboot()
+			f.restart(t)
+			f.says(t, want, want == flushed, clients, "after a reboot")
+		})
+	}
+}
+
+// TestAStatementIsOfTheCurrentCertificate: a repeated Unstage signs with the
+// certificate as it is then. Without a host or a binding there is no statement.
+func TestAStatementIsOfTheCurrentCertificate(t *testing.T) {
+	f := newUnstageFixture(t)
+	f.says(t, flushed, true, f.clients(t), "")
+	f.host.issue(t)
+	pemCert, err := os.ReadFile(f.host.certFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, _ := pem.Decode(pemCert)
+	signed, err := f.unstage(t)
+	if err != nil || !bytes.Equal(signed.GetCertificateChain()[0], cert.Bytes) {
+		t.Fatalf("the repeated Unstage: %v; want it signed with the new certificate", err)
+	}
+	resp, err := f.n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: f.att(), VolumeId: f.req.GetVolumeId(), Epoch: 1})
+	if err != nil || resp.GetStatement() != nil {
+		t.Fatalf("Unstage without a host: %v, %v; want no statement", resp, err)
+	}
+	if err := os.Remove(f.host.certFile); err != nil {
+		t.Fatal(err)
+	}
+	f.unavailable(t, "without a certificate")
+	f.host.issue(t)
+	if _, err := f.unstage(t); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestALookAtASuspendedDevice: udev may open the device after the plugin saw it
+// closed. It gets errors, and the removal goes on.
+func TestALookAtASuspendedDevice(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients, name := f.clients(t), dmName(f.att())
+	t.Cleanup(faults.Set("krbdplugin.unstage.suspended", func() error {
+		f.k.dm.setOpen(name, true)
+		time.AfterFunc(fakeBusyGrace/2, func() { f.k.dm.setOpen(name, false) })
+		return nil
+	}))
+	f.says(t, flushed, true, clients, "of a device somebody looks at")
+}

@@ -2,15 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package krbdplugin is ectobase's ERI VolumePlugin for Ceph RBD (spec §11): it
-// stages a published ceph-rbd volume on its host as a kernel RBD block
-// device, /dev/rbd<N>, that the hypervisor opens as a block_path. Each
+// stages a published ceph-rbd volume on its host as a block
+// device that the hypervisor opens as a block_path. Each
 // staging is one krbd mapping, made as the attachment's own cephx user
 // with its own kernel client (noshare), so a Fence of one attachment never
 // cuts off another. A read-write mapping is exclusive: it takes the
-// image's exclusive lock when made and never gives it up on request. A
-// read-write live migration target is staged read-only under a
-// device-mapper device, which its Promote swaps onto an exclusive
-// read-write mapping (target.go).
+// image's exclusive lock when made and never gives it up on request. The
+// hypervisor gets a device-mapper device over it (dm.go), of a read-only
+// staging the mapping itself, /dev/rbd<N>.
+//
+// Unstage flushes the device, waits until Ceph has answered its every request,
+// removes it, and signs how that went (unstage.go): on that word the backend
+// gives the volume to another host.
 //
 // The key reaches the kernel through a keyring, never a command line: the
 // agent adds it as a "ceph" key to the keyring of the OS thread that writes
@@ -20,12 +23,14 @@
 // disk holds it. A migration target's key is held in root's user keyring
 // until its Promote (keyring.go).
 //
-// The state directory holds node.json only: the node-tier tracker, the
+// The state directory holds node.json: the node-tier tracker, the
 // staging requests without their credentials, each staging's device id,
-// and the released stagings. Mappings outlive the agent and are re-adopted
-// from sysfs. The default state directory is on /run, a tmpfs: a host
-// reboot clears the node-tier tombstones and active epochs together with
-// the mappings. The central tier's fencing still holds.
+// and a record of every attachment ever staged, which outlives its staging: a
+// repeated Unstage says the same. Mappings outlive the agent and are re-adopted
+// from sysfs. A reboot of the host takes the mappings and leaves the state, so
+// that the plugin then says that it does not know how a guest's last writes
+// ended. Without its state it would say that it never staged what it had: the
+// directory must be on a disk (CheckStateDir).
 //
 // The agent needs root (CAP_SYS_ADMIN) to map and unmap.
 package krbdplugin

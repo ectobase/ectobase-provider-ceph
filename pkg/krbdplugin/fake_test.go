@@ -32,6 +32,7 @@ type fakeKernel struct {
 
 	mu   sync.Mutex
 	next int
+	boot int
 	maps map[int]fakeMap
 	open map[int]bool
 	// mapErr, when set, fails every Map.
@@ -52,6 +53,14 @@ type fakeKernel struct {
 	readOnlyCaps map[string]bool
 	// dm is the fake device-mapper of the fake kernel's devices.
 	dm *fakeDM
+	// refused are the mappings whose Probe Ceph answers with an error, probeErr
+	// and flushErr what Probe and Flush of a device's node fail with.
+	refused            map[int]bool
+	probeErr, flushErr error
+	// A Probe waits for probeHang.
+	probeHang chan struct{}
+	// flushes counts the Flush calls, probes the Probe calls.
+	flushes, probes int
 	// exclusive makes a read-write Map of an image another read-write
 	// mapping has fail EROFS, as krbd's exclusive mappings do. Off for
 	// core's conformance suite: its node-tier rows stage two read-write
@@ -79,7 +88,7 @@ func (k *fakeKernel) String() string { return "fakeKernel(" + k.dir + ")" }
 func (k *fakeKernel) GoString() string { return k.String() }
 
 func newFakeKernel(t testing.TB) *fakeKernel {
-	k := &fakeKernel{dir: t.TempDir(), maps: map[int]fakeMap{}, open: map[int]bool{}, held: map[string]string{}, readOnlyCaps: map[string]bool{}}
+	k := &fakeKernel{dir: t.TempDir(), maps: map[int]fakeMap{}, open: map[int]bool{}, held: map[string]string{}, readOnlyCaps: map[string]bool{}, refused: map[int]bool{}}
 	k.dm = newFakeDM(k)
 	return k
 }
@@ -142,7 +151,7 @@ func (k *fakeKernel) Unmap(id int) error {
 	deadline := time.Now().Add(fakeBusyGrace)
 	for {
 		k.mu.Lock()
-		if !k.open[id] {
+		if !k.open[id] && !k.dm.over(id) {
 			delete(k.maps, id)
 			_ = os.Remove(k.Device(id))
 			k.mu.Unlock()
@@ -156,6 +165,14 @@ func (k *fakeKernel) Unmap(id int) error {
 	}
 }
 
+// forceUnmap removes the mapping id though its device is in use.
+func (k *fakeKernel) forceUnmap(id int) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.maps, id)
+	_ = os.Remove(k.Device(id))
+}
+
 func (k *fakeKernel) Mappings() ([]mapping, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -167,9 +184,63 @@ func (k *fakeKernel) Mappings() ([]mapping, error) {
 		}
 		user, ro, excl := configInfo(m.config)
 		out = append(out, mapping{ID: id, Pool: m.spec.Conn.Pool, Namespace: m.spec.Conn.Namespace, Image: m.spec.Conn.Image, User: user, ReadOnly: ro, Exclusive: excl,
-			ClientAddr: fmt.Sprintf("192.0.2.9:0/%d", 1000+id), ClientID: fmt.Sprintf("client%d", 4000+id), Dev: unix.Mkdev(251, uint32(id)<<4), Size: fakeSize})
+			ClientAddr: fmt.Sprintf("192.0.2.9:0/%d", 1000+id), ClientID: fmt.Sprintf("client%d", 4000+id), Dev: fakeDev(id), Size: fakeSize})
 	}
 	return out, nil
+}
+
+func (k *fakeKernel) Probe(id int) error {
+	k.mu.Lock()
+	k.probes++
+	hang := k.probeHang
+	k.mu.Unlock()
+	if hang != nil {
+		<-hang
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.refused[id] {
+		return errRefused
+	}
+	return k.probeErr
+}
+
+func (k *fakeKernel) Flush(string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.flushes++
+	return k.flushErr
+}
+
+// reboot is a reboot of the host: every device and key is gone.
+func (k *fakeKernel) reboot() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.boot++
+	clear(k.maps)
+	clear(k.held)
+	k.dm.mu.Lock()
+	defer k.dm.mu.Unlock()
+	clear(k.dm.devs)
+}
+
+func (k *fakeKernel) bootID() (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return fmt.Sprintf("boot-%d", k.boot), nil
+}
+
+// idOf returns the id of attachment att's read-write mapping.
+func (k *fakeKernel) idOf(t testing.TB, att string) int {
+	t.Helper()
+	ms, _ := k.Mappings()
+	for _, m := range ms {
+		if m.ofAttachment(att) && !m.ReadOnly {
+			return m.ID
+		}
+	}
+	t.Fatalf("attachment %s has no read-write mapping", att)
+	return 0
 }
 
 // spec returns mapping id's spec.
@@ -198,6 +269,9 @@ var errCrash = errors.New("the agent crashed")
 // errENXIO is what the kernel answers for an image with a feature it
 // lacks.
 var errENXIO error = &os.PathError{Op: "write", Path: "/sys/bus/rbd/add_single_major", Err: syscall.ENXIO}
+
+// fakeDev is mapping id's device number.
+func fakeDev(id int) uint64 { return unix.Mkdev(251, uint32(id)<<4) }
 
 // fakeSize is every fake mapping's size: 16 MiB.
 const fakeSize = 16 << 20
@@ -241,12 +315,28 @@ type fakeDM struct {
 }
 
 type fakeDMDev struct {
-	uuid            string
-	dev             uint64
-	live, inactive  *dmTarget
-	suspended       bool
-	open            bool
-	deferredRemoval bool
+	uuid           string
+	dev            uint64
+	live, inactive *dmTarget
+	suspended      bool
+	open           bool
+	// undrained: a request of the device stays without an answer.
+	undrained bool
+}
+
+// over reports whether a dm device has mapping id open.
+func (m *fakeDM) over(id int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	params := linearOver(fakeDev(id), 0).Params
+	for _, d := range m.devs {
+		for _, t := range []*dmTarget{d.live, d.inactive} {
+			if t != nil && t.Type == "linear" && t.Params == params {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func newFakeDM(k *fakeKernel) *fakeDM { return &fakeDM{k: k, devs: map[string]*fakeDMDev{}} }
@@ -260,7 +350,11 @@ func (m *fakeDM) Info(name string) (dmInfo, error) {
 	if d == nil {
 		return dmInfo{}, nil
 	}
-	return dmInfo{Exists: true, Name: name, UUID: d.uuid, Dev: d.dev, Suspended: d.suspended, Active: d.live != nil, Inactive: d.inactive != nil}, nil
+	open := 0
+	if d.open {
+		open = 1
+	}
+	return dmInfo{Exists: true, Name: name, UUID: d.uuid, Dev: d.dev, Suspended: d.suspended, Active: d.live != nil, Inactive: d.inactive != nil, OpenCount: open}, nil
 }
 
 func (m *fakeDM) Create(name, uuid string) (dmInfo, error) {
@@ -308,7 +402,7 @@ func (m *fakeDM) Clear(name string) error {
 	return nil
 }
 
-func (m *fakeDM) Suspend(name string) error {
+func (m *fakeDM) Suspend(name string, _ time.Duration) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d, err := m.dev(name)
@@ -316,6 +410,9 @@ func (m *fakeDM) Suspend(name string) error {
 		return err
 	}
 	m.record("suspend", name)
+	if d.undrained {
+		return errUndrained
+	}
 	d.suspended = true
 	return nil
 }
@@ -355,7 +452,7 @@ func (m *fakeDM) Table(name string, inactive bool) (dmTarget, bool, error) {
 	return *t, true, nil
 }
 
-func (m *fakeDM) Remove(name string, deferred bool) error {
+func (m *fakeDM) Remove(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d := m.devs[name]
@@ -364,11 +461,7 @@ func (m *fakeDM) Remove(name string, deferred bool) error {
 	}
 	m.record("remove", name)
 	if d.open {
-		if !deferred {
-			return errBusy
-		}
-		d.deferredRemoval = true
-		return nil
+		return errBusy
 	}
 	delete(m.devs, name)
 	return nil
@@ -390,16 +483,21 @@ func (m *fakeDM) RemoveNode(name string, _ uint64) error {
 	return nil
 }
 
-// setOpen marks dm device name open (a hypervisor holds it) or closed; a
-// deferred removal happens at the close.
+// setOpen marks dm device name open (a hypervisor holds it) or closed.
 func (m *fakeDM) setOpen(name string, open bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if d := m.devs[name]; d != nil {
 		d.open = open
-		if !open && d.deferredRemoval {
-			delete(m.devs, name)
-		}
+	}
+}
+
+// setUndrained leaves a request of dm device name without an answer.
+func (m *fakeDM) setUndrained(name string, undrained bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d := m.devs[name]; d != nil {
+		d.undrained = undrained
 	}
 }
 

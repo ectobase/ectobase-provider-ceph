@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -35,7 +36,7 @@ func runMain(args []string) int {
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeplugin [--endpoint=unix:///...] [--state-dir=DIR] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeplugin [--endpoint=unix:///...] [--state-dir=DIR] [--cert-file=FILE --key-file=FILE] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeplugin probe [--endpoint=unix:///...] [--live] [--timeout=5s]")
 		return 0
 	}
@@ -46,6 +47,10 @@ func runMain(args []string) int {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: c.level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := krbdplugin.CheckStateDir(c.node.StateDir); err != nil {
+		log.Error("checking --state-dir", "error", err)
+		return 1
+	}
 	if err := run(ctx, c, log); err != nil {
 		log.Error("running the VolumePlugin", "error", err)
 		return 1
@@ -53,9 +58,48 @@ func runMain(args []string) int {
 	return 0
 }
 
+// lockState waits until no other plugin has the state directory: one that is
+// told to stop while it waits for the kernel ends only after it.
+func lockState(ctx context.Context, dir string, log *slog.Logger) (unlock func(), err error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for waited := false; ; waited = true {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = f.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = f.Close()
+			return nil, fmt.Errorf("locking %s: %w", f.Name(), err)
+		}
+		if !waited {
+			log.Warn("another plugin has the state directory: waiting for its end", "stateDir", dir)
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
 // run serves the VolumePlugin until ctx ends. The mappings stay.
 func run(ctx context.Context, c *config, log *slog.Logger) error {
 	c.node.Log = log
+	unlock, err := lockState(ctx, c.node.StateDir, log)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if c.node.CertFile == "" {
+		log.Warn("no --cert-file: the host signs no release of a volume")
+	}
 	n, err := krbdplugin.New(c.node)
 	if err != nil {
 		return err
