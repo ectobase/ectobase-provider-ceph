@@ -12,14 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"math"
 	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -498,7 +496,7 @@ func TestConformance(t *testing.T) {
 		conn = eritest.Serve(t, n.Register)
 	}
 	start(t)
-	var made sync.Map
+	var made, attachments sync.Map
 	conformance.VolumePlugin(t, conformance.VolumePluginFixture{
 		Dial:        func(*testing.T) grpc.ClientConnInterface { return conn },
 		BootID:      func(*testing.T) string { return boot },
@@ -506,12 +504,14 @@ func TestConformance(t *testing.T) {
 		Statements: &conformance.StatementFixture{
 			Roots: host.cell.Roots, Host: host.incarnation,
 			Restart: start,
-			// The devices of the whole host go, and its boot id is another.
+			// The devices of the whole host go, also those that the plugin knows nothing
+			// of any more, and its boot id is another.
 			Reboot: func(t *testing.T) {
 				unpause() // The devices go by an unmap here, which waits for Ceph.
-				for _, att := range slices.Collect(maps.Keys(n.stagings)) {
-					rebootKrbd(t, n, att)
-				}
+				attachments.Range(func(att, _ any) bool {
+					rebootKrbd(t, n, att.(string))
+					return true
+				})
 				boot = newID("boot")
 				start(t)
 			},
@@ -539,6 +539,7 @@ func TestConformance(t *testing.T) {
 			if _, loaded := made.LoadOrStore(volumeID, true); !loaded {
 				c.NewVolume(t, volumeID, 16<<20)
 			}
+			attachments.Store(attachmentID, true)
 			key := c.NewUser(t, rbdconn.User(attachmentID, 1), volumeID)
 			return rbdconn.Connection{Pool: c.Pool, Namespace: volumeID, Image: cephtest.Image, MonHost: c.MonHost, FSID: c.FSID, User: rbdconn.User(attachmentID, 1), Key: key, Address: ownAddress()}.Proto()
 		},
