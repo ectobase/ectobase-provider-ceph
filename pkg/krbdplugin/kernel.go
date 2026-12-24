@@ -95,9 +95,9 @@ type kernel interface {
 	Mappings() ([]mapping, error)
 	// Device is mapping id's block device.
 	Device(id int) string
-	// Probe reads a block of mapping id from Ceph, past every cache: errRefused
-	// if the answer is an error, as it is for a client that is blocklisted or
-	// whose user is gone. It waits as long as there is no answer.
+	// Probe reads a block of mapping id from Ceph, past every cache. errRefused:
+	// Ceph said that the client is blocklisted. Any other error says nothing about
+	// the client. It waits as long as there is no answer.
 	Probe(id int) error
 	// Flush has the kernel write back what it cached of the block device dev.
 	Flush(dev string) error
@@ -120,7 +120,6 @@ type sysfsKernel struct {
 	// mapTimeout bounds a mapping: the kernel's mount_timeout, and the
 	// wait for its device.
 	mapTimeout time.Duration
-
 	// mknod makes a device node: unix.Mknod; tests replace it.
 	mknod func(path string, mode uint32, dev uint64) error
 	log   *slog.Logger
@@ -378,6 +377,28 @@ const busyGrace = 3 * time.Second
 const probeSize = 4096
 
 func (k *sysfsKernel) Probe(id int) error {
+	err := k.readBlock(id)
+	if err == nil {
+		return nil
+	}
+	return probeAnswer(err, os.WriteFile(filepath.Join(k.bus, "devices", strconv.Itoa(id), "refresh"), []byte("1"), 0))
+}
+
+// probeAnswer is what a failed read of a mapping means. The block layer makes an
+// EIO of every error of Ceph's, a bad object's as well as a blocklisted client's.
+// The refresh of the mapping's header, another request to Ceph, fails with Ceph's
+// own: ESHUTDOWN (EBLOCKLISTED) is what an OSD answers a blocklisted client, and
+// nobody else. EPERM is not taken for an end: the provider may still correct the
+// user's caps, as when the host's addresses changed.
+func probeAnswer(read, refresh error) error {
+	if errors.Is(refresh, unix.ESHUTDOWN) {
+		return fmt.Errorf("%w: %w; %w", errRefused, read, refresh)
+	}
+	return fmt.Errorf("a read of the device fails, and Ceph does not say that the client is blocklisted: %w (the header: %v)", read, refresh)
+}
+
+// readBlock reads mapping id's first block, past the page cache.
+func (k *sysfsKernel) readBlock(id int) error {
 	f, err := os.OpenFile(k.Device(id), os.O_RDONLY|unix.O_DIRECT, 0)
 	if err != nil {
 		return err
@@ -386,7 +407,7 @@ func (k *sysfsKernel) Probe(id int) error {
 	buf := make([]byte, 2*probeSize)
 	at := int(-uintptr(unsafe.Pointer(&buf[0])) % probeSize) // O_DIRECT wants it aligned
 	if _, err := unix.Pread(int(f.Fd()), buf[at:at+probeSize], 0); err != nil {
-		return fmt.Errorf("%w: reading %s: %w", errRefused, k.Device(id), err)
+		return fmt.Errorf("reading %s: %w", k.Device(id), err)
 	}
 	return nil
 }

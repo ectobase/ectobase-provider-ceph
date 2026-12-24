@@ -41,9 +41,10 @@ import (
 //  8. the statement is signed, with the certificate as it is now.
 //
 // What stands in the way decides the outcome:
-//   - Ceph does not answer (2, 5): the device stays, and the call is Unavailable,
-//     until it does. A plugin killed meanwhile goes on after its restart;
-//   - Ceph refuses the client (2): it was cut off, by a Fence say. UNSURE;
+//   - Ceph does not answer (2, 5), or a read fails for a reason that is not the
+//     client's exclusion (2): the device stays, and the call is Unavailable, until
+//     that is over. A plugin killed meanwhile goes on after its restart;
+//   - Ceph says that the client is blocklisted (2): a Fence cut it off. UNSURE;
 //   - the flush fails (4): the kernel drops what it could not write, so no later
 //     flush brings it back. UNSURE for good, as with a write cache;
 //   - the plugin dies between 3 and 6: UNSURE too, as the kernel reports a failed
@@ -53,9 +54,9 @@ import (
 // A device no guest could write, a read-only one or a target's before its
 // Promote, has only 1, 7 and 8, and is FLUSHED in any case.
 
-// errRefused: Ceph answered the client's request with an error: it cut the
-// client off.
-var errRefused = errors.New("krbdplugin: Ceph refuses the client")
+// errRefused: Ceph said that the client is blocklisted. Only that ends the wait
+// for its writes: taken for granted, it throws away what could still be flushed.
+var errRefused = errors.New("krbdplugin: Ceph has blocklisted the client")
 
 // errUndrained: requests of the device stay without an answer.
 var errUndrained = errors.New("krbdplugin: requests of the device are not answered")
@@ -232,7 +233,7 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 }
 
 // probe asks Ceph for a block of the read-write mapping in ms of attachment att:
-// errRefused if it does not serve the client any more. slow is called once if
+// errRefused if the client is blocklisted. slow is called once if
 // that takes long.
 func (n *Plugin) probe(att string, ms []mapping, slow func() error) error {
 	i := slices.IndexFunc(ms, func(m mapping) bool { return !m.ReadOnly })

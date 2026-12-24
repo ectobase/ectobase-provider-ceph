@@ -345,6 +345,8 @@ provider's cephx caps, host requirements, Fencing and egress.
   what was tested in docs/operations.md, *Live migration*.
 - A host that rebooted, or whose fenced client lost its connection to Ceph, cannot
   say that its volumes are flushed: they need a Fence, and an operator releases it.
+  After a reboot no volume that was mapped read-write maps again on any host before
+  that Fence: the image's lock is still the old client's.
 - Live migration of a staged volume needs a hypervisor that drains
   in-flight requests before the switchover (cloud-hypervisor's virtio-blk
   does); the earlier qemu-storage-daemon vhost-user-blk node lost them.

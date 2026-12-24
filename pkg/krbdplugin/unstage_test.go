@@ -191,6 +191,24 @@ func TestUnstageOrder(t *testing.T) {
 	}
 }
 
+// TestAFailedReadKeepsTheDevice: a read that fails while Ceph does not say that
+// the client is blocklisted (a bad object, no memory) costs nothing: the device
+// stays, and its writes are flushed once it can be read.
+func TestAFailedReadKeepsTheDevice(t *testing.T) {
+	f := newUnstageFixture(t)
+	clients := f.clients(t)
+	f.k.setProbeErr(syscall.EIO)
+	for range 2 {
+		f.unavailable(t, "while the read fails")
+		if f.k.flushes != 0 || f.k.count() != 1 {
+			t.Fatalf("%d flushes, %d mappings; want the device as it was", f.k.flushes, f.k.count())
+		}
+		f.restart(t)
+	}
+	f.k.setProbeErr(nil)
+	f.says(t, flushed, true, clients, "once it can be read")
+}
+
 // TestUnstageAfterACrash: a plugin that dies on the way finishes after its
 // restart, with what is known: UNSURE if it died before the outcome of the flush
 // was on record, else what it was.

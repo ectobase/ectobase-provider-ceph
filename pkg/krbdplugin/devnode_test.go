@@ -5,6 +5,7 @@ package krbdplugin
 
 import (
 	"encoding/base64"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -191,5 +192,31 @@ func TestMapRetriesANodeGoneAfterEEXIST(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(k.dev, "rbd3")); !os.IsNotExist(err) {
 		t.Fatalf("the node awaitDevice made is still there: %v", err)
+	}
+}
+
+// TestProbeAnswer: only the kernel's ESHUTDOWN, Ceph's EBLOCKLISTED, on top of a
+// failed read says that the client is cut off. Taken for that wrongly, a device
+// would go whose writes could still be flushed.
+func TestProbeAnswer(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		read, refresh error
+		refused       bool
+	}{
+		{"blocklisted", unix.EIO, unix.ESHUTDOWN, true},
+		{"a bad object", unix.EIO, nil, false},
+		{"no memory", unix.ENOMEM, nil, false},
+		{"the user's caps do not cover it", unix.EIO, unix.EPERM, false},
+		{"both fail otherwise", unix.EIO, unix.EIO, false},
+		{"the header times out", unix.EIO, unix.ETIMEDOUT, false},
+	} {
+		err := probeAnswer(c.read, &os.PathError{Op: "write", Path: "refresh", Err: c.refresh})
+		if c.refresh == nil {
+			err = probeAnswer(c.read, nil)
+		}
+		if err == nil || errors.Is(err, errRefused) != c.refused {
+			t.Errorf("%s: %v, want refused %v", c.name, err, c.refused)
+		}
 	}
 }

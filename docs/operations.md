@@ -628,8 +628,10 @@ The release is then `RELEASE_REQUIRED` until a Fence.
 
 **How the plugin lets go** (`Unstage` of a volume mapped read-write):
 1. the device must be closed, else `Unavailable`;
-2. it reads one block: a client that Ceph cut off gets an error, and the outcome
-   is `UNSURE` even if nothing was left to write;
+2. it reads one block. If that fails, it asks the kernel to read the image's
+   header: `ESHUTDOWN` is Ceph's answer to a client on the blocklist, and to
+   nobody else. The outcome is then `UNSURE` even if nothing was left to write.
+   After any other error the device stays, and `Unstage` is `Unavailable`;
 3. it notes on disk that the attachment has ended, and that the flush began;
 4. it flushes the device;
 5. it suspends the dm device, which waits for the answer to every request under
@@ -642,9 +644,10 @@ The release is then `RELEASE_REQUIRED` until a Fence.
 | What happens | `Unstage` |
 |---|---|
 | Ceph does not answer | `Unavailable` after about 10 s, the device stays and runs. Goes on once Ceph answers |
-| the client is blocklisted, and still connected | `UNSURE`, settled: Ceph answered every request with an error |
-| the client was fenced, and its connection to Ceph was lost since | Ceph answers it nothing, as its user is gone: `Unavailable` until the host reboots, or somebody unmaps the device by force (`echo '<id> force' > /sys/bus/rbd/remove_single_major`). Then `UNSURE`, not settled |
-| the host rebooted with the volume mapped | `UNSURE`, not settled: what the guest had written last may never have left the host. This stays so if the volume is staged again |
+| a read fails, and the client is not blocklisted (a damaged object, caps that do not cover the host's address) | `Unavailable`, the device stays: its writes can still be flushed once the cause is gone |
+| the client is blocklisted, and Ceph answers it | `UNSURE`, settled: Ceph answered every request with an error |
+| the client was fenced, and has to authenticate again | its user is gone, so it may get no answer any more. The plugin cannot tell that from a cluster out of reach: `Unavailable` until the host reboots |
+| the host rebooted with the volume mapped | `UNSURE`, not settled: what the guest had written last may never have left the host. This stays so if the volume is staged again. That fails first, though, as the image's lock is still the old client's (*Locks* above) |
 | the plugin dies during the flush | `UNSURE`: the kernel reports a failed write once |
 | the state directory was lost | for a device that is still there `UNSURE`; for one that is gone the plugin cannot know, and says `NEVER_STAGED`. **Never delete the state directory of a host that had volumes** |
 

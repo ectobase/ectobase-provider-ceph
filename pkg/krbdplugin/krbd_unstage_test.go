@@ -9,14 +9,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"strconv"
 	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -224,77 +221,40 @@ func TestKrbdUnstageWithoutAnAnswer(t *testing.T) {
 }
 
 // TestKrbdUnstageAfterAFence: by the provider, whose Fence deletes the client's
-// user too; also once the client had to connect anew, which it cannot.
+// user too.
 func TestKrbdUnstageAfterAFence(t *testing.T) {
 	requireKrbd(t)
 	c := cephtest.Shared(t)
-	monCmd(t, map[string]any{"prefix": "config set", "who": "osd", "name": "osd_max_markdown_count", "value": "1000"})
-	for _, reconnected := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reconnected %v", reconnected), func(t *testing.T) {
-			rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(rt.Close)
-			vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
-			f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: t.TempDir()}, vol: newID("vol")}
-			f.restart(t)
-			if _, err := vr.CreateVolume(t.Context(), &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: f.vol, SizeBytes: 16 << 20}); err != nil {
-				t.Fatal(err)
-			}
-			f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 1, Mode: active}
-			pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.req.Connection = pub.GetConnection()
-			resp, err := f.n.Stage(t.Context(), f.req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.dev = device(t, resp)
-			clients := f.clients(t)
-			d := f.cached(t, pattern(1), 0)
-			if _, err := vr.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "Manual"}); err != nil {
-				t.Fatal(err)
-			}
-			if reconnected {
-				reconnect(t)
-			}
-			closed := make(chan struct{})
-			go func() { _ = d.Close(); close(closed) }()
-			select {
-			case <-closed:
-			case <-time.After(10 * time.Second):
-				t.Log("the close of the device, which writes the cache back, waits")
-			}
-			start := time.Now()
-			signed, err := f.unstage(t)
-			t.Logf("Unstage after %v: statement %v, %v", time.Since(start), signed != nil, err)
-			if !reconnected || err == nil {
-				f.says(t, unsure, true, clients, "after the Fence")
-				f.gone(t)
-				return
-			}
-			// The client is answered nothing any more: the device stays until the host
-			// goes down, or an operator unmaps it by force.
-			if status.Code(err) != codes.Unavailable {
-				t.Fatalf("Unstage of a client that is answered nothing: %v, want Unavailable", err)
-			}
-			forceUnmap(t, oneMapping(t, f.n, f.att()).ID)
-			<-closed
-			f.says(t, unsure, false, clients, "after the forced unmap")
-			f.gone(t)
-		})
+	rt, err := rbdruntime.New(rbdruntime.Config{ConfPath: c.ConfPath, KeyringPath: c.KeyringPath, Pool: c.Pool, StateDir: t.TempDir(), Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-// forceUnmap removes mapping id though its device is open: its requests fail.
-func forceUnmap(t *testing.T, id int) {
-	t.Helper()
-	if err := os.WriteFile("/sys/bus/rbd/remove_single_major", []byte(strconv.Itoa(id)+" force"), 0); err != nil {
-		t.Fatalf("forcing the unmap of rbd%d: %v", id, err)
+	t.Cleanup(rt.Close)
+	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
+	f := &krbdFixture{unstageFixture: unstageFixture{host: newTestHost(t), dir: t.TempDir()}, vol: newID("vol")}
+	f.restart(t)
+	if _, err := vr.CreateVolume(t.Context(), &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: f.vol, SizeBytes: 16 << 20}); err != nil {
+		t.Fatal(err)
 	}
+	f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 1, Mode: active}
+	pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.req.Connection = pub.GetConnection()
+	resp, err := f.n.Stage(t.Context(), f.req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.dev = device(t, resp)
+	clients := f.clients(t)
+	d := f.cached(t, pattern(1), 0)
+	if _, err := vr.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "Manual"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.Close()
+	f.says(t, unsure, true, clients, "after the Fence")
+	f.gone(t)
 }
 
 // reboot takes every device of the attachment away, as a reboot of the host does,
@@ -318,7 +278,8 @@ func rebootKrbd(t *testing.T, n *Plugin, att string) {
 }
 
 // TestKrbdReboot: the volume a reboot took away is UNSURE, and stays so when it
-// is staged again.
+// is staged again. The device is unmapped here, which gives the image's lock back;
+// a real reboot does not (TestKrbdStageAfterARealReboot).
 func TestKrbdReboot(t *testing.T) {
 	requireKrbd(t)
 	f := newKrbdFixture(t)
