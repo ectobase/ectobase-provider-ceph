@@ -59,6 +59,8 @@ type fakeKernel struct {
 	probeErr, flushErr error
 	// A Probe waits for probeHang.
 	probeHang chan struct{}
+	// A Flush waits for flushHang.
+	flushHang chan struct{}
 	// flushes counts the Flush calls, probes the Probe calls.
 	flushes, probes, unmaps int
 	// An Unmap waits for unmapHang, its mapping off the list: leaving has the user
@@ -232,10 +234,18 @@ func (k *fakeKernel) Probe(id int) error {
 	return k.probeErr
 }
 
-func (k *fakeKernel) Flush(string) error {
+func (k *fakeKernel) Flush(dev string) error {
+	k.mu.Lock()
+	k.flushes++
+	hang := k.flushHang
+	k.mu.Unlock()
+	if hang != nil { // as the real one, it has the device open meanwhile
+		k.dm.setOpen(filepath.Base(dev), true)
+		<-hang
+		defer k.dm.setOpen(filepath.Base(dev), false)
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.flushes++
 	return k.flushErr
 }
 

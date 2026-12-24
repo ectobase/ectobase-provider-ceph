@@ -327,6 +327,56 @@ func TestUnstageWithoutAnAnswer(t *testing.T) {
 	}
 }
 
+// TestAFlushWithoutAnAnswer: Ceph answered the read, and then no write of the flush.
+// The Unstage ends all the same, and the next one waits for that flush and keeps
+// what it said: the kernel says it once.
+func TestAFlushWithoutAnAnswer(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		err     error // the flush's, in the end
+		restart bool
+		want    corev1alpha1.ReleaseOutcome
+		flushes int // of all calls
+	}{
+		{"that succeeds in the end", nil, false, flushed, 2},
+		{"that fails in the end", syscall.EIO, false, unsure, 2},
+		{"of a plugin that died meanwhile", nil, true, unsure, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newUnstageFixture(t)
+			clients := f.clients(t)
+			answer := make(chan struct{})
+			f.k.set(func() { f.k.flushHang = answer })
+			for range 2 {
+				f.unavailable(t, "whose flush has no answer")
+				d, _ := f.k.dm.state(dmName(f.att()))
+				if r := f.record(); f.k.flushes != 1 || d.suspended || r.Flush != flushStarted || r.Drained {
+					t.Fatalf("%d flushes, suspended %v, record %+v; want one flush under way, and the device in place", f.k.flushes, d.suspended, r)
+				}
+			}
+			if c.restart {
+				f.restart(t)
+				f.unavailable(t, "while the dead plugin's flush has the device open")
+			}
+			f.k.set(func() { f.k.flushErr = c.err })
+			close(answer)
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+				if d, _ := f.k.dm.state(dmName(f.att())); !d.open {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("the flush does not end")
+				}
+			}
+			f.k.set(func() { f.k.flushErr, f.k.flushHang = nil, nil })
+			f.says(t, c.want, true, clients, "once Ceph answers")
+			if f.k.flushes != c.flushes || f.k.count() != 0 {
+				t.Fatalf("%d flushes, %d mappings left; want %d and none", f.k.flushes, f.k.count(), c.flushes)
+			}
+		})
+	}
+}
+
 // TestALostWriteStaysUnsure: the kernel reports a failed write of its cache
 // once. A later flush that succeeds does not bring the write back.
 func TestALostWriteStaysUnsure(t *testing.T) {

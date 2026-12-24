@@ -42,7 +42,7 @@ import (
 //  8. the statement is signed, with the certificate as it is now.
 //
 // What stands in the way decides the outcome:
-//   - Ceph does not answer (2, 5, 7), or a read fails for a reason that is not the
+//   - Ceph does not answer (2, 4, 5, 7), or a read fails for a reason that is not the
 //     client's exclusion (2): the mapping stays, and the call is Unavailable, until
 //     that is over. A plugin killed meanwhile goes on after its restart;
 //   - Ceph says that the client is blocklisted (2): a Fence cut it off. UNSURE;
@@ -201,6 +201,24 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 // the record with a change. ending: the attachment ends; else its device is only
 // made anew.
 func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending bool, save func(change func()) error) error {
+	flush := func() error {
+		return n.await(flushKey(att), n.opts.drainTimeout, func() error { return n.k.Flush(n.dm.Path(d.Name)) })
+	}
+	n.mu.Lock()
+	earlier := n.inKernel[flushKey(att)] != nil
+	n.mu.Unlock()
+	if earlier {
+		// A call before this one gave up on it, and it still has the device open. Its
+		// failure is told once; its success says nothing of what was written since.
+		if err := flush(); errors.Is(err, errNoAnswer) {
+			return fmt.Errorf("flushing %s: %w", d.Name, err)
+		} else if err != nil {
+			n.log.Error("flushing the device: writes the guest was told are done may be missing", "device", d.Name, "error", err)
+			if err := n.update(func() { rec.Unsure = true }); err != nil {
+				return err
+			}
+		}
+	}
 	if err := n.waitClosed(d.Name); err != nil {
 		return err
 	}
@@ -227,7 +245,10 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 	if err := faults.Hit("krbdplugin.unstage.started"); err != nil {
 		return err
 	}
-	failed := n.k.Flush(n.dm.Path(d.Name))
+	failed := flush()
+	if errors.Is(failed, errNoAnswer) && !refused {
+		return fmt.Errorf("flushing %s: %w", d.Name, failed) // the record says that its outcome is not known
+	}
 	if failed != nil {
 		n.log.Error("flushing the device: writes the guest was told are done may be missing", "device", d.Name, "error", failed)
 	}
@@ -244,6 +265,9 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 		rec.Drained, rec.Unsettled = true, rec.Unsettled || undrained != nil
 	})
 }
+
+// flushKey is the await key of attachment att's flush.
+func flushKey(att string) string { return "flush/" + att }
 
 // probe asks Ceph for a block of the read-write mapping in ms of attachment att:
 // errRefused if the client is blocklisted. slow is called once if

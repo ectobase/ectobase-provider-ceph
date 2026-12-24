@@ -691,6 +691,7 @@ binding's host.
 | What happens | `Unstage` |
 |---|---|
 | Ceph does not answer | `Unavailable` after about 10 s, the device stays and runs. Goes on once Ceph answers |
+| Ceph stops answering between the read and the flush, or during it | the same. The flush waits on in the kernel and has the device open; the next `Unstage` waits for that one, and keeps what it says |
 | a process that had the volume open was killed while Ceph did not answer | its requests are still under way, and each keeps the device open: `Unavailable` until Ceph has answered the last one. A host whose link was down asks an OSD again only after a while: 4 to 69 s after the link came back, measured on Linux 6.18, all of it in the kernel's client |
 | Ceph stops answering between the read and the unmap | `Unavailable` until the unmap is over, also after a restart of the plugin: the mapping is off the kernel's list by then, but its client lives. The host's other volumes do not wait |
 | the plugin is killed while an unmap waits for Ceph | the same: the kernel ends the unmap, and the killed process stays until then. The statement rests on step 6, which was over before the unmap began. The image's lock may stay with the dead client (below) |
