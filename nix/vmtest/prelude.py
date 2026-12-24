@@ -29,12 +29,13 @@ def put(m, path, content, mode="0644"):
 
 def caps(pool, ns, image, image_id, ro=False):
     """provider-ceph's rbdconn.Caps: an attachment's mon and osd caps."""
-    rw = "rx" if ro else "rwx"
+    read = "r class-read"
+    rw = read if ro else "rwx"
     at = f"pool={pool} namespace={ns} object_prefix"
     osd = ", ".join([
         f'allow pool={pool} namespace="" object_prefix rbd_info class rbd metadata_list',
-        f"allow rx {at} rbd_directory",
-        f"allow rx {at} rbd_id.{image}",
+        f"allow {read} {at} rbd_directory",
+        f"allow {read} {at} rbd_id.{image}",
         f"allow {rw} {at} rbd_header.{image_id}",
         f"allow {rw} {at} rbd_data.{image_id}.",
         f"allow {rw} {at} rbd_object_map.{image_id}",

@@ -179,7 +179,7 @@ func (f *handoffFixture) checkHandedOver(t *testing.T) {
 // a lost answer, is a no-op (test 5); the source is stale.
 func TestHandoffMovesWriterAuthority(t *testing.T) {
 	f := newHandoffFixture(t)
-	if caps := osdCaps(t, f.tgt); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow rx") {
+	if caps := osdCaps(t, f.tgt); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow r class-read") {
 		t.Fatalf("the staged target's caps: %s, want read-only", caps)
 	}
 	img, err := openAs(t, f.tgtKey, f.vol)

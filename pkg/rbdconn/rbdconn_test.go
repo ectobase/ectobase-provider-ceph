@@ -121,8 +121,8 @@ func TestCaps(t *testing.T) {
 		t.Fatalf("mon caps %q", mon)
 	}
 	want := `allow pool=volumes namespace="" object_prefix rbd_info class rbd metadata_list, ` +
-		"allow rx pool=volumes namespace=vol-1 object_prefix rbd_directory, " +
-		"allow rx pool=volumes namespace=vol-1 object_prefix rbd_id.disk, " +
+		"allow r class-read pool=volumes namespace=vol-1 object_prefix rbd_directory, " +
+		"allow r class-read pool=volumes namespace=vol-1 object_prefix rbd_id.disk, " +
 		"allow rwx pool=volumes namespace=vol-1 object_prefix rbd_header.1a2b3c, " +
 		"allow rwx pool=volumes namespace=vol-1 object_prefix rbd_data.1a2b3c., " +
 		"allow rwx pool=volumes namespace=vol-1 object_prefix rbd_object_map.1a2b3c"

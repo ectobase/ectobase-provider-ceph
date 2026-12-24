@@ -192,6 +192,8 @@ func WithoutKey(credential []byte) []byte {
 // directory (librbd asserts the namespace exists) and the image's id
 // object, read-only; its header, data and object-map objects, read-write
 // (watch, exclusive lock and object map updates are class calls on them).
+// Read-only is "r class-read" and not "rx": x covers the classes' methods that
+// write too, which break the lock, resize the image, or make a data object.
 // So the key cannot create images, nor raw objects of other names, nor reach
 // anything the provider keeps elsewhere.
 //
@@ -210,15 +212,16 @@ func WithoutKey(credential []byte) []byte {
 // the address passes. Without networks the caps hold from anywhere (an
 // import's user, on the provider's own host).
 func Caps(pool, ns, image, imageID string, networks []string, readOnly bool) (mon, osd string) {
+	const read = "r class-read"
 	rw := "rwx"
 	if readOnly {
-		rw = "rx"
+		rw = read
 	}
 	at := fmt.Sprintf("pool=%s namespace=%s object_prefix", pool, ns)
 	grants := []string{
 		fmt.Sprintf(`allow pool=%s namespace="" object_prefix rbd_info class rbd metadata_list`, pool),
-		fmt.Sprintf("allow rx %s rbd_directory", at),
-		fmt.Sprintf("allow rx %s rbd_id.%s", at, image),
+		fmt.Sprintf("allow %s %s rbd_directory", read, at),
+		fmt.Sprintf("allow %s %s rbd_id.%s", read, at, image),
 		fmt.Sprintf("allow %s %s rbd_header.%s", rw, at, imageID),
 		fmt.Sprintf("allow %s %s rbd_data.%s.", rw, at, imageID),
 		fmt.Sprintf("allow %s %s rbd_object_map.%s", rw, at, imageID),

@@ -48,14 +48,14 @@ scoped to one image, and to the host's storage addresses:
 ```
 mon 'allow r'
 osd 'allow pool=<pool> namespace="" object_prefix rbd_info class rbd metadata_list,
-     allow rx pool=<pool> namespace=<volume> object_prefix rbd_directory,
-     allow rx pool=<pool> namespace=<volume> object_prefix rbd_id.disk,
+     allow r class-read pool=<pool> namespace=<volume> object_prefix rbd_directory,
+     allow r class-read pool=<pool> namespace=<volume> object_prefix rbd_id.disk,
      allow rwx pool=<pool> namespace=<volume> object_prefix rbd_header.<image id>,
      allow rwx pool=<pool> namespace=<volume> object_prefix rbd_data.<image id>.,
      allow rwx pool=<pool> namespace=<volume> object_prefix rbd_object_map.<image id>'
 ```
 
-(each grant once per address of the host, with `network <ip>/32` or `/128`; `rx` instead of `rwx` for a read-only publish and for a migration
+(each grant once per address of the host, with `network <ip>/32` or `/128`; `r class-read` instead of `rwx` for a read-only publish and for a migration
 target until its Promote.) An address is no identity: a host made anew at
 the same address passes the check, so what stops it from using the earlier
 host's key is that the key was never given to it and is revoked by the

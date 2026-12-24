@@ -795,7 +795,7 @@ func TestRebindOfATargetDuringItsHandoff(t *testing.T) {
 	}
 	reset()
 	f.tgtKey = authorize(t, f.rt, next)
-	if caps := osdCapsOf(t, rbdconn.User(f.tgt, 2)); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow rx") {
+	if caps := osdCapsOf(t, rbdconn.User(f.tgt, 2)); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow r class-read") {
 		t.Fatalf("the rebound target's caps: %s, want read-only", caps)
 	}
 	expectReason(t, f.promote(t, f.rt), eristatus.ReasonStaleBindingRevision, "Promote on the earlier binding")

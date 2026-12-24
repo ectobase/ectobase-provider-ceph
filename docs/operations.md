@@ -183,7 +183,7 @@ The keys it hands out:
 
 | User | Caps |
 |---|---|
-| `client.ecto-<attachment>.<serial>` | `mon 'allow r'`; OSD: its image's objects only, from the authorized host's addresses only (README, *Security*); `rx` for a read-only publish, and for a migration target until its Promote |
+| `client.ecto-<attachment>.<serial>` | `mon 'allow r'`; OSD: its image's objects only, from the authorized host's addresses only (README, *Security*); `r class-read` for a read-only publish, and for a migration target until its Promote |
 | `client.ectoimport.<volume>.<attempt>` | the same, read-write, for one qcow2 import's `qemu-img`; revoked when the import attempt ends |
 
 ### Key types and the hosts' kernel
