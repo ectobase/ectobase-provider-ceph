@@ -59,6 +59,7 @@ type Runtime struct {
 	// writerHandoff: the capability is advertised
 	// (Config.ExperimentalWriterHandoff, on a qualified cluster).
 	writerHandoff bool
+	rangeCheck    rangeCheck
 }
 
 // New connects to Ceph and returns a Runtime. Close it.
@@ -99,6 +100,10 @@ func New(cfg Config) (*Runtime, error) {
 		calls:   calls{closing: make(chan struct{})},
 
 		sessionCache: sessionCache{maxAge: sessionsMaxAge},
+	}
+	if err := r.startClientRange(); err != nil {
+		c.close()
+		return nil, err
 	}
 	// Logs the blocklist expiry of the imports' users at startup; a
 	// failure is retried at the first revocation.

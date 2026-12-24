@@ -81,10 +81,8 @@ func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 	if _, err := img.CreateSnapshot("s1"); err != nil {
 		t.Fatal(err)
 	}
-	removeRangesLater(t, "192.0.2.20/32")
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, HostAddresses: []string{"192.0.2.20"}}); err != nil {
-		t.Fatalf("Fence: %v", err)
-	}
+	releaseLater(t, rt, id)
+	fence(t, rt, id, "HostLost")
 	_ = img.Close()
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatalf("Unpublish: %v", err)

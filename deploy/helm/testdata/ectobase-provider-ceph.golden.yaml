@@ -580,7 +580,6 @@ spec:
             - "--ceph-pool=ectobase"
             - "--ceph-user=ectobase"
             - "--experimental-volume-writer-handoff=false"
-            - "--fence-blocklists-hosts=false"
             - "--fence-session-grace=10s"
             - "--handover-deadline=5s"
             - "--import-min-throughput=1048576"

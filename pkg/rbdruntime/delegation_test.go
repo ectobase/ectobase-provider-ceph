@@ -204,7 +204,7 @@ func TestAStaleHostIsItsCells(t *testing.T) {
 	bound := holderAt(t, rt, publishReq(newAttachmentID(), id, 1, active), testHostAddr)
 	replaced := proto.CloneOf(bound.GetHost())
 	next := rebound(bound)
-	next.Host = &corev1alpha1.HostIncarnation{Name: replaced.GetName(), Uid: "host-a-uid-2"}
+	next.Host = &corev1alpha1.HostIncarnation{Name: replaced.GetName(), Uid: "host-a-uid-2", Generation: "gen-a-2"}
 	rebind(t, rt, next)
 	if err := unpublish(rt, bound.GetAttachmentId(), id); err != nil {
 		t.Fatal(err)

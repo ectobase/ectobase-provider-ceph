@@ -48,7 +48,7 @@ import (
 //     cannot leave an entry nobody owns either: a removal waits for it, and the
 //     entry stays in the record until the removal is done.
 //  3. An intended entry counts as if it stood. Whoever reads the record sees the
-//     obligation: a host-wide one refuses AuthorizeHost for the host, and a
+//     obligation: no client is given an address that one is for, and a
 //     release keeps an entry that any obligation is left on, intended or not. A
 //     released entry is not owed again while someone removes it (owing takes the
 //     entries' lock), so a removal lifts no newer fence.
@@ -287,8 +287,8 @@ type reconcileResult struct {
 	addErr error
 }
 
-// reconcile records the obligations owed, and brings the entries of keys (every
-// entry, when nil) to what their obligations need:
+// reconcile records the obligations owed, and brings the entries of these and of
+// keys (every entry, when nil) to what their obligations need:
 //   - one listed until cephLatest is installed;
 //   - one missing is added, and verified listed until cephLatest;
 //   - one listed shorter stays as it is: it is in force until it lapses,

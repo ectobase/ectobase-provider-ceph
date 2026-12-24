@@ -259,12 +259,12 @@ func (c *cluster) mon(cmd map[string]any) ([]byte, error) {
 }
 
 // ensureEntity creates cephx user entity with caps on the image imageID in
-// namespace ns (rbdconn.Caps), from networks, with a key of keyType (empty:
+// namespace ns (rbdconn.Caps), within where, with a key of keyType (empty:
 // the monitors' preferred type), or returns the key of the one that exists
 // with the same caps (errCapsConflict with others). Its errors never
 // contain the key.
-func (c *cluster) ensureEntity(entity, ns, imageID string, networks []string, readOnly bool, keyType string) (string, error) {
-	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, networks, readOnly)
+func (c *cluster) ensureEntity(entity, ns, imageID string, where rbdconn.Scope, readOnly bool, keyType string) (string, error) {
+	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, where, readOnly)
 	cmd := map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": entity,
@@ -285,22 +285,6 @@ func (c *cluster) ensureEntity(entity, ns, imageID string, networks []string, re
 		return "", fmt.Errorf("auth get-or-create %s: an answer without exactly one key", entity)
 	}
 	return users[0].Key, nil
-}
-
-// revokeUser revokes attachment id's cephx user number serial, if its caps are on
-// namespace ns (an attachment id released here may since have been
-// published on another volume, whose user this volume must leave alone): it
-// blocklists every monitor session of the user with block, ends the user's access
-// with end, and blocklists any session opened in between. end alone ends no
-// session: a client keeps its connections, and the service tickets it holds,
-// which carry its caps. A ticket that the monitors give after end has the caps of
-// then, also in exchange for an older one. An attachment's client is krbd,
-// which writes again once its entry is gone: block is a fence batch's,
-// until 2106 (fenceBatch.addHolder). It returns the addresses it
-// blocklisted. Without the user, a session it left is blocklisted all the
-// same: a revocation cut short after the user was deleted is finished.
-func (c *cluster) revokeUser(attachmentID string, serial int64, ns string, end func(entity string) error, block func(addrs []string) error) ([]string, error) {
-	return c.revokeEntity("client."+rbdconn.User(attachmentID, serial), ns, end, block)
 }
 
 // revokeImport revokes an import's user (revokeEntity), its sessions
@@ -324,8 +308,8 @@ func (c *cluster) deleteUser(entity string) error {
 }
 
 // exclude leaves cephx user entity rbdconn.ExcludedCaps; one that is gone stays so.
-func (c *cluster) exclude(entity, ns, imageID string, networks []string) error {
-	mon, osd := rbdconn.ExcludedCaps(c.pool, ns, imageID, networks)
+func (c *cluster) exclude(entity, ns, imageID string, where rbdconn.Scope) error {
+	mon, osd := rbdconn.ExcludedCaps(c.pool, ns, imageID, where)
 	_, err := c.mon(map[string]any{"prefix": "auth caps", "entity": entity, "caps": []string{"mon", mon, "osd", osd}})
 	if errno(err) == int(syscall.ENOENT) {
 		return nil
@@ -334,9 +318,9 @@ func (c *cluster) exclude(entity, ns, imageID string, networks []string) error {
 }
 
 // setCaps sets cephx user entity's caps to an attachment's of the image
-// imageID in namespace ns, from networks, read-only or read-write
+// imageID in namespace ns, within where, read-only or read-write
 // (rbdconn.Caps). The user must exist: auth caps never creates one.
-func (c *cluster) setCaps(entity, ns, imageID string, networks []string, readOnly bool) error {
+func (c *cluster) setCaps(entity, ns, imageID string, where rbdconn.Scope, readOnly bool) error {
 	ok, err := c.entityExists(entity)
 	if err != nil {
 		return err
@@ -344,7 +328,7 @@ func (c *cluster) setCaps(entity, ns, imageID string, networks []string, readOnl
 	if !ok {
 		return status.Errorf(codes.FailedPrecondition, "the attachment's user %s is gone (unpublished or fenced)", entity)
 	}
-	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, networks, readOnly)
+	mon, osd := rbdconn.Caps(c.pool, ns, ImageName, imageID, where, readOnly)
 	_, err = c.mon(map[string]any{"prefix": "auth caps", "entity": entity, "caps": []string{"mon", mon, "osd", osd}})
 	return err
 }
@@ -363,7 +347,9 @@ func mergeAddrs(have, addrs []string) []string {
 	return slices.Sorted(maps.Keys(set))
 }
 
-// revokeEntity is revokeUser for any entity name.
+// revokeEntity blocks the clients of cephx user entity (block), ends its rights with
+// end, and blocks the clients that came up meanwhile. It returns their addresses. A
+// user of the same name with caps outside ns is another's, and left alone.
 func (c *cluster) revokeEntity(entity, ns string, end func(entity string) error, block func(addrs []string) error) ([]string, error) {
 	exists, on, err := c.userOn(entity, ns)
 	if err != nil {
@@ -534,20 +520,32 @@ const quorumSettle = time.Minute
 
 // quorum returns the names of the monitors in quorum.
 func (c *cluster) quorum() ([]string, error) {
+	st, err := c.quorumStatus()
+	if err != nil {
+		return nil, err
+	}
+	return st.Names, nil
+}
+
+// quorumStatus has the monitors in quorum, and all of them.
+type quorumStatus struct {
+	Names  []string        `json:"quorum_names"`
+	Monmap json.RawMessage `json:"monmap"`
+}
+
+func (c *cluster) quorumStatus() (*quorumStatus, error) {
 	out, err := c.mon(map[string]any{"prefix": "quorum_status", "format": "json"})
 	if err != nil {
 		return nil, err
 	}
-	var qs struct {
-		Names []string `json:"quorum_names"`
-	}
-	if err := json.Unmarshal(out, &qs); err != nil {
+	st := &quorumStatus{}
+	if err := json.Unmarshal(out, st); err != nil {
 		return nil, fmt.Errorf("decoding quorum_status: %w", err)
 	}
-	if len(qs.Names) == 0 {
+	if len(st.Names) == 0 {
 		return nil, errors.New("quorum_status names no monitor in quorum")
 	}
-	return qs.Names, nil
+	return st, nil
 }
 
 // monSessions returns the client sessions of monitor name.

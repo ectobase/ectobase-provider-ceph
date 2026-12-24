@@ -29,6 +29,7 @@ import (
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/pinned"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/ocidisk"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 // writeChunk is how much of a raw disk is written at once: one RBD object.
@@ -446,10 +447,10 @@ func (r *Runtime) importIdentity(ioctx *rados.IOContext, dir, id, user string) (
 		return "", err
 	}
 	entity := "client." + user
-	key, err := r.cluster.ensureEntity(entity, id, imageID, nil, false, "")
+	key, err := r.cluster.ensureEntity(entity, id, imageID, rbdconn.Scope{}, false, "")
 	if errors.Is(err, errCapsConflict) {
 		if _, err = r.cluster.revokeImport(user, id); err == nil {
-			key, err = r.cluster.ensureEntity(entity, id, imageID, nil, false, "")
+			key, err = r.cluster.ensureEntity(entity, id, imageID, rbdconn.Scope{}, false, "")
 		}
 	}
 	if err != nil {

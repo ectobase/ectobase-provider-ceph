@@ -53,6 +53,11 @@ var (
 		Name: "ectobase_ceph_fence_obligations",
 		Help: "Outstanding fence obligations of the whole Ceph cluster, by the UID of the ComputeCell they count for (cell; empty: unknown), after every audit. Every provider of the cluster reports the same: take the max, not the sum, over providers.",
 	}, []string{"cell"})
+	// clientBlocks is no part of fenceObligations, and no limit holds for it.
+	clientBlocks = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "ectobase_ceph_client_blocks",
+		Help: "Blocklist entries that cut off a former client of a disk, in the whole Ceph cluster, after every audit. Every disk of a lost or crashed host leaves one, until an operator releases it (fence release). Every provider of the cluster reports the same: take the max, not the sum, over providers.",
+	})
 	fenceObligationLimit = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ectobase_ceph_fence_obligation_limit",
 		Help: "Outstanding fence obligations of one cell at which it gets no new authority, and its hosts are not Ready (--fence-obligation-limit).",
@@ -60,7 +65,7 @@ var (
 )
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(fenceIncidents, fenceIntegrityHealthy, fenceOpenIncidents, volumeIntegrityUnresolved, fenceObligations, fenceObligationLimit)
+	ctrlmetrics.Registry.MustRegister(fenceIncidents, fenceIntegrityHealthy, fenceOpenIncidents, volumeIntegrityUnresolved, fenceObligations, fenceObligationLimit, clientBlocks)
 	fenceIntegrityHealthy.Set(1)
 }
 
@@ -112,6 +117,7 @@ func setIntegrity(fi rbdruntime.FenceIntegrity) {
 	if fi.Obligations == nil {
 		return // The record is lost: how many there are is unknown.
 	}
+	clientBlocks.Set(float64(fi.ClientBlocks))
 	fenceObligations.Reset()
 	for cell, n := range fi.Obligations {
 		fenceObligations.WithLabelValues(cell).Set(float64(n))

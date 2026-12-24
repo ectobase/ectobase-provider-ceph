@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +35,46 @@ func TestConformanceWithoutDelegation(t *testing.T) { conform(t, false) }
 
 // restartedConn is a connection to the provider that runs now.
 type restartedConn struct{ grpc.ClientConnInterface }
+
+// suiteClients are the clients that the suite connected, by their names.
+type suiteClients struct {
+	mu sync.Mutex
+	in map[string]string // their volumes
+}
+
+func (c *suiteClients) connect(t *testing.T, rt *Runtime, credential, id string) string {
+	t.Helper()
+	name := connectAs(t, rt, credential, id)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.in == nil {
+		c.in = map[string]string{}
+	}
+	c.in[name] = id
+	return name
+}
+
+// excluded are the clients of volume id that the entries of its obligations cut off.
+// An entry of none of them is that of a holder whose clients nobody saw.
+func (c *suiteClients) excluded(t *testing.T, rt *Runtime, id string) []string {
+	t.Helper()
+	listed := blocklisted(t)
+	var names []string
+	for _, o := range obligationsOf(t, rt, id) {
+		entry, ok := strings.CutPrefix(o.Entry, "addr ")
+		if !ok || !slices.Contains(listed, entry) {
+			t.Fatalf("obligation %+v: want a blocklisted client", o)
+		}
+		c.mu.Lock()
+		for name, vol := range c.in {
+			if ip, err := addrIP(name); err == nil && vol == id && clientEntry(ip) == entry {
+				names = append(names, name)
+			}
+		}
+		c.mu.Unlock()
+	}
+	return names
+}
 
 func conform(t *testing.T, delegation bool) {
 	raw := ocitest.Pattern(1<<20, 41)
@@ -66,11 +107,6 @@ func conform(t *testing.T, delegation bool) {
 		t.Fatal(err)
 	}
 
-	// The Fence row with host_addresses blocklists these (documentation
-	// addresses); they are removed when the test ends. Its 198.51.100.0/24
-	// is refused: a lost host's addresses are single IPs.
-	ranges := []string{"192.0.2.10/32", "2001:db8::10/128"}
-	removeRangesLater(t, ranges...)
 	cfg := testConfig(t)
 	cfg.EnableDelegation = delegation
 	var rt *Runtime
@@ -88,6 +124,7 @@ func conform(t *testing.T, delegation bool) {
 	}
 	start()
 	t.Cleanup(func() { rt.Close() })
+	clients := &suiteClients{}
 	conformance.VolumeRuntime(t, conformance.VolumeRuntimeFixture{
 		Dial:             func(*testing.T) grpc.ClientConnInterface { return conn },
 		Restart:          func(*testing.T) { start() },
@@ -98,7 +135,10 @@ func conform(t *testing.T, delegation bool) {
 		InvalidSource:    ociSourceOf(invalid.Reference),
 		Eventually:       2 * time.Minute,
 		PollInterval:     200 * time.Millisecond,
-		HostAddresses:    []string{testHostAddr},
+		// The provider ignores host_addresses: it cuts off each holder by the
+		// address of its credential.
+		NoAddressFencing: true, ExcludesWithoutAddresses: true,
+		HostAddresses: []string{testHostAddr},
 		OpenIncident: func(t *testing.T, scope, volumeID string, host *corev1alpha1.HostIncarnation) func() {
 			return openIncident(rt)(t, scope, volumeID, host)
 		},
@@ -122,23 +162,10 @@ func conform(t *testing.T, delegation bool) {
 				return signed
 			},
 			Connect: func(t *testing.T, req *volumeruntimev1alpha1.AuthorizeHostRequest, credential []byte) string {
-				return connectAs(t, rt, string(credential), req.GetVolumeId())
+				return clients.connect(t, rt, string(credential), req.GetVolumeId())
 			},
-			Exclusions: func(t *testing.T, volumeID string) []string {
-				listed := blocklisted(t)
-				var clients []string
-				for _, o := range obligationsOf(t, rt, volumeID) {
-					client, ok := strings.CutPrefix(o.Entry, "addr ")
-					if ok && slices.Contains(clients, client) {
-						continue
-					}
-					if !ok || !slices.Contains(listed, client) {
-						t.Fatalf("obligation %+v: want a blocklisted client", o)
-					}
-					clients = append(clients, client)
-				}
-				return clients
-			},
+			ExcludesCredentials: true,
+			Exclusions:          func(t *testing.T, volumeID string) []string { return clients.excluded(t, rt, volumeID) },
 			// A Fence records the epoch only once the exclusion is in effect, so
 			// here it stops before both (TestNobodyWritesBesideAnUnfinishedFence
 			// has the other steps).
@@ -150,16 +177,6 @@ func conform(t *testing.T, delegation bool) {
 			},
 		},
 	})
-
-	listed := blocklistedRanges(t)
-	for _, want := range []string{"192.0.2.10:0/32", "[2001:db8::10]:0/128"} {
-		if !slices.Contains(listed, want) {
-			t.Errorf("the host_addresses row did not blocklist %s: %v", want, listed)
-		}
-	}
-	if slices.Contains(listed, "198.51.100.0:0/24") {
-		t.Errorf("the host_addresses row blocklisted the range 198.51.100.0/24: %v", listed)
-	}
 
 	// Every row cleaned up after itself: no volume namespace is left.
 	c := cephtest.Shared(t)

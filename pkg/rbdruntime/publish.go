@@ -72,7 +72,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if err != nil {
 			return err
 		}
-		if err := r.checkAdmission("Publish", id, nil); err != nil {
+		if err := r.checkAdmission("Publish", id); err != nil {
 			return err
 		}
 		if stored == nil {
@@ -103,8 +103,9 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 }
 
 // Unpublish releases an attachment for good, on its host's word (statement.go),
-// and deletes its users. It blocklists nobody. An attachment that is fenced or
-// released already, or that no host was given a credential for, needs no
+// and deletes its users. It blocklists nobody. An attachment
+// that is fenced or released already, or that no host was given a credential for,
+// needs no
 // statement; one that comes all the same ends the obligations of the clients it
 // says are gone. Neither does a migration target that no Promote began to give
 // write access (attachment.neverRaised): its host may be lost, and its credential
@@ -163,16 +164,13 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		if len(gone) == 0 {
 			return nil
 		}
-		if err := rec.fencesInEffect(id, func(att string, _ *attachment) bool { return slices.Contains(gone, att) }); err != nil {
-			return err
-		}
 		if !ended && req.GetEndsDelegation() == nil && slices.Contains(gone, att) {
 			err := r.letGo(ctx, l, rec, id, att, req.GetStatements())
 			if a := rec.Attachments[att]; reader && slices.Contains([]string{eristatus.ReasonReleaseRequired, eristatus.ReasonReleaseUnsure}, eristatus.Reason(err)) {
 				r.log.Info("a migration target that never could write is released without its host's word", "volume", id, "attachment", att, "clients", a.Clients)
 				// Nobody has to exclude them. What an incident excluded stays, until
 				// the host lets go of it.
-				a.Clients, a.Networks, err = nil, nil, nil
+				a.Clients, err = nil, nil
 			}
 			if err != nil {
 				return err
@@ -283,10 +281,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		if a.Released {
 			return held // it has no binding, and its Promote moves nothing
 		}
-		if err := a.checkBinding(att, req); err != nil {
-			return err
-		}
-		if err := r.checkHostFence(a.Binding.Networks); err != nil {
+		if err := r.promotable(att, a, req); err != nil {
 			return err
 		}
 		before := rec.Tracker
@@ -294,9 +289,6 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 		unfinished = rec.unfinished()
 		if held == nil && !changed {
 			return nil // promoted already: nothing new is granted
-		}
-		if held == nil {
-			held = rec.fencesInEffect(id, func(_ string, o *attachment) bool { return o.Epoch < a.Epoch })
 		}
 		if held != nil {
 			// The new writer would be refused while the fence integrity does not
@@ -321,7 +313,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			if err != nil {
 				return err
 			}
-			return r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.Networks, readOnly)
+			return r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.scope(), readOnly)
 		}
 		pending := a.RaisePending
 		if upgrade && (!a.UpgradeBegun || !pending) {
@@ -332,7 +324,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			}
 			rec.Tracker = promoted
 		}
-		if err := r.grantUnderFenceIntegrity(ctx, access{verb: "Promote", volume: id, networks: a.Binding.Networks, grant: func() error { return setCaps(false) }, undo: func() {
+		if err := r.grantUnderFenceIntegrity(ctx, access{verb: "Promote", volume: id, grant: func() error { return setCaps(false) }, undo: func() {
 			// Best effort: UpgradeBegun stands either way.
 			if err := setCaps(true); err != nil {
 				r.log.Warn("putting the target's caps back after a refused Promote", "volume", id, "attachment", att, "error", err)

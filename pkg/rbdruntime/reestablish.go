@@ -89,10 +89,10 @@ func (r *Runtime) ReestablishRecord(ctx context.Context, note string) (Reestabli
 		}
 		o := &obligations{Version: obligationsVersion, FSID: h.fsid, Entries: map[string]*fenceEntry{}}
 		for _, key := range slices.Sorted(maps.Keys(listed)) {
+			kind, addr, _ := strings.Cut(key, " ")
 			if !untilCephLatest(listed[key]) {
 				continue
 			}
-			kind, addr, _ := strings.Cut(key, " ")
 			o.Seq++
 			ref := &fenceRef{ID: newRecordID("", o.Seq), Seq: o.Seq, Pool: anyPool, Holder: holderRecovered, Reason: reasonReestablished, Since: now}
 			o.Entries[key] = &fenceEntry{Range: kind == "range", Addr: addr, Refs: map[string]*fenceRef{ref.ID: ref}, Installed: true}

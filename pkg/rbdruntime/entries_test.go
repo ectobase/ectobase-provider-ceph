@@ -6,7 +6,7 @@ package rbdruntime
 import (
 	"errors"
 	"fmt"
-	"strings"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,10 +25,6 @@ func impatient(t *testing.T) *Runtime {
 	cfg := testConfig(t)
 	cfg.LockTimeout = time.Second
 	return newRuntimeWith(t, cfg)
-}
-
-func hostFence(id string, upTo int64, hosts ...string) *volumeruntimev1alpha1.FenceRequest {
-	return &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: upTo, Reason: "HostLost", HostAddresses: hosts}
 }
 
 // recorded returns the entry key as the record has it, nil when it does not. The
@@ -51,8 +47,8 @@ func blocklistRm(t testing.TB, host string) {
 
 // TestAnIntendedFenceStandsAlready: while a Fence adds its entry to the
 // blocklist, the record is free, and says that the fence stands: another
-// process grants nothing at the address, a release of another obligation on the
-// entry keeps it, and a grant elsewhere is made.
+// process gives nobody an address in it, a release of another obligation on the
+// entry keeps it, and a grant is made.
 func TestAnIntendedFenceStandsAlready(t *testing.T) {
 	rt, other := newRuntime(t), impatient(t)
 	id := newReadyVolume(t, rt)
@@ -60,18 +56,7 @@ func TestAnIntendedFenceStandsAlready(t *testing.T) {
 	const host = "192.0.2.130"
 	key := "range " + host + "/32"
 
-	at := func(host string) *volumeruntimev1alpha1.AuthorizeHostRequest {
-		vol := newReadyVolume(t, rt)
-		pub := publishReq(newAttachmentID(), vol, 1, active)
-		if _, err := rt.Publish(t.Context(), pub); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = unpublish(rt, pub.GetAttachmentId(), vol) })
-		req := bindReq(pub)
-		req.Addresses = []string{host}
-		return req
-	}
-	fenced, healthy := at(host), at("192.0.2.131")
+	healthy := newBoundFixture(t, rt)
 
 	hit := false
 	defer faults.Set("rbdruntime.entries.recorded", func() error {
@@ -82,15 +67,11 @@ func TestAnIntendedFenceStandsAlready(t *testing.T) {
 		if _, ok := listedUntil(t)[host+":0/32"]; ok {
 			t.Error("the entry is listed already: the test shows nothing")
 		}
-		_, err := other.AuthorizeHost(t.Context(), fenced)
-		if got := eristatus.Reason(err); got != eristatus.ReasonHostNotAuthorized {
-			t.Errorf("AuthorizeHost at the address being fenced: %v, want %s", err, eristatus.ReasonHostNotAuthorized)
+		if o, err := other.readFenceRecord(); err != nil || !o.blocks(netip.MustParseAddr(host)) {
+			t.Errorf("a client could get the address being fenced (%v)", err)
 		}
-		if users := usersOf(t, fenced.GetAttachmentId()); len(users) != 0 {
-			t.Errorf("the refused AuthorizeHost made %v", users)
-		}
-		if _, err := other.AuthorizeHost(t.Context(), healthy); err != nil {
-			t.Errorf("AuthorizeHost at another address meanwhile: %v", err)
+		if _, err := other.AuthorizeHost(t.Context(), healthy.req); err != nil {
+			t.Errorf("AuthorizeHost meanwhile: %v", err)
 		}
 		// Needs the record's lock.
 		if _, _, err := other.FenceObligations(t.Context()); err != nil {
@@ -98,43 +79,12 @@ func TestAnIntendedFenceStandsAlready(t *testing.T) {
 		}
 		return nil
 	})()
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 	if !hit {
 		t.Fatal("the Fence did not pass between its record and its entry")
 	}
 	if o := obligationOf(t, rt, id, "host/"+host); !o.Installed || o.Until == nil {
 		t.Fatalf("the obligation after the Fence %+v, want it installed", o)
-	}
-}
-
-// TestAFenceRecordedDuringAGrantRefusesIt: a host-wide fence recorded after an
-// AuthorizeHost verified the record, and before it answers, refuses it, and the
-// user it made goes. So nobody gets a key for the address.
-func TestAFenceRecordedDuringAGrantRefusesIt(t *testing.T) {
-	rt, other := newRuntime(t), newRuntime(t)
-	id, lost := newReadyVolume(t, rt), newReadyVolume(t, rt)
-	releaseLater(t, rt, lost)
-	const host = "192.0.2.132"
-	pub := publishReq(newAttachmentID(), id, 1, active)
-	if _, err := rt.Publish(t.Context(), pub); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = unpublish(rt, pub.GetAttachmentId(), id) })
-	req := bindReq(pub)
-	req.Addresses = []string{host}
-	rt.granting = func() {
-		if _, err := other.Fence(t.Context(), hostFence(lost, 1, host)); err != nil {
-			t.Errorf("the Fence during the grant: %v", err)
-		}
-	}
-	resp, err := rt.AuthorizeHost(t.Context(), req)
-	rt.granting = nil
-	expectReason(t, err, eristatus.ReasonHostNotAuthorized, "an AuthorizeHost during which its host was fenced")
-	if len(resp.GetCredential()) > 0 {
-		t.Fatal("refused with a credential")
-	}
-	if users := usersOf(t, pub.GetAttachmentId()); len(users) != 0 {
-		t.Fatalf("the refused AuthorizeHost left %v", users)
 	}
 }
 
@@ -146,13 +96,13 @@ func TestAFenceIsNotOKBeforeItsEntryIsReadBack(t *testing.T) {
 	releaseLater(t, rt, id)
 	const host = "192.0.2.133"
 	reset := faults.Set("rbdruntime.entries.added", func() error { blocklistRm(t, host); return nil })
-	_, err := rt.Fence(t.Context(), hostFence(id, 1, host))
+	err := fenceRange(rt, id, 1, host)
 	reset()
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence whose entry is not listed after the add")
 	if o := obligationOf(t, rt, id, "host/"+host); o.Installed {
 		t.Fatalf("the obligation %+v is installed, and its entry is not listed", o)
 	}
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 	if o := obligationOf(t, rt, id, "host/"+host); !o.Installed || o.Until == nil {
 		t.Fatalf("the obligation after the Fence again %+v, want it installed", o)
 	}
@@ -176,7 +126,7 @@ func TestACrashLeavesTheEntryToTheNextAudit(t *testing.T) {
 			host := fmt.Sprintf("192.0.2.%d", 134+i)
 			key := "range " + host + "/32"
 			if c.release {
-				fence(t, rt, id, "HostLost", host)
+				fenceHost(t, rt, id, host)
 			}
 			o := FenceObligation{}
 			if c.release {
@@ -187,7 +137,7 @@ func TestACrashLeavesTheEntryToTheNextAudit(t *testing.T) {
 			if c.release {
 				_, err = rt.ReleaseFence(t.Context(), FenceRelease{Obligations: []string{o.ID}, AsOf: o.Seq, Evidence: EvidencePhysicallyFenced, Note: "crash test"})
 			} else {
-				_, err = rt.Fence(t.Context(), hostFence(id, 1, host))
+				err = fenceRange(rt, id, 1, host)
 			}
 			reset()
 			if err == nil {
@@ -224,12 +174,12 @@ func TestARemovalLiftsNoNewerFence(t *testing.T) {
 	releaseLater(t, rt, id)
 	const host = "192.0.2.138"
 	key := "range " + host + "/32"
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 	o := obligationOf(t, rt, id, "host/"+host)
 	hit := false
 	reset := faults.Set("rbdruntime.entries.removing", func() error {
 		hit = true
-		_, err := other.Fence(t.Context(), hostFence(id, 2, host))
+		err := fenceRange(other, id, 2, host)
 		if got := eristatus.Reason(err); got != eristatus.ReasonUnsupported {
 			t.Errorf("a Fence while its entry is being removed: %v, want it to wait, and fail with %s", err, eristatus.ReasonUnsupported)
 		}
@@ -243,7 +193,7 @@ func TestARemovalLiftsNoNewerFence(t *testing.T) {
 	if e := recorded(t, rt, key); e != nil {
 		t.Fatalf("the refused Fence left %+v", e)
 	}
-	if _, err := other.Fence(t.Context(), hostFence(id, 2, host)); err != nil {
+	if err := fenceRange(other, id, 2, host); err != nil {
 		t.Fatalf("the Fence after the removal: %v", err)
 	}
 	if until := listedUntil(t)[host+":0/32"]; !untilCephLatest(until) {
@@ -273,7 +223,7 @@ func TestAReleaseDuringAnAddLeavesNoEntry(t *testing.T) {
 		}
 		return nil
 	})
-	_, _ = rt.Fence(t.Context(), hostFence(id, 1, host))
+	_ = fenceRange(rt, id, 1, host)
 	reset()
 	if e := recorded(t, rt, key); e == nil || len(e.Refs) != 0 {
 		t.Fatalf("the entry in the record %+v, want it released, to be removed", e)
@@ -317,43 +267,37 @@ func TestManyFencesShareTheirPasses(t *testing.T) {
 }
 
 // TestAFenceAddsItsEntriesAtOnce: the monitors make about one OSD map a second. The
-// clients of a Fence, of several holders and with and without a session, and the
-// lost host's address go out in one pass.
+// entries of a Fence of several holders, each with several clients, go out in one
+// pass, one for each holder.
 func TestAFenceAddsItsEntriesAtOnce(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	var clients []string
+	var entries []string
 	for i, mode := range []corev1alpha1.GrantMode{active, target} {
 		req := publishReq("att-"+randHex(6), id, int64(i+1), mode)
 		bound := holderAt(t, rt, req, testHostAddr)
-		user, key, _ := strings.Cut(authorize(t, rt, bound), ":")
+		credential := authorize(t, rt, bound)
 		for range 2 { // As a read-only and a read-write mapping.
-			conn, err := cephtest.Shared(t).ConnectAs(user, key)
+			conn, err := cephtest.Shared(t).ConnectWith(credential)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer conn.Shutdown()
 		}
-		cs, err := clientsOf(rt, req.GetAttachmentId(), id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		clients = append(clients, cs...)
-	}
-	if len(clients) != 4 {
-		t.Fatalf("clients %v, want 4", clients)
+		entries = append(entries, clientEntry(addressOf(t, credential)))
 	}
 	passes := 0
 	defer faults.Set("rbdruntime.entries.recorded", func() error { passes++; return nil })()
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 2, Reason: "HostLost", HostAddresses: []string{"192.0.2.177"}}); err != nil {
-		t.Fatal(err)
-	}
+	fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 2, Reason: "HostLost"}, "of both holders")
 	l := listedUntil(t)
-	for _, addr := range append(clients, "192.0.2.177:0/32") {
+	for _, addr := range entries {
 		if _, ok := l[addr]; !ok {
 			t.Errorf("%s is not blocklisted", addr)
 		}
+	}
+	if n := len(obligationsOf(t, rt, id)); n != len(entries) {
+		t.Errorf("%d obligations, want one for each holder", n)
 	}
 	if passes != 1 {
 		t.Fatalf("the entries went out in %d passes, want 1", passes)

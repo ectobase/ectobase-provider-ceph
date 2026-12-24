@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -19,12 +20,12 @@ import (
 )
 
 func TestConnectionRoundTrip(t *testing.T) {
-	c := rbdconn.Connection{Pool: "rbd", Namespace: "vol-1", Image: "disk", MonHost: "[v2:10.0.0.1:3300]", FSID: "f5c9", User: "ecto-att.1", Key: "AQBk"}
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "vol-1", Image: "disk", MonHost: "[v2:10.0.0.1:3300]", FSID: "f5c9", User: "ecto-att.1", Key: "AQBk", Address: netip.MustParseAddr("100::7")}
 	want := &corev1alpha1.VolumeConnection{
 		Driver:     "ceph-rbd",
 		Handle:     "rbd/vol-1/disk",
 		Attributes: map[string]string{"mon_host": "[v2:10.0.0.1:3300]", "cluster_fsid": "f5c9"},
-		Credential: []byte("ecto-att.1:AQBk"),
+		Credential: []byte("ecto-att.1:AQBk:100::7"),
 	}
 	if got := c.Proto(); !proto.Equal(got, want) {
 		t.Fatalf("Proto() = %v, want %v", got, want)
@@ -40,7 +41,7 @@ func TestConnectionRoundTrip(t *testing.T) {
 
 func TestParseRejects(t *testing.T) {
 	good := func() *corev1alpha1.VolumeConnection {
-		return rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", User: "ecto-att.1", Key: "SECRETKEY"}.Proto()
+		return rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", User: "ecto-att.1", Key: "SECRETKEY", Address: netip.MustParseAddr("240.1.2.3")}.Proto()
 	}
 	cases := map[string]func(*corev1alpha1.VolumeConnection){
 		"another driver":          func(c *corev1alpha1.VolumeConnection) { c.Driver = "nvme-of" },
@@ -49,7 +50,9 @@ func TestParseRejects(t *testing.T) {
 		"no mon_host":             func(c *corev1alpha1.VolumeConnection) { delete(c.Attributes, "mon_host") },
 		"no credential":           func(c *corev1alpha1.VolumeConnection) { c.Credential = nil },
 		"a credential of no user": func(c *corev1alpha1.VolumeConnection) { c.Credential = []byte("SECRETKEY") },
-		"a credential of no key":  func(c *corev1alpha1.VolumeConnection) { c.Credential = []byte("ecto-att.1:") },
+		"a credential of no key":  func(c *corev1alpha1.VolumeConnection) { c.Credential = []byte("ecto-att.1::240.1.2.3") },
+		"no address":              func(c *corev1alpha1.VolumeConnection) { c.Credential = []byte("ecto-att.1:SECRETKEY") },
+		"no such address":         func(c *corev1alpha1.VolumeConnection) { c.Credential = []byte("ecto-att.1:SECRETKEY:240.1.2") },
 		"a line break in a value": func(c *corev1alpha1.VolumeConnection) { c.Attributes["mon_host"] = "m\nkeyring = /etc/shadow" },
 	}
 	for name, mutate := range cases {
@@ -73,10 +76,14 @@ func TestParseRejects(t *testing.T) {
 // TestParseWithoutKey: a stored connection, its credential removed, still
 // names its image; every other check holds.
 func TestParseWithoutKey(t *testing.T) {
-	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", User: "ecto-att.1", Key: "SECRETKEY"}.Proto()
+	address := netip.MustParseAddr("100::7")
+	c := rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "m", FSID: "f", User: "ecto-att.1", Key: "SECRETKEY", Address: address}.Proto()
 	c.Credential = rbdconn.WithoutKey(c.Credential)
+	if strings.Contains(string(c.Credential), "SECRETKEY") || rbdconn.WithoutKey([]byte("SECRETKEY")) != nil || rbdconn.WithoutKey([]byte("u:SECRETKEY")) != nil {
+		t.Fatal("WithoutKey keeps what may be a key")
+	}
 	got, err := rbdconn.ParseWithoutKey(c)
-	if err != nil || got.User != "ecto-att.1" || got.Handle() != "rbd/v/disk" || got.MonHost != "m" || got.FSID != "f" || got.Key != "" {
+	if err != nil || got.User != "ecto-att.1" || got.Handle() != "rbd/v/disk" || got.MonHost != "m" || got.FSID != "f" || got.Key != "" || got.Address != address {
 		t.Fatalf("ParseWithoutKey = %s (mon_host %s, fsid %s, key set %v), %v", got.Handle(), got.MonHost, got.FSID, got.Key != "", err)
 	}
 	c.Handle = "rbd/disk"
@@ -115,24 +122,27 @@ func TestIDsAndUsers(t *testing.T) {
 	}
 }
 
+// scope is a host at 192.0.2.7 and 2001:db8::7, under the address 240.1.2.3.
+var scope = rbdconn.Scope{Client: netip.MustParseAddr("240.1.2.3"), Networks: []string{"192.0.2.7/32", "2001:db8::7/128"}}
+
 // TestExcludedCaps: one read-only call on one object, from the host's addresses.
 func TestExcludedCaps(t *testing.T) {
-	mon, osd := rbdconn.ExcludedCaps("volumes", "vol-1", "1a2b3c", []string{"192.0.2.7/32"})
-	if mon != "allow r network 192.0.2.7/32" || osd != "allow pool=volumes namespace=vol-1 object_prefix rbd_header.1a2b3c class rbd get_size network 192.0.2.7/32" {
+	mon, osd := rbdconn.ExcludedCaps("volumes", "vol-1", "1a2b3c", rbdconn.Scope{Client: scope.Client, Networks: scope.Networks[:1]})
+	if mon != "allow r network 240.1.2.3/32" || osd != "allow pool=volumes namespace=vol-1 object_prefix rbd_header.1a2b3c class rbd get_size network 192.0.2.7/32" {
 		t.Fatalf("mon %q, osd %q", mon, osd)
 	}
 	if !rbdconn.CapsOn(osd, "volumes", "vol-1") || rbdconn.CapsOn(osd, "volumes", "vol-2") || !rbdconn.CapsExcluded(osd) {
 		t.Fatal("the excluded user is not known as the volume's")
 	}
 	for _, readOnly := range []bool{false, true} {
-		if _, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", nil, readOnly); rbdconn.CapsExcluded(osd) {
+		if _, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", rbdconn.Scope{}, readOnly); rbdconn.CapsExcluded(osd) {
 			t.Fatalf("the caps of an attachment, read-only %v, pass as an excluded one's", readOnly)
 		}
 	}
 }
 
 func TestCaps(t *testing.T) {
-	mon, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", nil, false)
+	mon, osd := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", rbdconn.Scope{}, false)
 	if mon != "allow r" {
 		t.Fatalf("mon caps %q", mon)
 	}
@@ -145,7 +155,7 @@ func TestCaps(t *testing.T) {
 	if osd != want {
 		t.Fatalf("osd caps\n%s\nwant\n%s", osd, want)
 	}
-	_, ro := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", nil, true)
+	_, ro := rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", rbdconn.Scope{}, true)
 	if strings.Contains(ro, "rw") {
 		t.Fatalf("read-only osd caps grant writes: %s", ro)
 	}
@@ -158,9 +168,10 @@ func TestCaps(t *testing.T) {
 		t.Error("CapsOn names another pool")
 	}
 
-	// Every grant names a network, for each network.
-	mon, osd = rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", []string{"192.0.2.7/32", "2001:db8::7/128"}, false)
-	if mon != "allow r network 192.0.2.7/32, allow r network 2001:db8::7/128" {
+	// The monitors' names the address that the client states; the OSDs' each name a
+	// network, for each network.
+	mon, osd = rbdconn.Caps("volumes", "vol-1", "disk", "1a2b3c", scope, false)
+	if mon != "allow r network 240.1.2.3/32" {
 		t.Fatalf("scoped mon caps %q", mon)
 	}
 	grants := strings.Split(osd, ", ")
@@ -168,7 +179,7 @@ func TestCaps(t *testing.T) {
 		t.Fatalf("%d scoped osd grants, want 6 per network: %s", len(grants), osd)
 	}
 	for i, g := range grants {
-		if want := " network " + []string{"192.0.2.7/32", "2001:db8::7/128"}[i/6]; !strings.HasSuffix(g, want) {
+		if want := " network " + scope.Networks[i/6]; !strings.HasSuffix(g, want) {
 			t.Errorf("grant %q, want it to end in %q", g, want)
 		}
 	}

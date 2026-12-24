@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -81,6 +82,17 @@ type mapping struct {
 // as spec is.
 func (m mapping) matches(s mapSpec) bool {
 	return m.Pool == s.Conn.Pool && m.Namespace == s.Conn.Namespace && m.Image == s.Conn.Image && m.User == s.User && m.ReadOnly == s.ReadOnly
+}
+
+// clientIP is the address that m's client states.
+func (m mapping) clientIP() (netip.Addr, error) {
+	name, err := rbdconn.ClientName(m.ClientAddr)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	hostPort, _, _ := strings.Cut(name, "/")
+	ap, err := netip.ParseAddrPort(hostPort)
+	return ap.Addr(), err
 }
 
 // kernel maps and unmaps RBD images.
@@ -209,7 +221,9 @@ func splitTop(s string) []string {
 
 // addString is what add_single_major takes: "<mons> <options> <pool>
 // <image> <snap>". The options name the user and the key's keyring
-// description, never the key.
+// description, never the key. ip= is the address that the client states as its own.
+// It is made up for the credential, and the monitors answer nobody who states
+// another (rbdconn.Caps). The kernel binds no socket to it.
 func addString(s mapSpec, key string, timeout time.Duration) (string, error) {
 	mons, err := monAddrs(s.Conn.MonHost)
 	if err != nil {
@@ -217,6 +231,14 @@ func addString(s mapSpec, key string, timeout time.Duration) (string, error) {
 	}
 	secs := max(int(math.Ceil(timeout.Seconds())), 1)
 	opts := []string{"name=" + s.User, "key=" + key, "noshare", "ms_mode=prefer-crc", "mount_timeout=" + strconv.Itoa(secs)}
+	if !s.Conn.Address.IsValid() {
+		return "", errors.New("the credential has no address for its client")
+	}
+	ip := s.Conn.Address.String()
+	if s.Conn.Address.Is6() {
+		ip = "[" + ip + "]"
+	}
+	opts = append(opts, "ip="+ip)
 	if s.Conn.FSID != "" {
 		opts = append(opts, "fsid="+s.Conn.FSID)
 	}

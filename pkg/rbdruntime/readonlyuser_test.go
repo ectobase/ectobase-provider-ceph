@@ -40,8 +40,7 @@ func TestAReaderChangesNothing(t *testing.T) {
 			if pub, err = publish(t, rt, req); err != nil {
 				t.Fatal(err)
 			}
-			user, key, _ := strings.Cut(string(pub.GetConnection().GetCredential()), ":")
-			conn, err := cephtest.Shared(t).ConnectAs(user, key)
+			conn, err := cephtest.Shared(t).ConnectWith(string(pub.GetConnection().GetCredential()))
 			if err != nil {
 				t.Fatal(err)
 			}

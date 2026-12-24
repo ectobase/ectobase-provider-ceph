@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"testing"
 	"time"
@@ -56,6 +57,7 @@ func testConfig(t testing.TB) Config {
 		// audit reinstalls every test's entries.
 		FenceAuditInterval: -1,
 		CellCA:             cellCAs.roots,
+		ClientRange:        testClients,
 		Log:                slog.New(slog.DiscardHandler),
 	}
 }
@@ -100,3 +102,7 @@ func dropVolume(t testing.TB, c *cluster, s *store, id string) {
 		t.Errorf("removing namespace %s: %v", id, err)
 	}
 }
+
+// testClients is where the addresses of the tests' clients are from: loopback
+// addresses, which a client of a test can have (cephtest.Cluster.ConnectWith).
+var testClients = netip.MustParsePrefix("127.64.0.0/10")

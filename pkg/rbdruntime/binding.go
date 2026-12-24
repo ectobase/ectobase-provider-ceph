@@ -17,8 +17,10 @@ import (
 	"github.com/ceph/go-ceph/rados"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 
@@ -30,7 +32,9 @@ import (
 // Host bindings (M4). Publish gives no access: an attachment gets a cephx
 // user only from AuthorizeHost, for the one host incarnation its cell
 // committed it to. The credential is the user's name and key, unique per
-// attachment and binding, its caps good only from the host's addresses.
+// attachment and binding, and an address that only its clients state
+// (clientaddr.go). Its caps are good only for clients that state it, from the
+// host's addresses.
 //
 // The attachment's record holds its newest binding, and what may still
 // work of the credentials before:
@@ -54,11 +58,12 @@ import (
 //     request for it restores nothing, even if the binding is refused now
 //     for an incident, a fence of its host or a missing address. The earlier
 //     credential's user is deleted; then revoked. Nobody is blocklisted;
-//  3. the serial of a user of its own is recorded (attachment.Serial): a
-//     user that comes to exist is always one the record names;
+//  3. the serial of a user of its own is recorded (attachment.Serial), and the
+//     address drawn for it: a user that comes to exist is always one the record names;
 //  4. the user is made, under the fence integrity check of every grant
 //     (admission.go);
-//  5. issued is recorded, and only then the credential answered.
+//  5. issued is recorded, with the address among those to block
+//     (attachment.Addresses), and only then the credential answered.
 //
 // The users' names are never reused, not even for the same binding after a
 // Fence or an incident: the monitors give a client that renews its tickets
@@ -79,15 +84,19 @@ const (
 
 // binding is an attachment's newest host binding.
 type binding struct {
-	Revision     int64  `json:"revision"`
-	HostName     string `json:"hostName"`
-	HostUID      string `json:"hostUID"`
-	CellUID      string `json:"cellUID"`
-	InstanceUID  string `json:"instanceUID"`
-	MachineEpoch int64  `json:"machineEpoch"`
-	ReadOnly     bool   `json:"readOnly,omitempty"`
-	// Networks are the host's addresses the user's caps name, as /32s and
-	// /128s, sorted. They are no part of the binding's identity.
+	Revision int64  `json:"revision"`
+	HostName string `json:"hostName"`
+	HostUID  string `json:"hostUID"`
+	// Generation is the host's. Address is the one that clients of the credential
+	// state: valid once there may be one.
+	Generation   string     `json:"generation"`
+	Address      netip.Addr `json:"address,omitzero"`
+	CellUID      string     `json:"cellUID"`
+	InstanceUID  string     `json:"instanceUID"`
+	MachineEpoch int64      `json:"machineEpoch"`
+	ReadOnly     bool       `json:"readOnly,omitempty"`
+	// Networks are the host's own addresses, which the user's caps name, as /32s
+	// and /128s, sorted. They are no part of the binding's identity.
 	Networks []string     `json:"networks"`
 	State    bindingState `json:"state"`
 	// Given: a credential was issued for it, whatever became of it since. The
@@ -99,30 +108,33 @@ type binding struct {
 // part of it, and the state and Given are the provider's.
 func (b *binding) same(o *binding) bool {
 	x, y := *b, *o
-	return x.Revision == y.Revision && x.HostName == y.HostName && x.HostUID == y.HostUID && x.CellUID == y.CellUID &&
+	return x.Revision == y.Revision && x.HostName == y.HostName && x.HostUID == y.HostUID && x.Generation == y.Generation && x.CellUID == y.CellUID &&
 		x.InstanceUID == y.InstanceUID && x.MachineEpoch == y.MachineEpoch && x.ReadOnly == y.ReadOnly
+}
+
+// host is the host that b names.
+func (b *binding) host() *corev1alpha1.HostIncarnation {
+	return &corev1alpha1.HostIncarnation{Name: b.HostName, Uid: b.HostUID, Generation: b.Generation}
+}
+
+// scope is where the credential of b works.
+func (b *binding) scope() rbdconn.Scope {
+	return rbdconn.Scope{Client: b.Address, Networks: b.Networks}
 }
 
 // newBinding is the binding a request names, checked.
 func newBinding(req *volumeruntimev1alpha1.AuthorizeHostRequest) (*binding, error) {
 	b := &binding{
-		Revision: req.GetBindingRevision(), HostName: req.GetHost().GetName(), HostUID: req.GetHost().GetUid(),
+		Revision: req.GetBindingRevision(), HostName: req.GetHost().GetName(), HostUID: req.GetHost().GetUid(), Generation: req.GetHost().GetGeneration(),
 		CellUID: req.GetCellUid(), InstanceUID: req.GetInstanceUid(), MachineEpoch: req.GetMachineEpoch(), ReadOnly: req.GetReadOnly(),
 	}
-	if err := validHost(b.HostName, b.HostUID); err != nil {
+	if err := subject.ValidateGeneration(req.GetHost()); err != nil {
 		return nil, err
 	}
 	if b.CellUID == "" || b.InstanceUID == "" || b.MachineEpoch < 1 || b.Revision < 1 {
 		return nil, status.Error(codes.InvalidArgument, "AuthorizeHost needs a cell_uid, an instance_uid, a machine_epoch and a binding_revision")
 	}
 	return b, nil
-}
-
-func validHost(name, uid string) error {
-	if name == "" || uid == "" {
-		return status.Error(codes.InvalidArgument, "a host-scoped request names its host incarnation: a name and a UID")
-	}
-	return nil
 }
 
 func refuse(reason, format string, args ...any) error {
@@ -133,7 +145,7 @@ func refuse(reason, format string, args ...any) error {
 // single IP, in a storage network when Config.StorageCIDRs names them. The
 // others are logged and left out.
 func (r *Runtime) hostNetworks(addrs []string) []string {
-	nets, refused := hostRanges(addrs, hostGuard{storage: r.cfg.StorageCIDRs})
+	nets, refused := hostRanges(addrs, r.cfg.StorageCIDRs)
 	for _, ref := range refused {
 		r.log.Warn("not authorizing a host's address", "addr", ref.addr, "why", ref.why)
 	}
@@ -204,11 +216,6 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 			return eristatus.ModeConflict("attachment %s is held as %v", att, held)
 		}
 		issued := !newer && a.Binding.State == bindingIssued
-		if mode == subject.Active {
-			if err := rec.fencesInEffect(id, func(_ string, o *attachment) bool { return o.Epoch < a.Epoch }); err != nil {
-				return err
-			}
-		}
 		if slices.Contains(rec.StaleHosts, staleHost(want.CellUID, want.HostUID)) {
 			return refuse(eristatus.ReasonStaleHostIncarnation, "host %s (%s) was replaced by a later incarnation", want.HostName, want.HostUID)
 		}
@@ -238,7 +245,7 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 			}
 			return callerOwn{refuse(eristatus.ReasonProviderNotReady, "host %s reports no storage address a credential can be scoped to", want.HostName)}
 		}
-		if err := r.checkAdmission("AuthorizeHost", id, want.Networks); err != nil {
+		if err := r.checkAdmission("AuthorizeHost", id); err != nil {
 			return err
 		}
 		credential, err = r.authorize(ctx, l, rec, rc, id, att, want.Networks)
@@ -272,6 +279,7 @@ func (r *Runtime) recordBinding(l *locked, rec *record, a *attachment, want *bin
 		a.Hosts = map[string]string{}
 	}
 	a.Hosts[host] = want.HostUID
+	a.forgetClients()
 	a.Binding = &next
 	if err := l.save(rec); err != nil {
 		return err
@@ -299,7 +307,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 		return faults.Hit("rbdruntime.authorize." + point)
 	}
 	credential := func(key string) []byte {
-		return rbdconn.Connection{User: rbdconn.User(att, a.Serial), Key: key}.Credential()
+		return rbdconn.Connection{User: rbdconn.User(att, a.Serial), Key: key, Address: b.Address}.Credential()
 	}
 	if err := faults.Hit("rbdruntime.authorize.read"); err != nil {
 		return nil, err
@@ -313,6 +321,9 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 			key, err := r.reissue(ctx, l, rec, id, att, imageID, networks)
 			if err != nil {
 				return nil, err
+			}
+			if o, err := r.readFenceRecord(); err == nil && o.blocks(b.Address) {
+				r.log.Error("the address of an attachment in use is blocked, but nobody cut it off: an attachment of another volume had the same one, or its Fence died. Its disk gets I/O errors until its Machine starts anew: the next credential has another address", "volume", id, "attachment", att, "host", b.HostName, "address", b.Address)
 			}
 			return credential(key), r.noteClients(l, rec, att)
 		}
@@ -352,14 +363,18 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 	if err := r.breakDeadLocks(l.ioctx, rec, id, att); err != nil {
 		return nil, r.notReady(err)
 	}
+	address, err := r.newAddress(rec)
+	if err != nil {
+		return nil, r.notReady(err)
+	}
 	// With the serial, before the credential exists: who may write, and that what
 	// an earlier binding's host said of its writes says nothing of this one's.
 	a.Outcome = ""
 	rec.setSubject(rc)
 	a.Serial++
 	a.RaisePending = false // It is of the user before.
-	b.Networks = networks
-	a.grantNetworks(networks)
+	b.Address, b.Networks = address, networks
+	where := b.scope()
 	if err := save("numbered"); err != nil {
 		return nil, err
 	}
@@ -376,11 +391,11 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 		}
 	}
 	var key string
-	err = r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, networks: b.Networks, undo: drop, grant: func() error {
+	err = r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, undo: drop, grant: func() error {
 		// A read-write MIGRATION_TARGET's user may only read until its
 		// Promote.
 		var err error
-		key, err = r.cluster.ensureEntity(a.entity(att), id, imageID, b.Networks, a.readOnlyCaps(), r.cfg.AttachmentKeyType)
+		key, err = r.cluster.ensureEntity(a.entity(att), id, imageID, where, a.readOnlyCaps(), r.cfg.AttachmentKeyType)
 		return err
 	}})
 	switch {
@@ -395,6 +410,8 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 		return nil, err
 	}
 	b.State, b.Given = bindingIssued, true
+	// Those of a credential that an incident ended stay: the host answers for all.
+	a.Addresses, a.Cut = append(a.Addresses, b.Address), false
 	if err := save("issued"); err != nil {
 		// No other call issues this serial: had one taken the lock over, it
 		// went on to the next.
@@ -402,7 +419,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 		return nil, err
 	}
 	r.sessionCache.forget()
-	r.log.Info("authorized the host", "volume", id, "attachment", att, "revision", b.Revision, "host", b.HostName, "hostUID", b.HostUID, "networks", b.Networks, "user", rbdconn.User(att, a.Serial))
+	r.log.Info("authorized the host", "volume", id, "attachment", att, "revision", b.Revision, "host", b.HostName, "hostUID", b.HostUID, "generation", b.Generation, "address", b.Address, "networks", b.Networks, "user", rbdconn.User(att, a.Serial))
 	return credential(key), nil
 }
 
@@ -432,7 +449,6 @@ func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, 
 		// Recorded first: the caps follow the record, whatever dies.
 		r.log.Info("the authorized host's addresses changed", "volume", id, "attachment", att, "from", a.Binding.Networks, "to", networks)
 		a.Binding.Networks = networks
-		a.grantNetworks(networks)
 		if err := l.save(rec); err != nil {
 			return "", err
 		}
@@ -447,7 +463,8 @@ func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, 
 	if !rbdconn.CapsOn(u.caps["osd"], r.cfg.Pool, id) {
 		return "", eristatus.Conflict("attachment %s has a credential elsewhere", att)
 	}
-	mon, osd := rbdconn.Caps(r.cfg.Pool, id, ImageName, imageID, networks, a.readOnlyCaps())
+	where := a.Binding.scope()
+	mon, osd := rbdconn.Caps(r.cfg.Pool, id, ImageName, imageID, where, a.readOnlyCaps())
 	if u.caps["mon"] == mon && u.caps["osd"] == osd {
 		return u.key, nil
 	}
@@ -457,8 +474,8 @@ func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, 
 	if err := l.save(rec); err != nil {
 		return "", err
 	}
-	if err := r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id, networks: networks,
-		grant: func() error { return r.cluster.setCaps(entity, id, imageID, networks, a.readOnlyCaps()) },
+	if err := r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id,
+		grant: func() error { return r.cluster.setCaps(entity, id, imageID, where, a.readOnlyCaps()) },
 		undo:  func() { r.restoreCaps(entity, u.caps) },
 	}); err != nil {
 		return "", err
@@ -544,11 +561,6 @@ func (c *sessionCache) forget() {
 // unused credential leaves (revokeUnused).
 const reasonIncident = "IntegrityIncident"
 
-// errAmbiguousClient: a client of the image has no monitor session, so
-// nobody can tell whose it is, and another attachment of the volume has a
-// credential too.
-var errAmbiguousClient = errors.New("a client of the image has no monitor session to tell whose it is")
-
 // revokeBinding deletes the users of attachment att's earlier bindings, whose
 // hosts let go.
 func (r *Runtime) revokeBinding(id, att string, a *attachment) error {
@@ -558,206 +570,6 @@ func (r *Runtime) revokeBinding(id, att string, a *attachment) error {
 		}
 	}
 	return r.deleteUsers(id, att, a)
-}
-
-// revokeUsers revokes the cephx users of attachment att, 1 to a.Serial
-// (revokeUser). The last is the one a credential was given of; an earlier
-// one exists only if a call made it after it lost the volume's lock: nobody
-// has its key. Once the revocation is recorded as done (not authorized),
-// the clients are cut off and are not looked for again: a user's
-// monitor session may outlast it, and must not be fenced anew after its
-// obligation was released.
-//
-// The users are deleted. With keep, a Fence's, the one whose key a host has stays,
-// and is left with what keep gives it. One that a call may still give more caps
-// (RaisePending) is deleted all the same: that call may have lost the volume's
-// lock and come after the Fence, and only a user that is gone gets none.
-func (r *Runtime) revokeUsers(att string, a *attachment, b *fenceBatch, keep func(entity string) error) ([]string, error) {
-	ns, holder := b.volume, attachmentHolder(att)
-	var cut []string
-	for s := int64(1); s <= a.Serial; s++ {
-		last := s == a.Serial
-		if !last || !a.authorized() {
-			u, err := r.cluster.user("client." + rbdconn.User(att, s))
-			if err != nil {
-				return nil, err
-			}
-			if u == nil || !rbdconn.CapsOn(u.caps["osd"], r.cfg.Pool, ns) || (keep != nil && last && a.UserKept) {
-				continue
-			}
-		}
-		end := r.cluster.deleteUser
-		if keep != nil && last && a.given() && a.Binding.State == bindingIssued && !a.RaisePending {
-			end = keep
-			a.UserKept = true
-		} else if keep != nil && last {
-			r.log.Warn("the fenced user is deleted, not kept: a call may still be giving it caps. Its host cannot let go of the volume if its client has to log in again", "volume", ns, "attachment", att, "user", rbdconn.User(att, s))
-		}
-		addrs, err := r.cluster.revokeUser(att, s, ns, end, b.addHolder(holder))
-		if err != nil {
-			return nil, err
-		}
-		if last {
-			a.saw(addrs)
-		}
-		cut = append(cut, addrs...)
-	}
-	return cut, nil
-}
-
-// exclude revokes attachment att's credential for an incident (revokeUnused) and
-// cuts every client of it off, and returns once that is verified; the caller
-// saves the record. A client is
-//   - one with a monitor session as the attachment's user;
-//   - a watcher or lock owner of the image that such a session, or
-//     attachment.Clients, names; or that no session names while no other
-//     attachment has a credential;
-//   - one in attachment.Clients that shows no sign of life: unmapped, or on
-//     a host that is cut off.
-//
-// Each is a fence obligation until 2106, for it may be a running kernel
-// client (obligations.go), and its lock is broken once its entry is
-// verified, so the next holder does not wait for it.
-//
-// A watcher or lock owner that may be the attachment's or another's fails the
-// call (errAmbiguousClient) after Config.FenceSessionGrace.
-//
-// What it cannot see is a client that had no session at any repeat of
-// AuthorizeHost, and has none, no watch and no lock now: its tickets work,
-// from the host's addresses, until they expire (docs/operations.md).
-func (r *Runtime) exclude(ctx context.Context, l *locked, rec *record, id, att string) error {
-	a := rec.Attachments[att]
-	b := r.newFenceBatch(ctx, rec, id, reasonIncident, 0)
-	add := b.addHolder(attachmentHolder(att))
-	cut, err := r.revokeUsers(att, a, b, nil)
-	if err != nil {
-		return err
-	}
-	if !a.authorized() {
-		// Cut off before, and nobody had the key of a user deleted now.
-		return b.establish()
-	}
-	if err := faults.Hit("rbdruntime.exclude.user"); err != nil {
-		return err
-	}
-	a.Clients = mergeAddrs(a.Clients, cut)
-	known := map[string]bool{}
-	for _, c := range a.Clients {
-		known[c] = true
-	}
-	header, clients, err := r.cluster.imageClients(l.ioctx)
-	if err != nil {
-		return err
-	}
-	shared := rec.othersAuthorized(att)
-	listed, err := r.cluster.blocklistEntries()
-	if err != nil {
-		return err
-	}
-	// mine are the attachment's; dead those cut off until 2106 already, by
-	// whatever call (one of this that died, say).
-	var mine, dead, unknown []imageClient
-	judge := func(cs []imageClient) error {
-		unknown = nil
-		entities, err := r.sessionEntities()
-		if err != nil {
-			return err
-		}
-		for _, c := range cs {
-			addr, err := canonAddr(c.addr)
-			if err != nil {
-				return err
-			}
-			entity, session := entities[c.gid]
-			switch {
-			case known[addr] || a.owned(att, entity):
-				mine = append(mine, c)
-			case !session && untilCephLatest(listed["addr "+addr]):
-				dead = append(dead, c)
-			case !session && !shared:
-				mine = append(mine, c)
-			case !session:
-				unknown = append(unknown, c)
-			}
-		}
-		return nil
-	}
-	if err := judge(clients); err != nil {
-		return err
-	}
-	if len(unknown) > 0 {
-		time.Sleep(r.cfg.FenceSessionGrace)
-		if err := judge(unknown); err != nil {
-			return err
-		}
-	}
-	if len(unknown) > 0 {
-		return fmt.Errorf("%w, though another attachment of the volume has a credential: %s %s at %s", errAmbiguousClient, unknown[0].what, unknown[0].name(), unknown[0].addr)
-	}
-	last := a.Clients
-	for _, c := range mine {
-		r.log.Info("blocklisting a client of a revoked credential", "volume", id, "attachment", att, "client", c.name(), "addr", c.addr, "what", c.what)
-		last = mergeAddrs(last, []string{c.addr})
-	}
-	if err := add(last); err != nil {
-		return err
-	}
-	if err := b.establish(); err != nil {
-		return err
-	}
-	if err := r.cluster.blocklisted(len(b.keys)); err != nil {
-		return err
-	}
-	if err := faults.Hit("rbdruntime.exclude.cut"); err != nil {
-		return err
-	}
-	for _, c := range slices.Concat(mine, dead) {
-		if c.cookie == "" {
-			continue
-		}
-		if err := breakLock(l.ioctx, header, c); err != nil {
-			return err
-		}
-		r.log.Info("broke the exclusive lock of a client cut off", "volume", id, "attachment", att, "owner", c.locker, "addr", c.addr)
-	}
-	a.cutOff()
-	r.sessionCache.forget()
-	return nil
-}
-
-// othersAuthorized reports whether an attachment other than att may have a
-// working credential.
-func (r *record) othersAuthorized(att string) bool {
-	for o, a := range r.Attachments {
-		if o != att && !a.Released && a.authorized() {
-			return true
-		}
-	}
-	return false
-}
-
-// imageClients returns the image's header object, and its watchers and the
-// owners of its exclusive lock, but for the provider itself.
-func (c *cluster) imageClients(ioctx *rados.IOContext) (string, []imageClient, error) {
-	ws, err := c.watchers(ioctx)
-	if err != nil {
-		return "", nil, err
-	}
-	var out []imageClient
-	for _, w := range ws {
-		out = append(out, imageClient{gid: w.Id, addr: w.Addr, what: "watcher"})
-	}
-	header, lockers, err := imageLockers(ioctx)
-	if err != nil {
-		return "", nil, err
-	}
-	self := c.self()
-	for _, o := range lockers {
-		if uint64(o.gid) != self {
-			out = append(out, o)
-		}
-	}
-	return header, out, nil
 }
 
 // breakLock breaks the exclusive lock c owns on the image's header.
@@ -772,13 +584,20 @@ func breakLock(ioctx *rados.IOContext, header string, c imageClient) error {
 	return nil
 }
 
+// promotable checks that a, whose id is att, can be promoted for the host and
+// generation that req names.
+func (r *Runtime) promotable(att string, a *attachment, req *volumeruntimev1alpha1.PromoteRequest) error {
+	host := req.GetHost()
+	if err := subject.ValidateGeneration(host); err != nil {
+		return err
+	}
+	return a.checkBinding(att, req)
+}
+
 // checkBinding checks the binding a Promote names against the authorized
 // one.
 func (a *attachment) checkBinding(att string, req *volumeruntimev1alpha1.PromoteRequest) error {
 	host, b := req.GetHost(), a.Binding
-	if err := validHost(host.GetName(), host.GetUid()); err != nil {
-		return err
-	}
 	switch {
 	case b == nil:
 		return refuse(eristatus.ReasonHostNotAuthorized, "attachment %s is authorized on no host", att)
@@ -786,8 +605,8 @@ func (a *attachment) checkBinding(att string, req *volumeruntimev1alpha1.Promote
 		return refuse(eristatus.ReasonStaleBindingRevision, "attachment %s is bound at revision %d, not %d", att, b.Revision, req.GetBindingRevision())
 	case b.State != bindingIssued:
 		return refuse(eristatus.ReasonHostNotAuthorized, "attachment %s has no credential at revision %d", att, b.Revision)
-	case req.GetBindingRevision() != b.Revision || host.GetName() != b.HostName || host.GetUid() != b.HostUID:
-		return refuse(eristatus.ReasonHostNotAuthorized, "attachment %s is authorized on host %s (%s) at revision %d", att, b.HostName, b.HostUID, b.Revision)
+	case req.GetBindingRevision() != b.Revision || !proto.Equal(host, b.host()):
+		return refuse(eristatus.ReasonHostNotAuthorized, "attachment %s is authorized on host %s (%s), generation %s, at revision %d", att, b.HostName, b.HostUID, b.Generation, b.Revision)
 	}
 	return nil
 }
@@ -801,12 +620,13 @@ func (a *attachment) checkBinding(att string, req *volumeruntimev1alpha1.Promote
 // One that a client uses stays, and its workload runs on: what it may have
 // written, or read, is the incident's to resolve, and cutting it off would
 // add an outage to it. In use means a monitor session as its user, or a
-// watcher or lock owner of the image that may be the attachment's.
+// watcher or lock owner of the image that states its address. One that nobody sees,
+// a mapping under way say, is cut off with it (Runtime.cut).
 //
 // The auditor calls it at every audit while an incident is open, so one
 // that a crash cut short is finished.
 func (r *Runtime) revokeUnused(ctx context.Context) error {
-	refused := func(volume string) error { return r.checkAdmission("the credentials", volume, nil) }
+	refused := func(volume string) error { return r.checkAdmission("the credentials", volume) }
 	ids, err := r.volumeIDs()
 	if err != nil {
 		return err
@@ -835,11 +655,11 @@ func (r *Runtime) revokeUnused(ctx context.Context) error {
 				if a.Released || !a.authorized() {
 					continue
 				}
-				used, err := r.inUse(l, att)
+				used, err := r.inUse(l, a, att)
 				if err == nil && !used && len(a.Clients) > 0 {
 					// Used before: its client may be between monitors.
 					time.Sleep(r.cfg.FenceSessionGrace)
-					used, err = r.inUse(l, att)
+					used, err = r.inUse(l, a, att)
 				}
 				if err != nil {
 					return err
@@ -853,7 +673,7 @@ func (r *Runtime) revokeUnused(ctx context.Context) error {
 				if err := l.save(rec); err != nil {
 					return err
 				}
-				if err := r.exclude(ctx, l, rec, id, att); err != nil {
+				if err := r.cut(ctx, l, rec, id, []string{att}, reasonIncident, 0, false); err != nil {
 					return err
 				}
 				if err := l.save(rec); err != nil {
@@ -870,71 +690,30 @@ func (r *Runtime) revokeUnused(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// inUse reports whether a client uses attachment att's credential, or may.
-func (r *Runtime) inUse(l *locked, att string) (bool, error) {
-	entities, err := r.sessionEntities()
+// inUse reports whether a client uses attachment att's credential.
+func (r *Runtime) inUse(l *locked, a *attachment, att string) (bool, error) {
+	ss, err := r.cluster.sessions()
 	if err != nil {
 		return false, err
 	}
-	for _, e := range entities {
-		if owner, ok := rbdconn.AttachmentOf(e); ok && owner == att {
+	for _, s := range ss {
+		if a.owned(att, s.Entity) {
 			return true, nil
 		}
 	}
-	_, clients, err := r.cluster.imageClients(l.ioctx)
+	ws, err := r.cluster.watchers(l.ioctx)
 	if err != nil {
 		return false, err
 	}
-	for _, c := range clients {
-		if _, session := entities[c.gid]; !session {
-			// Nobody can tell whose it is.
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// fencedHost returns a host-wide fence that stands on one of networks: a
-// range obligation of any pool, or a whole host's (ip:0/0,
-// Config.FenceBlocklistsHosts); "" when none does.
-func (o *obligations) fencedHost(networks []string) string {
-	hosts := map[string]bool{}
-	for _, n := range networks {
-		if p, err := netip.ParsePrefix(n); err == nil {
-			hosts[p.Addr().String()] = true
-		}
-	}
-	for _, key := range slices.Sorted(maps.Keys(o.Entries)) {
-		e := o.Entries[key]
-		if len(e.Refs) == 0 {
-			continue
-		}
-		if e.Range {
-			p, err := parseRange(e.Addr)
-			if err != nil {
-				continue
-			}
-			for h := range hosts {
-				if p.Contains(netip.MustParseAddr(h)) {
-					return key
-				}
-			}
-			continue
-		}
-		if ip, err := addrIP(e.Addr); err == nil && hosts[ip.String()] && wholeHost(e.Addr) {
-			return key
-		}
-	}
-	return ""
-}
-
-// wholeHost reports whether a client address stands for every client of its
-// IP: ip:0/0.
-func wholeHost(addr string) bool {
-	a, err := canonAddr(addr)
+	_, owners, err := imageLockers(l.ioctx)
 	if err != nil {
-		return false
+		return false, err
 	}
-	ip, err := addrIP(a)
-	return err == nil && a == netip.AddrPortFrom(ip, 0).String()+"/0"
+	for _, w := range ws {
+		owners = append(owners, imageClient{addr: w.Addr})
+	}
+	return slices.ContainsFunc(owners, func(c imageClient) bool {
+		ip, err := addrIP(c.addr)
+		return err == nil && slices.Contains(a.Addresses, ip)
+	}), nil
 }

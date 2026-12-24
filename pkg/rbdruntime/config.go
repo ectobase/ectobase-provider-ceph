@@ -105,20 +105,15 @@ type Config struct {
 	// configuration database (a daemon's ceph.conf). Default
 	// DefaultBlocklistDuration.
 	BlocklistDuration time.Duration
-	// FenceBlocklistsHosts makes Fence also blocklist the whole IP address
-	// (ip:0/0) of every client it blocklists, whatever the fence's reason.
-	// That cuts off any other client of the host too, and every other
-	// volume's kernel clients on it, so it is off by default; the provider's own
-	// IP is never blocklisted. Core's host_addresses (a lost host's,
-	// blocklisted as ranges: fenceHosts) covers the recovery of a lost host
-	// without it.
-	FenceBlocklistsHosts bool
-	// StorageCIDRs, when set, are the networks a lost host's addresses
-	// (FenceRequest.host_addresses) must be in to be blocklisted: the
-	// hosts' storage networks. An address outside every one is logged and
-	// skipped. Empty: any address (that is a single IP, and neither the
-	// provider's nor the cluster's).
+	// StorageCIDRs, when set, are the hosts' storage networks. A credential is good
+	// from the addresses of its host in them only; the others are logged and left
+	// out. Empty: from every address that its host reports.
 	StorageCIDRs []netip.Prefix
+	// ClientRange is where the addresses made up for the clients are drawn from
+	// (clientaddr.go). No host, storage network or Ceph daemon may have an address
+	// in it, and every VolumePool of the cluster needs the same. Default 100::/64 or
+	// 240.0.0.0/4, by the address family of the monitors.
+	ClientRange netip.Prefix
 	// ImportMinThroughput, in bytes per second, is the least a layer
 	// download must average over every ImportThroughputWindow after
 	// ImportThroughputGrace, else the attempt fails (transiently): a
@@ -129,11 +124,10 @@ type Config struct {
 	ImportMinThroughput    int64
 	ImportThroughputWindow time.Duration
 	ImportThroughputGrace  time.Duration
-	// FenceSessionGrace is how long Fence waits before it judges again a
-	// watcher or lock owner of the image without a monitor session: a live
-	// holder hunting for a monitor during a failover has none for a moment,
-	// and is spared if it has one by then, unless it is fenced. Default
-	// DefaultFenceSessionGrace.
+	// FenceSessionGrace is how long the provider waits, while an incident is open,
+	// before it looks again whether a credential that was used before is in use
+	// (revokeUnused): a client hunting for a monitor during a failover has no
+	// session for a moment. Default DefaultFenceSessionGrace.
 	FenceSessionGrace time.Duration
 	// ImportTimeout bounds one import attempt, from the source's
 	// resolution to the end of its conversion. Default DefaultImportTimeout.

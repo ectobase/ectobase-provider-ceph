@@ -92,19 +92,26 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		return nil
 	})
 	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "The least time a revoked import user's qemu-img (a librbd client) stays on the OSD blocklist; the time is read from the cluster: the OSDs' ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl, plus 30m (logged at startup as \"blocklist expiry\"). A Fence blocklists an attachment's (krbd) client until 2106, the latest expiry Ceph represents, until its host says it is gone or an operator releases it (fence release).")
-	fs.BoolVar(&c.ceph.FenceBlocklistsHosts, "fence-blocklists-hosts", false, "Fence also blocklists each fenced client's whole IP (ip:0/0), cutting off every client of that host, for every fence reason (a lost host's addresses from core are blocklisted without it).")
-	fs.Func("storage-cidr", "A storage network (CIDR) of the hosts; repeatable. When set, a lost host's Fence blocklists only its addresses inside one; others are logged and skipped. None: any single address.", func(v string) error {
-		p, err := netip.ParsePrefix(v)
+	fs.Func("storage-cidr", "A storage network (CIDR) of the hosts; repeatable. When set, a credential is good only from its host's addresses inside one, and a host without any gets none. None: any single address.", func(v string) error {
+		p, err := parseNetwork(v)
 		if err != nil {
 			return err
-		}
-		if p != p.Masked() {
-			return fmt.Errorf("%s has host bits set; the network is %s", v, p.Masked())
 		}
 		c.ceph.StorageCIDRs = append(c.ceph.StorageCIDRs, p)
 		return nil
 	})
-	fs.DurationVar(&c.ceph.FenceSessionGrace, "fence-session-grace", rbdruntime.DefaultFenceSessionGrace, "How long Fence waits before it judges again a client of the image without a monitor session (a live holder may be between monitors).")
+	fs.Func("client-range", "The network that the addresses made up for the clients of disks are drawn from, the same for every VolumePool of the Ceph cluster: no host, storage network or Ceph daemon may have an address in it. Empty: 100::/64 or 240.0.0.0/4, by the address family of the monitors.", func(v string) error {
+		if v == "" {
+			return nil
+		}
+		p, err := parseNetwork(v)
+		if err == nil && p.Addr().BitLen()-p.Bits() < 16 {
+			err = fmt.Errorf("%s is too small: at least 16 bits have to be free", v)
+		}
+		c.ceph.ClientRange = p
+		return err
+	})
+	fs.DurationVar(&c.ceph.FenceSessionGrace, "fence-session-grace", rbdruntime.DefaultFenceSessionGrace, "How long the provider waits, while a fence incident is open, before it looks again whether a credential that was used before is in use: its client may be between monitors.")
 	fs.DurationVar(&c.ceph.PurgeBudget, "purge-budget", rbdruntime.DefaultPurgeBudget, "How long one DeleteVolume purges before it answers Unavailable and leaves the rest to the next call.")
 	fs.DurationVar(&c.ceph.SnapshotReapInterval, "snapshot-reap-interval", rbdruntime.DefaultSnapshotReapInterval, "How often every volume's snapshots (a holder's: ectobase makes none) are removed; negative: only at Publish, Unpublish and Fence.")
 	fs.Int64Var(&c.ceph.ImportMinThroughput, "import-min-throughput", rbdruntime.DefaultImportMinThroughput, "Bytes per second a layer download must average over each --import-throughput-window after --import-throughput-grace; negative: no floor.")
@@ -167,4 +174,13 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		}
 		return c, nil
 	}
+}
+
+// parseNetwork parses a CIDR network, without host bits.
+func parseNetwork(v string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(v)
+	if err == nil && p != p.Masked() {
+		err = fmt.Errorf("%s has host bits set; the network is %s", v, p.Masked())
+	}
+	return p, err
 }

@@ -81,7 +81,7 @@ func TestPublishRefusedWhenAnIncidentOpensBeforeTheGrant(t *testing.T) {
 	releaseLater(t, rt, id)
 	const host = "192.0.2.90"
 	key := "range " + host + "/32"
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 	removeOwed := func() {
 		monCmd(t, map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": host + "/32"})
 	}
@@ -149,7 +149,7 @@ func TestAnIncidentDuringAGrantRefusesIt(t *testing.T) {
 	releaseLater(t, rt, id)
 	const host = "192.0.2.91"
 	key := "range " + host + "/32"
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 
 	var ins []FenceIncident
 	rt.granting = func() {
@@ -199,7 +199,7 @@ func TestAnIncidentDuringAPromoteRefusesIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	const host = "192.0.2.140"
-	fence(t, rt, fenced, "HostLost", host)
+	fenceHost(t, rt, fenced, host)
 	caps := func() string {
 		u, err := rt.cluster.user("client." + rbdconn.User(tgt, 1))
 		if err != nil || u == nil {
@@ -262,7 +262,7 @@ func TestPromoteRefusedWhileFenceIntegrityIsNotHealthy(t *testing.T) {
 	releaseLater(t, rt, fenced)
 	const host = "192.0.2.92"
 	key := "range " + host + "/32"
-	fence(t, rt, fenced, "HostLost", host)
+	fenceHost(t, rt, fenced, host)
 	rt.beforeGrant = func() error {
 		monCmd(t, map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": host + "/32"})
 		return nil
@@ -284,7 +284,7 @@ func TestPromoteRefusedWhileFenceIntegrityIsNotHealthy(t *testing.T) {
 	expectAuthorizationRefused(t, rt, publishReq(a, running, 1, active), "the running workload's while the incident is open")
 	other := newReadyVolume(t, rt)
 	releaseLater(t, rt, other)
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: other, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"192.0.2.93"}}); err != nil {
+	if err := fenceRange(rt, other, 1, "192.0.2.93"); err != nil {
 		t.Fatalf("a Fence of another volume while the incident is open: %v", err)
 	}
 	c := newAttachmentID()
@@ -359,7 +359,7 @@ func TestLostFenceRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	const host = "192.0.2.94"
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{host}}); err != nil {
+	if err := fenceRange(rt, id, 1, host); err != nil {
 		t.Fatal(err)
 	}
 	a := newAttachmentID()
@@ -372,7 +372,7 @@ func TestLostFenceRecord(t *testing.T) {
 	if _, err := rt.AuditFences(t.Context()); !errors.Is(err, errRecordLost) {
 		t.Fatalf("an audit of a lost record: %v, want errRecordLost", err)
 	}
-	_, err = rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"192.0.2.95"}})
+	err = fenceRange(rt, id, 1, "192.0.2.95")
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence while the record is lost")
 	if err := unpublish(rt, a, id); err != nil {
 		t.Fatalf("an Unpublish while the record is lost: %v", err)
@@ -510,7 +510,7 @@ func resolveVolume(t testing.TB, rt *Runtime, incident string, vols ...string) {
 // out of band, and returns the incident the audit opens.
 func removedEntryIncident(t testing.TB, rt *Runtime, id, host string) FenceIncident {
 	t.Helper()
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 	monCmd(t, map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": host + "/32"})
 	in := auditFor(t, rt, "range "+host+"/32")
 	if in.ID == "" || !slices.Equal(in.Volumes, []string{id}) || in.AllVolumes {
@@ -528,8 +528,7 @@ func inUseTarget(t *testing.T, rt *Runtime, att, id string, epoch int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, key, _ := strings.Cut(string(pub.GetConnection().GetCredential()), ":")
-	conn, err := cephtest.Shared(t).ConnectAs(user, key)
+	conn, err := cephtest.Shared(t).ConnectWith(string(pub.GetConnection().GetCredential()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +647,7 @@ func TestVolumeRestrictionRaisedBeforeTheGrant(t *testing.T) {
 	releaseLater(t, rt, id)
 	const host = "192.0.2.98"
 	key := "range " + host + "/32"
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 	b, c := newAttachmentID(), publishReq(newAttachmentID(), id, 2, active)
 	if _, err := rt.Publish(t.Context(), c); err != nil {
 		t.Fatal(err)

@@ -6,7 +6,6 @@ package rbdruntime
 import (
 	"errors"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ceph/go-ceph/rados"
@@ -29,8 +28,7 @@ func (f *handoverFixture) lost(t *testing.T, rt *Runtime) error {
 // reader is a client of the target's host, with its session and its tickets.
 func (f *handoverFixture) reader(t *testing.T) *rados.IOContext {
 	t.Helper()
-	user, key, _ := strings.Cut(f.tgtKey, ":")
-	conn, err := cephtest.Shared(t).ConnectAs(user, key)
+	conn, err := cephtest.Shared(t).ConnectWith(f.tgtKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +180,7 @@ func TestAPromoteAndTheReleaseOfItsTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The monitor's own answer: setCaps asks first whether the user is there.
-		mon, osd := rbdconn.Caps(f.rt.cfg.Pool, f.vol, ImageName, image, nil, false)
+		mon, osd := rbdconn.Caps(f.rt.cfg.Pool, f.vol, ImageName, image, rbdconn.Scope{}, false)
 		_, err := f.rt.cluster.mon(map[string]any{"prefix": "auth caps", "entity": "client." + rbdconn.User(f.tgt, 1), "caps": []string{"mon", mon, "osd", osd}})
 		if !errors.Is(err, rados.ErrNotFound) {
 			t.Fatalf("caps for a deleted user: %v, want ENOENT", err)

@@ -23,15 +23,15 @@
 // request as it was received, and the record's new state is stored in the same
 // write as the volume's, before the call is OK. This is where a delegation is
 // enforced: whose call it is, and up to which epoch. delegation.go has what the
-// provider adds, hostexclusion.go when a lost host counts as excluded, limit.go
+// provider adds, clientaddr.go the address that each credential comes with, limit.go
 // how many obligations one cell may have outstanding.
 //
 // A sourced volume is imported asynchronously from an OCI disk artifact
 // (package ocidisk). Each attachment gets its own cephx user
 // client.ecto-<attachment> whose caps cover only the objects of its
-// volume's image, and no monitor command but reads (rbdconn.Caps). Fence
-// takes the fenced holders' caps and blocklists their sessions, and,
-// for a lost host, every client at the host's addresses, until 2106 (the
+// volume's image, and no monitor command but reads (rbdconn.Caps). It also has an
+// address made up for it, which every client that uses it states. Fence takes the
+// fenced holders' caps and blocklists their addresses, until 2106 (the
 // latest expiry Ceph represents): each entry is a fence obligation,
 // recorded in the Ceph cluster's one fence record (home.go), checked by
 // an auditor, and removed only on evidence: the statement of the client's host,

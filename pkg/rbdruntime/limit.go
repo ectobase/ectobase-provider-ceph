@@ -16,11 +16,16 @@ import (
 // rewrites and each grant reads, and an entry on the OSD blocklist, which every
 // OSD map carries. A cell that makes them without end slows all others down.
 //
-// At the limit, a cell gets no new authority and adds none itself: its new
-// Publish, a Delegate for it, a newer host binding of a credential in use, and
-// its own Fence are refused, and its hosts are not Ready (AssessHosts). Nothing
-// that takes authority away waits for it: central's Fence, Unfence and release of
-// a base grant, and every Unpublish, also a cell's. Those may go past the limit.
+// At the limit, a cell gets no new authority: its new Publish, a Delegate for it,
+// and a newer host binding of a credential in use are refused, and its hosts are not
+// Ready (AssessHosts). Nothing that takes authority away waits for it: no Fence,
+// Unfence or Unpublish is refused, also not a cell's. Those may go past the limit.
+//
+// The entry that cuts off an attachment's clients counts only until it was read back.
+// From then on it owes nothing: it needs no word of a host, and no operator, however
+// long it stands. Else a cell would get no more authority after that many of its
+// attachments were on hosts that crashed. How many stand is told apart
+// (FenceIntegrity.ClientBlocks).
 
 // cellOf is the UID of the cell that an obligation of holder counts for: of an
 // attachment, the one it was authorized in; else the one the volume is, or was
@@ -46,15 +51,20 @@ func (r *record) cellOf(holder string) string {
 	return cell
 }
 
-// byCell counts the standing obligations by cell.
-func (o *obligations) byCell() map[string]int {
-	n := map[string]int{}
+// byCell counts the standing obligations by cell, but for the entries in effect that
+// cut off an attachment's clients, which blocks counts.
+func (o *obligations) byCell() (n map[string]int, blocks int) {
+	n = map[string]int{}
 	for _, e := range o.Entries {
+		if e.Installed && e.ofClients() && len(e.Refs) > 0 {
+			blocks++
+			continue
+		}
 		for _, ref := range e.Refs {
 			n[ref.Cell]++
 		}
 	}
-	return n
+	return n, blocks
 }
 
 // checkObligationLimit refuses a call that gives cell authority while cell is
@@ -67,45 +77,13 @@ func (r *Runtime) checkObligationLimit(cell string) error {
 	if err != nil {
 		return err
 	}
-	return r.withinLimit(o.byCell()[cell], 0)
-}
-
-// withinLimit refuses a call of a cell with have obligations that adds adding.
-func (r *Runtime) withinLimit(have, adding int) error {
-	if have < r.cfg.FenceObligationLimit && have+adding <= r.cfg.FenceObligationLimit {
+	n, _ := o.byCell()
+	if n[cell] < r.cfg.FenceObligationLimit {
 		return nil
 	}
-	return callerOwn{refuse(eristatus.ReasonProviderNotReady, "%s", limitMessage(have, r.cfg.FenceObligationLimit))}
+	return callerOwn{refuse(eristatus.ReasonProviderNotReady, "%s", limitMessage(n[cell], r.cfg.FenceObligationLimit))}
 }
 
 func limitMessage(have, limit int) string {
-	return fmt.Sprintf("the cell has %d outstanding fence obligations, and its limit is %d: a storage operator releases them on evidence (fence release)", have, limit)
-}
-
-// checkFenceLimit refuses cell's own Fence of volume id while cell is at the
-// limit, or if its addresses go past it. One that was taken before (again) is
-// not refused when it is repeated, unless it names more addresses.
-func (r *Runtime) checkFenceLimit(cell, id, reason string, upTo int64, again bool, addrs []string) error {
-	o, err := r.readFenceRecord()
-	if err != nil {
-		return err
-	}
-	owed := map[string]bool{}
-	for key, e := range o.Entries {
-		for _, ref := range e.Refs {
-			if ref.Pool == r.cfg.Pool && ref.Volume == id && ref.Reason == reason && ref.UpTo == upTo {
-				again, owed[key] = true, true
-			}
-		}
-	}
-	adding := 0
-	for _, n := range hostRangesOf(addrs) {
-		if !owed["range "+n] {
-			adding++
-		}
-	}
-	if again && adding == 0 {
-		return nil
-	}
-	return r.withinLimit(o.byCell()[cell], adding)
+	return fmt.Sprintf("the cell has %d outstanding fence obligations, and its limit is %d: each ends once its block is in effect (the Fence repeated, or an audit), or when a storage operator releases it on evidence (fence release)", have, limit)
 }

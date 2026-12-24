@@ -36,7 +36,7 @@ func tenant(t *testing.T, rt *Runtime, id string) (att string, conn *rados.Conn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err = cephtest.Shared(t).ConnectAs(rbdconn.User(att, 1), c.Key)
+	conn, err = cephtest.Shared(t).ConnectWith(string(c.Credential()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestReadOnlyKeyCannotWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := c.ConnectAs(rbdconn.User(att, 1), key.Key)
+	conn, err := c.ConnectWith(string(key.Credential()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,11 +308,17 @@ type writer struct {
 
 func newWriter(t *testing.T, conn *rados.Conn, id string) *writer {
 	t.Helper()
-	w := &writer{ioctx: tenantIOContext(t, conn, id), oid: "rbd_data." + imageIDOf(t, id) + ".0000000000000000"}
+	w := writerOf(t, conn, id)
 	if err := w.write(); err != nil {
 		t.Fatalf("the tenant's write before the revocation: %v", err)
 	}
 	return w
+}
+
+// writerOf is newWriter of a client that may not write.
+func writerOf(t *testing.T, conn *rados.Conn, id string) *writer {
+	t.Helper()
+	return &writer{ioctx: tenantIOContext(t, conn, id), oid: "rbd_data." + imageIDOf(t, id) + ".0000000000000000"}
 }
 
 func (w *writer) write() error { return w.ioctx.Write(w.oid, []byte("tenant"), 0) }

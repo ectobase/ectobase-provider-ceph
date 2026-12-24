@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -80,6 +82,18 @@ type fakeKernel struct {
 type fakeMap struct {
 	spec   mapSpec
 	config string
+	// stated, when set, is what the client states whatever the options say.
+	stated netip.Addr
+}
+
+// states is the address that m's client states: ip= of its options.
+func (m fakeMap) states() netip.Addr {
+	if m.stated.IsValid() {
+		return m.stated
+	}
+	_, ip, _ := strings.Cut(m.config, ",ip=")
+	ip, _, _ = strings.Cut(ip, ",")
+	return netip.MustParseAddr(strings.Trim(ip, "[]"))
 }
 
 // String prints m by its spec's String: fmt would print the unexported
@@ -213,7 +227,7 @@ func (k *fakeKernel) Mappings() ([]mapping, error) {
 		}
 		user, ro, excl := configInfo(m.config)
 		out = append(out, mapping{ID: id, Pool: m.spec.Conn.Pool, Namespace: m.spec.Conn.Namespace, Image: m.spec.Conn.Image, User: user, ReadOnly: ro, Exclusive: excl,
-			ClientAddr: fmt.Sprintf("192.0.2.9:0/%d", 1000+id), ClientID: fmt.Sprintf("client%d", 4000+id), Dev: fakeDev(id), Size: fakeSize})
+			ClientAddr: netip.AddrPortFrom(m.states(), 0).String() + fmt.Sprintf("/%d", 1000+id), ClientID: fmt.Sprintf("client%d", 4000+id), Dev: fakeDev(id), Size: fakeSize})
 	}
 	return out, nil
 }

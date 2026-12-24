@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -120,7 +121,6 @@ func TestTwoRuntimesFenceAgainstAuthorize(t *testing.T) {
 		}
 		var credential []byte
 		var errs [2]error
-		addr := lostAddr()
 		both(rts, func(i int, rt *Runtime) {
 			errs[i] = retried(t.Context(), func() error {
 				if i == 0 {
@@ -128,7 +128,7 @@ func TestTwoRuntimesFenceAgainstAuthorize(t *testing.T) {
 					credential = resp.GetCredential()
 					return err
 				}
-				_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "HostLost", HostAddresses: []string{addr}, Delegation: refOf(d)})
+				_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "HostLost", Delegation: refOf(d)})
 				return err
 			})
 		})
@@ -148,7 +148,9 @@ func TestTwoRuntimesFenceAgainstAuthorize(t *testing.T) {
 			_, err = rt.AuthorizeHost(t.Context(), cellBind(pub, testHostAddr))
 			expectReason(t, err, eristatus.ReasonFenced, "AuthorizeHost of the fenced epoch")
 		}
-		obligationOf(t, rts[0], id, "host/"+addr)
+		if obs := obligationsOf(t, rts[0], id); (len(obs) == 1) != (errs[0] == nil) {
+			t.Fatalf("obligations %+v; want one if a credential was given (%v)", obs, errs[0])
+		}
 	}
 	t.Logf("the grant came first in %d rounds, the Fence in %d", crossed[true], crossed[false])
 }
@@ -157,20 +159,21 @@ func TestTwoRuntimesFenceAgainstAuthorize(t *testing.T) {
 // at once, an audit after each: no obligation is lost, and every entry is listed.
 func TestTwoRuntimesShareTheFenceRecord(t *testing.T) {
 	rts := twoRuntimes(t)
-	type fenced struct{ id, addr string }
+	type fenced struct{ id, att string }
 	var all [2][]fenced
 	for i := range all {
 		for range 6 {
 			id := newReadyVolume(t, rts[i])
 			releaseLater(t, rts[i], id)
-			all[i] = append(all[i], fenced{id, lostAddr()})
+			att, _ := publishKey(t, rts[i], id, 1)
+			all[i] = append(all[i], fenced{id, att})
 		}
 	}
 	var errs [2]error
 	both(rts, func(i int, rt *Runtime) {
 		for _, f := range all[i] {
 			if errs[i] = retried(t.Context(), func() error {
-				_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{f.addr}})
+				_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.id, UpToEpoch: 1, Reason: "HostLost"})
 				return err
 			}); errs[i] != nil {
 				return
@@ -183,12 +186,12 @@ func TestTwoRuntimesShareTheFenceRecord(t *testing.T) {
 	if errs[0] != nil || errs[1] != nil {
 		t.Fatalf("Fences at once: %v, %v", errs[0], errs[1])
 	}
-	listed := blocklistedRanges(t)
+	listed := listedUntil(t)
 	seqs := map[uint64]bool{}
 	for i := range all {
 		for _, f := range all[i] {
-			o := obligationOf(t, rts[1-i], f.id, "host/"+f.addr)
-			if !o.Installed || !slices.Contains(listed, f.addr+":0/32") {
+			o := obligationOf(t, rts[1-i], f.id, attachmentHolder(f.att))
+			if !o.Installed || !untilCephLatest(listed[strings.TrimPrefix(o.Entry, "addr ")]) {
 				t.Errorf("the entry of %+v is not in force", o)
 			}
 			if seqs[o.Seq] {

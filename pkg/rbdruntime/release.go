@@ -49,7 +49,8 @@ type FenceObligation struct {
 	Volume string
 	// Cell is the UID of the ComputeCell it counts for (limit.go), if known.
 	Cell string
-	// Holder is attachment/<id>, client/<gid> or host/<ip>.
+	// Holder is attachment/<id>, or client/<gid> or host/<ip> of an entry that was
+	// adopted.
 	Holder string
 	Reason string
 	UpTo   int64

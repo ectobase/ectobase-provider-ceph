@@ -41,7 +41,7 @@ func TestRevocationToleratesAMonitorDown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := c.ConnectAs(rbdconn.User(att, 1), key.Key)
+	conn, err := c.ConnectWith(string(key.Credential()))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ceph/go-ceph/rados"
@@ -24,8 +23,7 @@ import (
 // and is gone without giving it back. It returns the client's name.
 func deadOwner(t *testing.T, rt *Runtime, credential, id string) string {
 	t.Helper()
-	user, key, _ := strings.Cut(credential, ":")
-	conn, err := cephtest.Shared(t).ConnectAs(user, key)
+	conn, err := cephtest.Shared(t).ConnectWith(credential)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -78,9 +78,9 @@ func isTarget(req *volumepluginv1alpha1.StageRequest) bool {
 var errUnverified = errors.New("refusing to touch a device that is not the staging's")
 
 // verifyMapping reads mapping id from sysfs anew and checks that it is
-// spec's: its pool, namespace, image, user and read-only, and, read-write,
-// that it is exclusive. A block operation on a mapping is made only after
-// this check.
+// spec's: its pool, namespace, image, user and read-only, the address that its
+// client states, by which the provider would cut it off, and, read-write, that it is
+// exclusive. A block operation on a mapping is made only after this check.
 func (n *Plugin) verifyMapping(id int, spec mapSpec) (mapping, error) {
 	ms, err := n.k.Mappings()
 	if err != nil {
@@ -92,6 +92,9 @@ func (n *Plugin) verifyMapping(id int, spec mapSpec) (mapping, error) {
 		}
 		if !m.matches(spec) {
 			return mapping{}, fmt.Errorf("%w: %s maps %s/%s/%s as %s, read-only %v; want %s", errUnverified, n.k.Device(id), m.Pool, m.Namespace, m.Image, m.User, m.ReadOnly, spec)
+		}
+		if ip, err := m.clientIP(); err != nil || ip != spec.Conn.Address {
+			return mapping{}, fmt.Errorf("%w: the client of %s states the address %q, want %s", errUnverified, n.k.Device(id), m.ClientAddr, spec.Conn.Address)
 		}
 		if !spec.ReadOnly && !m.Exclusive {
 			return mapping{}, fmt.Errorf("%w: %s maps read-write but not exclusive", errUnverified, n.k.Device(id))

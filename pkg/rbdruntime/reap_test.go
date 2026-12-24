@@ -13,7 +13,6 @@ import (
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
-	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
 // snapshotsOf is what a tenant's snapshots pin: it writes the image's
@@ -90,7 +89,7 @@ func TestPublishUnpublishAndFenceReapSnapshots(t *testing.T) {
 	}
 	expectNoSnapshots(t, id, oid, ids, 5*time.Second, "an Unpublish")
 
-	conn, err := cephtest.Shared(t).ConnectAs(rbdconn.User(next.GetAttachmentId(), 1), secretOf(authorize(t, rt, bindReq(next))))
+	conn, err := cephtest.Shared(t).ConnectWith(authorize(t, rt, bindReq(next)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,7 +15,7 @@ import (
 
 	"github.com/ceph/go-ceph/rbd"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/protobuf/proto"
+	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -251,7 +252,8 @@ func TestAFencedSourceHandsOver(t *testing.T) {
 		t.Fatal("no fence obligation cuts the source's client off")
 	}
 	_ = f.srcImg.Close()
-	signed, err := says(f.rt, f.src, f.vol, unsure, true, clients...)
+	// The entry is for whoever has the credential: only that no client is left ends it.
+	signed, err := saysOf(f.rt, f.src, f.vol, &corev1alpha1.ReleaseStatement{Outcome: unsure, Settled: true, Clients: clients, NoClientLeft: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,10 +265,8 @@ func TestAFencedSourceHandsOver(t *testing.T) {
 		t.Fatalf("obligations after the source's word: %+v", obs)
 	}
 	listed := listedUntil(t)
-	for _, c := range clients {
-		if _, ok := listed[c]; ok {
-			t.Errorf("%s is still blocklisted", c)
-		}
+	if entry := clientEntry(addressOf(t, f.srcKey)); !listed[entry].IsZero() {
+		t.Errorf("%s is still blocklisted", entry)
 	}
 	f.targetWrites(t)
 	// FLUSHED makes good for UNSURE, and nothing takes it back.
@@ -355,32 +355,37 @@ func TestAnAbortedMigrationLeavesTheSource(t *testing.T) {
 	}
 }
 
-// TestPromoteOnAFencedHost: a host-wide fence on the target's host refuses the
-// Promote before RELEASE_REQUIRED, so that nobody ends the source for it; an
-// incident does too.
-func TestPromoteOnAFencedHost(t *testing.T) {
+// TestAPromoteThatNobodyEndsTheSourceFor: an incident, and a host in another
+// generation than the target's, refuse the Promote before RELEASE_REQUIRED, so that
+// nobody ends the source for it.
+func TestAPromoteThatNobodyEndsTheSourceFor(t *testing.T) {
 	rt := newRuntime(t)
-	id, addr := newReadyVolume(t, rt), lostAddr()
+	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
 	src, tgt := publishReq(newAttachmentID(), id, 1, active), publishReq(newAttachmentID(), id, 2, target)
 	holderAt(t, rt, src, testHostAddr)
-	bound := holderAt(t, rt, tgt, addr)
-	promote := func() error {
-		_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: tgt.GetAttachmentId(), VolumeId: id, Epoch: 2, Host: bound.GetHost(), BindingRevision: 1})
+	t.Cleanup(func() { _ = unpublish(rt, tgt.GetAttachmentId(), id) })
+	if _, err := rt.Publish(t.Context(), tgt); err != nil {
+		t.Fatal(err)
+	}
+	bound := bindReq(tgt)
+	authorize(t, rt, bound)
+	promoteOn := func(host *corev1alpha1.HostIncarnation) error {
+		_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: tgt.GetAttachmentId(), VolumeId: id, Epoch: 2, Host: host, BindingRevision: 1})
 		return err
 	}
+	promote := func() error { return promoteOn(bound.GetHost()) }
 	expectReason(t, promote(), eristatus.ReasonReleaseRequired, "Promote beside the source")
+	restarted := testHost()
+	restarted.Generation = "gen-" + randHex(4)
+	expectReason(t, promoteOn(restarted), eristatus.ReasonHostNotAuthorized, "Promote on the host after a restart, beside the source")
 	end := openIncident(rt)(t, "Volume", id, nil)
 	expectReason(t, promote(), eristatus.ReasonIntegrityIncident, "Promote under an incident, beside the source")
 	end()
-	other := newReadyVolume(t, rt)
-	releaseLater(t, rt, other)
-	fence(t, rt, other, "HostLost", addr)
-	expectReason(t, promote(), eristatus.ReasonHostNotAuthorized, "Promote on a fenced host, beside the source")
 	if err := unpublish(rt, src.GetAttachmentId(), id); err != nil {
 		t.Fatal(err)
 	}
-	expectReason(t, promote(), eristatus.ReasonHostNotAuthorized, "Promote on a fenced host")
+	expectReason(t, promoteOn(restarted), eristatus.ReasonHostNotAuthorized, "Promote on the host after a restart")
 	if caps := osdCaps(t, tgt.GetAttachmentId()); strings.Contains(caps, "rwx") {
 		t.Fatalf("the refused Promote gave the target %s", caps)
 	}
@@ -495,16 +500,14 @@ func TestARebindNeedsTheHostsWord(t *testing.T) {
 // TestNobodyWritesBesideAnUnfinishedFence: a Fence that dies at any step leaves
 // the volume without a new writer, also after a restart, until it is repeated.
 func TestNobodyWritesBesideAnUnfinishedFence(t *testing.T) {
-	lost := lostAddr()
 	for _, c := range []struct {
-		point string
-		// recorded: the watermark is on record, but not the exclusion of the host.
-		recorded bool
+		point  string
+		writes bool // the old holder writes on at that step
 	}{
-		{point: "rbdruntime.revoke.ended"},
-		{point: "rbdruntime.entries.recorded"},
+		{point: "rbdruntime.entries.recorded", writes: true},
 		{point: "rbdruntime.entries.added"},
-		{point: "rbdruntime.fence.recorded", recorded: true},
+		{point: "rbdruntime.cut.blocked"},
+		{point: "rbdruntime.cut.revoked"},
 	} {
 		for _, mode := range []corev1alpha1.GrantMode{target, active} {
 			t.Run(c.point+" "+mode.String(), func(t *testing.T) {
@@ -512,9 +515,11 @@ func TestNobodyWritesBesideAnUnfinishedFence(t *testing.T) {
 				id := newReadyVolume(t, rt)
 				releaseLater(t, rt, id)
 				old, next := publishReq(newAttachmentID(), id, 1, active), publishReq(newAttachmentID(), id, 2, mode)
-				bound := bindReq(old)
-				holderAt(t, rt, old, testHostAddr)
-				w := writerAs(t, authorize(t, rt, bound), id)
+				t.Cleanup(func() { _ = unpublish(rt, old.GetAttachmentId(), id) })
+				if _, err := rt.Publish(t.Context(), old); err != nil {
+					t.Fatal(err)
+				}
+				w := writerAs(t, authorize(t, rt, bindReq(old)), id)
 				if mode == target {
 					holderAt(t, rt, next, testHostAddr)
 				} else if _, err := rt.Publish(t.Context(), next); err != nil {
@@ -529,31 +534,22 @@ func TestNobodyWritesBesideAnUnfinishedFence(t *testing.T) {
 					_, err := rt.AuthorizeHost(t.Context(), bindReq(next))
 					return err
 				}
-				req := lostHost(id, 1, lost)
-				// The host is at another address than the Fence names, so only the
-				// operator's word ends it (the last Fence).
+				req := hostLost(id, 1)
 				reset := faults.Set(c.point, func() error { return errors.New("crash") })
 				t.Cleanup(reset)
 				if _, err := rt.Fence(t.Context(), req); err == nil {
 					t.Fatal("Fence passed its fault")
 				}
-				reset()
 				for _, rt := range []*Runtime{rt, newRuntime(t)} {
-					err := takeOver(rt)
-					if c.recorded {
-						expectCode(t, err, codes.Unavailable, "the next writer beside a Fence that is not in effect")
-						_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: old.GetAttachmentId(), VolumeId: id, Epoch: 1})
-						expectCode(t, err, codes.Unavailable, "Unpublish of a holder whose Fence is not in effect")
-					} else {
-						expectReason(t, err, eristatus.ReasonReleaseRequired, "the next writer beside a Fence that is not on record")
+					if err := takeOver(rt); status.Code(err) != codes.Unavailable && eristatus.Reason(err) != eristatus.ReasonReleaseRequired {
+						t.Fatalf("the next writer beside a Fence that is not finished: %v, want RELEASE_REQUIRED or Unavailable", err)
 					}
 				}
-				_, err := rt.Fence(t.Context(), req)
-				expectReason(t, err, eristatus.ReasonHostAddressesRequired, "the repeated Fence, which does not name the host's address")
-				expectCode(t, takeOver(rt), codes.Unavailable, "the next writer beside it")
-				vouched := proto.CloneOf(req)
-				vouched.HostExclusionRequired = false
-				fenceOK(t, rt, vouched, "with the operator's word")
+				if err := w.write(); c.writes && err != nil {
+					t.Fatalf("the old holder is cut off already (%v): the test shows nothing", err)
+				}
+				reset()
+				fenceOK(t, rt, req, "repeated")
 				w.expectCutOff(t, "the Fence")
 				if err := takeOver(rt); err != nil {
 					t.Fatalf("the next writer once the Fence is in effect: %v", err)
@@ -563,12 +559,13 @@ func TestNobodyWritesBesideAnUnfinishedFence(t *testing.T) {
 	}
 }
 
-// TestALateStatementEndsWhatItNames: the word of a fenced holder's host ends the
-// obligations of the clients it names, if it is settled. It ends no other
-// client's, no other holder's, and none for the whole host.
-func TestALateStatementEndsWhatItNames(t *testing.T) {
+// TestALateStatementEndsTheBlock: the word of a fenced holder's host that no client
+// is left, settled, ends the obligation for its credential's address. The names of
+// some clients do not: the entry is for those that nobody saw, too. No word ends
+// another holder's obligation.
+func TestALateStatementEndsTheBlock(t *testing.T) {
 	rt := newRuntime(t)
-	id, host := newReadyVolume(t, rt), lostAddr()
+	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
 	first := publishReq(newAttachmentID(), id, 1, active)
 	bound := holderAt(t, rt, first, testHostAddr)
@@ -579,11 +576,10 @@ func TestALateStatementEndsWhatItNames(t *testing.T) {
 	if err != nil || len(clients) != 2 {
 		t.Fatalf("the clients %v (%v), want two", clients, err)
 	}
-	// Another holder owes an entry for the same client, as an operator's fence
-	// of its host by hand would.
-	fence(t, rt, id, "HostLost", host)
+	fence(t, rt, id, "HostLost")
+	entry := clientEntry(addressOf(t, key))
 	b := rt.newFenceBatch(t.Context(), nil, id, "Manual", 1)
-	if err := b.add(attachmentHolder("another"), false, clients[0]); err != nil {
+	if err := b.add(attachmentHolder("another"), false, "198.18.0.9:0/0"); err != nil {
 		t.Fatal(err)
 	}
 	standing := func() (mine, others []string) {
@@ -599,36 +595,34 @@ func TestALateStatementEndsWhatItNames(t *testing.T) {
 		return mine, others
 	}
 	mine, others := standing()
-	if !slices.Equal(mine, clients) || len(others) != 2 {
-		t.Fatalf("after the Fence: %v and %v, want an obligation of both clients, the host's and another holder's", mine, others)
+	if !slices.Equal(mine, []string{entry}) || len(others) != 1 {
+		t.Fatalf("after the Fence: %v and %v, want one obligation of the holder, for %s, and another's", mine, others, entry)
 	}
-	say := func(outcome corev1alpha1.ReleaseOutcome, settled bool, left []string, clients ...string) {
+	say := func(st *corev1alpha1.ReleaseStatement) error {
 		t.Helper()
-		signed, err := says(rt, first.GetAttachmentId(), id, outcome, settled, clients...)
+		signed, err := saysOf(rt, first.GetAttachmentId(), id, st)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: first.GetAttachmentId(), VolumeId: id, Epoch: 1, Statements: signed}); err != nil {
-			t.Fatal(err)
-		}
-		mine, others := standing()
-		if !slices.Equal(mine, left) || len(others) != 2 {
-			t.Fatalf("after %v, settled %v, of %v: %v and %v, want %v and the same others", outcome, settled, clients, mine, others, left)
-		}
+		_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: first.GetAttachmentId(), VolumeId: id, Epoch: 1, Statements: signed})
+		return err
 	}
-	say(unsure, false, clients, clients...)
-	say(unsure, true, clients[1:], clients[0])
-	if until := listedUntil(t)[clients[0]]; !untilCephLatest(until) {
-		t.Fatal("the entry another holder needs is gone")
+	for what, st := range map[string]*corev1alpha1.ReleaseStatement{
+		"that is not settled":    {Outcome: unsure, Clients: clients, NoClientLeft: true},
+		"that names the clients": {Outcome: unsure, Clients: clients, Settled: true},
+	} {
+		if err := say(st); err != nil {
+			t.Fatalf("a word %s: %v", what, err)
+		}
+		if mine, others := standing(); !slices.Equal(mine, []string{entry}) || len(others) != 1 || !blockedNow(t, addressOf(t, key)) {
+			t.Fatalf("after a word %s: %v and %v; want both to stand", what, mine, others)
+		}
 	}
 	// A crash between the obligation's end and the entry's: the repeat, or the
 	// next audit, removes the entry.
+	last := &corev1alpha1.ReleaseStatement{Outcome: unsure, Settled: true, NoClientLeft: true}
 	reset := faults.Set("rbdruntime.entries.removing", func() error { return errors.New("crash") })
-	signed, err := says(rt, first.GetAttachmentId(), id, unsure, true, clients...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: first.GetAttachmentId(), VolumeId: id, Epoch: 1, Statements: signed})
+	err = say(last)
 	reset()
 	if err == nil {
 		t.Fatal("Unpublish passed its fault")
@@ -636,10 +630,15 @@ func TestALateStatementEndsWhatItNames(t *testing.T) {
 	if _, err := rt.AuditFences(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := listedUntil(t)[clients[1]]; ok {
-		t.Fatal("the second client is still blocklisted")
+	if blockedNow(t, addressOf(t, key)) {
+		t.Fatal("the holder's address is still blocklisted")
 	}
-	say(unsure, true, nil, clients...)
+	if err := say(last); err != nil {
+		t.Fatal(err)
+	}
+	if mine, others := standing(); len(mine) != 0 || len(others) != 1 {
+		t.Fatalf("at the end: %v and %v, want another's only", mine, others)
+	}
 	o, err := rt.readFenceRecord()
 	if err != nil {
 		t.Fatal(err)
@@ -729,7 +728,7 @@ func TestNoPlannedOperationBlocklists(t *testing.T) {
 	unchanged("Unpublish")
 	// Left over: a failed auth rm, say.
 	key := c.NewUser(t, rbdconn.User(f.att, 1), f.vol)
-	writerAs(t, rbdconn.User(f.att, 1)+":"+key, f.vol)
+	writerAs(t, rbdconn.User(f.att, 1)+":"+key+":127.66.77.88", f.vol)
 	if err := deleteVolume(rt, f.vol); err != nil {
 		t.Fatal(err)
 	}
@@ -750,12 +749,15 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 	releaseLater(t, rt, theirs)
 	type held struct {
 		req     *volumeruntimev1alpha1.PublishRequest
+		address netip.Addr
 		clients []string
 	}
 	hold := func(id string, epoch int64) held {
 		t.Helper()
 		h := held{req: publishReq(newAttachmentID(), id, epoch, active)}
-		writerAs(t, authorize(t, rt, holderAt(t, rt, h.req, testHostAddr)), id)
+		credential := authorize(t, rt, holderAt(t, rt, h.req, testHostAddr))
+		h.address = addressOf(t, credential)
+		writerAs(t, credential, id)
 		var err error
 		if h.clients, err = clientsOf(rt, h.req.GetAttachmentId(), id); err != nil || len(h.clients) != 1 {
 			t.Fatalf("the clients %v (%v), want one", h.clients, err)
@@ -777,14 +779,14 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 		}
 	}
 	before, _ := recordOf(t, rt, mine)
-	say(other.clients[0], b.clients[0])
+	say(other.clients[0], clientEntry(other.address), b.clients[0], clientEntry(b.address))
 	stands := func(id string, h held) {
 		t.Helper()
 		if obs := obligationsOf(t, rt, id); len(obs) != 1 || obs[0].Holder != attachmentHolder(h.req.GetAttachmentId()) || !obs[0].Installed {
 			t.Fatalf("obligations %+v, want the one of %s, installed", obs, h.req.GetAttachmentId())
 		}
-		if !untilCephLatest(listedUntil(t)[h.clients[0]]) {
-			t.Fatalf("%s is not blocklisted any more", h.clients[0])
+		if !blockedNow(t, h.address) {
+			t.Fatalf("%s is not blocklisted any more", h.address)
 		}
 	}
 	stands(mine, a)
@@ -795,65 +797,52 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 	}
 	// b fenced as well: a's word is not b's.
 	fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: mine, UpToEpoch: 2, Reason: "Manual"}, "of the second holder")
-	say(append(slices.Clone(a.clients), b.clients...)...)
+	say(a.clients[0], clientEntry(a.address), b.clients[0], clientEntry(b.address))
 	stands(mine, b)
 	stands(theirs, other)
-	if _, ok := listedUntil(t)[a.clients[0]]; ok {
-		t.Fatalf("%s is still blocklisted: the test shows nothing", a.clients[0])
+	if blockedNow(t, a.address) {
+		t.Fatalf("%s is still blocklisted: the test shows nothing", a.address)
 	}
 }
 
 // TestAStatementIsAboutOneVolume: an attachment id may come back on another
-// volume (nothing here forbids it), with a user of the same name. A Fence there
-// excludes the first one's client too, as its monitor session bears that name. The
-// host's word about the first volume then ends the first volume's obligation, and
-// the client stays excluded for the second.
+// volume (nothing here forbids it), with a user of the same name. Its credential has
+// another address all the same. The host's word about the first volume ends the first
+// volume's obligation, and the second one's client stays excluded.
 func TestAStatementIsAboutOneVolume(t *testing.T) {
 	rt := newRuntime(t)
 	first, second := newReadyVolume(t, rt), newReadyVolume(t, rt)
 	releaseLater(t, rt, first)
 	releaseLater(t, rt, second)
 	att := newAttachmentID()
-	hold := func(id string) {
+	hold := func(id string) netip.Addr {
 		t.Helper()
-		writerAs(t, authorize(t, rt, holderAt(t, rt, publishReq(att, id, 1, active), testHostAddr)), id)
+		credential := authorize(t, rt, holderAt(t, rt, publishReq(att, id, 1, active), testHostAddr))
+		writerAs(t, credential, id)
+		return addressOf(t, credential)
 	}
-	hold(first)
-	clients, err := clientsOf(rt, att, first)
-	if err != nil || len(clients) != 1 {
-		t.Fatalf("the clients %v (%v), want one", clients, err)
-	}
+	one := hold(first)
 	fence(t, rt, first, "Manual")
 	// As after an incident: else the second one's user gets another name.
 	if err := cephtest.Shared(t).RemoveUser(rbdconn.User(att, 1)); err != nil {
 		t.Fatal(err)
 	}
-	hold(second)
+	two := hold(second)
 	fence(t, rt, second, "Manual")
-	owes := func(id string) []FenceObligation {
-		t.Helper()
-		var out []FenceObligation
-		for _, o := range obligationsOf(t, rt, id) {
-			if o.Entry == "addr "+clients[0] {
-				out = append(out, o)
-			}
-		}
-		return out
+	if a, b := obligationOf(t, rt, first, attachmentHolder(att)), obligationOf(t, rt, second, attachmentHolder(att)); one == two || a.Entry != clientKey(one) || b.Entry != clientKey(two) {
+		t.Fatalf("obligations %+v and %+v, want one for %s and one for %s", a, b, one, two)
 	}
-	if len(owes(first)) != 1 || len(owes(second)) != 1 {
-		t.Fatalf("both volumes have to owe the entry of %s: %+v, %+v", clients[0], owes(first), owes(second))
-	}
-	signed, err := says(rt, att, first, unsure, true, clients...)
+	signed, err := saysOf(rt, att, first, &corev1alpha1.ReleaseStatement{Outcome: unsure, Settled: true, NoClientLeft: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: first, Epoch: 1, Statements: signed}); err != nil {
 		t.Fatal(err)
 	}
-	if got := owes(first); len(got) != 0 {
-		t.Fatalf("the first volume still owes %+v: the test shows nothing", got)
+	if left := obligationsOf(t, rt, first); len(left) != 0 || blockedNow(t, one) {
+		t.Fatalf("the first volume still owes %+v: the test shows nothing", left)
 	}
-	if got := owes(second); len(got) != 1 || !got[0].Installed || !untilCephLatest(listedUntil(t)[clients[0]]) {
-		t.Fatalf("the second volume owes %+v, the client is listed until %v; want it excluded as before", got, listedUntil(t)[clients[0]])
+	if o := obligationOf(t, rt, second, attachmentHolder(att)); !o.Installed || !blockedNow(t, two) {
+		t.Fatalf("the second volume owes %+v; want its client excluded as before", o)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ceph/go-ceph/rados"
 	"google.golang.org/protobuf/proto"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -151,7 +152,7 @@ func saysOf(rt *Runtime, att, id string, st *corev1alpha1.ReleaseStatement) ([]*
 	}
 	a := rec.Attachments[att]
 	st.VolumeId, st.AttachmentId, st.Epoch, st.BindingRevision, st.BootId = id, att, a.Epoch, a.Binding.Revision, "test"
-	st.Host = &corev1alpha1.HostIncarnation{Name: a.Binding.HostName, Uid: a.Binding.HostUID}
+	st.Host = &corev1alpha1.HostIncarnation{Name: a.Binding.HostName, Uid: a.Binding.HostUID, Generation: a.Binding.Generation}
 	signed, err := cellCAs.sign(a.Binding.CellUID, st)
 	return []*corev1alpha1.SignedStatement{signed}, err
 }
@@ -168,7 +169,7 @@ func clientsOf(rt *Runtime, att, id string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	clients := mergeAddrs(a.Clients, a.Excluded)
+	clients := slices.Clone(a.Clients)
 	for _, s := range ss {
 		if s.Entity == a.entity(att) {
 			clients = mergeAddrs(clients, s.Addrs)
@@ -236,13 +237,18 @@ func blocklistOf(t testing.TB) []string {
 // it may, and returns its name once the monitors list its session.
 func connectAs(t *testing.T, rt *Runtime, credential, id string) string {
 	t.Helper()
-	user, key, _ := strings.Cut(credential, ":")
-	conn, err := cephtest.Shared(t).ConnectAs(user, key)
+	_, name := connectClient(t, rt, credential, id)
+	return name
+}
+
+func connectClient(t *testing.T, rt *Runtime, credential, id string) (*rados.Conn, string) {
+	t.Helper()
+	conn, err := cephtest.Shared(t).ConnectWith(credential)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(conn.Shutdown)
-	if strings.Contains(osdCapsOf(t, user), "rwx") {
+	if user, _, _ := splitCredential(t, credential); strings.Contains(osdCapsOf(t, user), "rwx") {
 		newWriter(t, conn, id)
 	}
 	var name string
@@ -253,7 +259,7 @@ func connectAs(t *testing.T, rt *Runtime, credential, id string) string {
 		name, err = canonAddr(s.Addrs[0])
 		return err == nil
 	})
-	return name
+	return conn, name
 }
 
 // waitSession waits until ok holds of the monitors' session of the client gid, or

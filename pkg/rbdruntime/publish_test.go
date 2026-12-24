@@ -6,7 +6,6 @@ package rbdruntime
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 
 	"github.com/ceph/go-ceph/rbd"
@@ -51,7 +50,7 @@ func publishReq(att, id string, epoch int64, mode corev1alpha1.GrantMode) *volum
 const testHostAddr = "127.0.0.1"
 
 func testHost() *corev1alpha1.HostIncarnation {
-	return &corev1alpha1.HostIncarnation{Name: "host-a", Uid: "host-a-uid-1"}
+	return &corev1alpha1.HostIncarnation{Name: "host-a", Uid: "host-a-uid-1", Generation: "gen-a"}
 }
 
 // bindReq is the first binding, to testHost, of the attachment req
@@ -95,8 +94,7 @@ func publish(t testing.TB, rt *Runtime, req *volumeruntimev1alpha1.PublishReques
 func openAs(t testing.TB, credential, id string) (*rbd.Image, error) {
 	t.Helper()
 	c := cephtest.Shared(t)
-	user, key, _ := strings.Cut(credential, ":")
-	conn, err := c.ConnectAs(user, key)
+	conn, err := cephtest.Shared(t).ConnectWith(credential)
 	if err != nil {
 		return nil, err
 	}

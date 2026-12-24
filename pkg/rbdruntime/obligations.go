@@ -57,7 +57,7 @@ const (
 	// entry is listed until cephLatest whatever the time.
 	fenceExpire = time.Duration(math.MaxUint32) * time.Second
 	// obligationsVersion is the record format.
-	obligationsVersion = 2
+	obligationsVersion = 3
 	// releaseHistory bounds the releases the record keeps;
 	// closedIncidentHistory the acknowledged incidents.
 	releaseHistory        = 100
@@ -124,10 +124,8 @@ type fenceRef struct {
 	// Cell is the UID of the ComputeCell it counts for (limit.go): the
 	// holder's; empty if the volume's record names none.
 	Cell string `json:"cell,omitempty"`
-	// Holder is attachment/<id> (the attachment's client: its sessions
-	// and its watch or lock), client/<gid> (a watcher or lock owner of the
-	// image no session tells: dead, or cut off from the monitors) or
-	// host/<ip> (a lost host's address, or the host of a fenced client).
+	// Holder is attachment/<id>, whose clients it cuts off, or "recovered"
+	// (ReestablishRecord).
 	Holder string `json:"holder"`
 	// Reason is the Fence's reason, or the verb (Unpublish, DeleteVolume);
 	// UpTo the Fence's up_to_epoch (0 for the verbs).
@@ -200,8 +198,6 @@ type releaseRecord struct {
 }
 
 func attachmentHolder(att string) string { return "attachment/" + att }
-func clientHolder(gid int64) string      { return "client/" + strconv.FormatInt(gid, 10) }
-func hostHolder(ip netip.Addr) string    { return "host/" + ip.String() }
 
 // newRecordID returns an id: seq, then random bytes.
 func newRecordID(prefix string, seq uint64) string {
@@ -442,15 +438,14 @@ type fenceBatch struct {
 	volume string
 	reason string
 	upTo   int64
-	// keys are the entries the batch obliged, held the holders and entries.
+	// keys are the entries the batch obliged.
 	keys map[string]bool
-	held map[string]bool
 	// rec is the volume's record, which names the cells (record.cellOf).
 	rec *record
 }
 
 func (r *Runtime) newFenceBatch(ctx context.Context, rec *record, volume, reason string, upTo int64) *fenceBatch {
-	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}, held: map[string]bool{}, rec: rec}
+	return &fenceBatch{r: r, ctx: ctx, volume: volume, reason: reason, upTo: upTo, keys: map[string]bool{}, rec: rec}
 }
 
 // exclusion is an address, or a range, that holder has to be blocklisted at.
@@ -492,17 +487,13 @@ func (b *fenceBatch) add(holder string, isRange bool, addr string) error {
 }
 
 // addAll is add for each of es, in one pass: the monitors make about one OSD map a
-// second, and what they get at once is in one. It returns the error of each. What
-// the batch added before is left out.
+// second, and what they get at once is in one. It returns the error of each.
 func (b *fenceBatch) addAll(es []exclusion) []error {
 	errs, owed, p := make([]error, len(es)), make([]*owing, len(es)), &pass{}
 	for i, e := range es {
 		key, err := entryKey(e.isRange, e.addr)
 		if err != nil {
 			errs[i] = err
-			continue
-		}
-		if b.held[e.holder+" "+key] {
 			continue
 		}
 		owed[i] = &owing{key: key, isRange: e.isRange, addr: e.addr, ref: b.ref(e.holder)}
@@ -520,20 +511,9 @@ func (b *fenceBatch) addAll(es []exclusion) []error {
 			errs[i] = fmt.Errorf("%w: recording or adding %s: %w", errFenceNotKept, o.key, err)
 			continue
 		}
-		b.keys[o.key], b.held[es[i].holder+" "+o.key] = true, true
+		b.keys[o.key] = true
 	}
 	return errs
-}
-
-// addHolder is addAll for clients of holder.
-func (b *fenceBatch) addHolder(holder string) func(addrs []string) error {
-	return func(addrs []string) error {
-		es := make([]exclusion, len(addrs))
-		for i, addr := range addrs {
-			es[i] = exclusion{holder: holder, addr: bareAddr(addr)}
-		}
-		return errors.Join(b.addAll(es)...)
-	}
 }
 
 // establish checks that every entry the batch obliged is listed until
@@ -756,6 +736,10 @@ type FenceIntegrity struct {
 	// cluster by the UID of the ComputeCell they count for (limit.go); ""
 	// has those of no known cell. Nil while the record is lost.
 	Obligations map[string]int
+	// ClientBlocks counts the entries in effect that cut off an attachment's clients.
+	// They are in no cell's Obligations, and stay until an operator releases them, or
+	// a host says that no client is left.
+	ClientBlocks int
 }
 
 // The reasons of FenceIntegrity.
@@ -784,7 +768,8 @@ func (in *incidentRecord) touches(pool string) bool {
 
 // integrityOf is pool's FenceIntegrity in o; every pool's for "".
 func integrityOf(o *obligations, pool string) FenceIntegrity {
-	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident", Unresolved: unresolvedVolumes(o), Obligations: o.byCell()}
+	fi := FenceIntegrity{Healthy: true, Reason: ReasonNoOpenIncident, Message: "no open fence incident", Unresolved: unresolvedVolumes(o)}
+	fi.Obligations, fi.ClientBlocks = o.byCell()
 	var ids []string
 	for _, in := range o.Incidents {
 		if in.Acknowledged == nil && in.touches(pool) {

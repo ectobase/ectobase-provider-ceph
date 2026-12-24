@@ -42,7 +42,7 @@ const (
 	// lockRetry is how often a busy lock is tried again.
 	lockRetry = 50 * time.Millisecond
 	// recordVersion is the record format.
-	recordVersion = 3
+	recordVersion = 4
 )
 
 // phase is a volume's import, or deletion, state.
@@ -142,21 +142,19 @@ type attachment struct {
 	// Serial numbers the attachment's last cephx user (rbdconn.User);
 	// 0: it never had one. It is saved before that user is made.
 	Serial int64 `json:"serial,omitempty"`
+	// Addresses are those that the credentials given for the binding came with, the
+	// present one last: whoever ends the attachment without its host's clean word
+	// blocks them all. They stay on record after that.
+	Addresses []netip.Addr `json:"addresses,omitempty"`
+	// Cut: the clients at all of Addresses are cut off (Runtime.cut).
+	Cut bool `json:"cut,omitempty"`
 	// Clients are the client instances (rbdconn.ClientName) seen with a session
-	// of the attachment's user (noteSessions), and Excluded those that a Fence,
-	// or an incident, blocklisted since: both until its host let go of them.
-	Clients  []string `json:"clients,omitempty"`
-	Excluded []string `json:"excluded,omitempty"`
-	// HostClients are those of both that had a monitor session of the user given
-	// to the binding's host, at one of its addresses (saw): the ones that the
-	// host's word "no client is left" covers. Not a client that was only seen at
-	// the image, or that only has the address.
+	// of the attachment's user (noteSessions), until its host let go of them.
+	Clients []string `json:"clients,omitempty"`
+	// HostClients are those that had a monitor session of the user given to the
+	// binding's host, and stated its address (saw): the ones that the host's word "no
+	// client is left" covers.
 	HostClients []string `json:"hostClients,omitempty"`
-	// Networks are all the addresses that a credential of the attachment was
-	// good from, as /32s and /128s, sorted. They are saved before the caps that
-	// name them are set, and dropped only once the host let go (letGo;
-	// hostexclusion.go).
-	Networks []string `json:"networks,omitempty"`
 	// Outcome is what the last host that was given a credential said when it let
 	// go, a core.ReleaseOutcome's name, for the answer of Unpublish: Tracker keeps
 	// the last two writers' only (record.said). It is emptied before another host
@@ -168,9 +166,6 @@ type attachment struct {
 	// DeadLocks are the owners of the image's exclusive lock that the host said are
 	// gone, until the lock is broken (breakDeadLocks).
 	DeadLocks []lockOwner `json:"deadLocks,omitempty"`
-	// HostPending: a Fence asked for the exclusion of the attachment's host
-	// (host_exclusion_required), and it is not established yet.
-	HostPending bool `json:"hostPending,omitempty"`
 }
 
 // lockOwner is an owner of an image's exclusive lock: its client instance
@@ -195,6 +190,13 @@ func (a *attachment) owned(att, entity string) bool {
 	return false
 }
 
+// couldWrite reports whether a credential of a may ever have had read-write
+// caps: UpgradeBegun is saved before a migration target's caps are upgraded, so
+// a Promote that died in between counts.
+func (a *attachment) couldWrite() bool {
+	return !a.ReadOnly && (a.Mode == subject.Active || a.Promoted || a.UpgradeBegun)
+}
+
 // authorized reports whether a credential a's attachment was given may
 // still work.
 func (a *attachment) authorized() bool { return a.Binding != nil && a.Binding.State != bindingRevoked }
@@ -209,20 +211,14 @@ func (a *attachment) saw(addrs []string) {
 	}
 	a.HostClients = mergeAddrs(a.HostClients, slices.DeleteFunc(slices.Clone(addrs), func(c string) bool {
 		ip, err := addrIP(c)
-		return err != nil || !slices.ContainsFunc(a.Binding.Networks, func(n string) bool {
-			p, err := netip.ParsePrefix(n)
-			return err == nil && p.Contains(ip)
-		})
+		return err != nil || !slices.Contains(a.Addresses, ip)
 	}))
 }
 
-// cutOff records that a's clients are blocklisted, and that no credential it was
-// given works.
-func (a *attachment) cutOff() {
-	a.Excluded, a.Clients = mergeAddrs(a.Excluded, a.Clients), nil
-	if a.Binding != nil {
-		a.Binding.State = bindingRevoked
-	}
+// forgetClients forgets who the clients of a are, and their addresses. Its host let
+// go of them, or they are cut off, and the blocks are on the cluster's fence record.
+func (a *attachment) forgetClients() {
+	a.Clients, a.HostClients, a.Addresses, a.Cut = nil, nil, nil, false
 }
 
 // readOnlyCaps reports whether a's user gets read-only caps: a read-only

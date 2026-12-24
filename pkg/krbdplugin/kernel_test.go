@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -41,14 +42,21 @@ func TestMonAddrs(t *testing.T) {
 }
 
 func TestAddString(t *testing.T) {
-	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "vol1", Image: "disk", MonHost: "[v2:192.168.1.1:3300]", FSID: "f00", Key: "SECRET"}, User: "ecto-a"}
+	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "vol1", Image: "disk", MonHost: "[v2:192.168.1.1:3300]", FSID: "f00", Key: "SECRET", Address: netip.MustParseAddr("241.2.3.4")}, User: "ecto-a"}
 	got, err := addString(s, "ectobase:ecto-a:1", 30*time.Second)
-	if want := "192.168.1.1:3300 name=ecto-a,key=ectobase:ecto-a:1,noshare,ms_mode=prefer-crc,mount_timeout=30,fsid=f00,_pool_ns=vol1,exclusive rbd disk -"; err != nil || got != want {
+	if want := "192.168.1.1:3300 name=ecto-a,key=ectobase:ecto-a:1,noshare,ms_mode=prefer-crc,mount_timeout=30,ip=241.2.3.4,fsid=f00,_pool_ns=vol1,exclusive rbd disk -"; err != nil || got != want {
 		t.Fatalf("addString = %q, %v; want %q", got, err, want)
 	}
-	s.ReadOnly = true
-	if got, _ := addString(s, "k", 30*time.Second); got != "192.168.1.1:3300 name=ecto-a,key=k,noshare,ms_mode=prefer-crc,mount_timeout=30,fsid=f00,_pool_ns=vol1,ro rbd disk -" {
+	s.ReadOnly, s.Conn.Address = true, netip.MustParseAddr("100::1:2")
+	if got, _ := addString(s, "k", 30*time.Second); got != "192.168.1.1:3300 name=ecto-a,key=k,noshare,ms_mode=prefer-crc,mount_timeout=30,ip=[100::1:2],fsid=f00,_pool_ns=vol1,ro rbd disk -" {
 		t.Fatalf("read-only: %q", got)
+	}
+	// Without an address the monitors would not answer the client, and no block
+	// would reach it by one.
+	none := s
+	none.Conn.Address = netip.Addr{}
+	if got, err := addString(none, "k", 30*time.Second); err == nil {
+		t.Fatalf("without an address: %q", got)
 	}
 	// The kernel's mount_timeout is in whole seconds, at least one.
 	for d, want := range map[time.Duration]string{1500 * time.Millisecond: "mount_timeout=2,", 10 * time.Millisecond: "mount_timeout=1,"} {
@@ -131,7 +139,7 @@ func TestMapSpecRedactsKey(t *testing.T) {
 // kernel (maps unexported) print themselves.
 func TestFakeMapRedactsKey(t *testing.T) {
 	k := newFakeKernel(t)
-	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1:6789", Key: "SECRETKEY"}, User: "ecto-a"}
+	s := mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1:6789", Key: "SECRETKEY", Address: fakeAddress}, User: "ecto-a"}
 	if _, err := k.Map(t.Context(), s); err != nil {
 		t.Fatal(err)
 	}

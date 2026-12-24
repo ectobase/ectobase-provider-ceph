@@ -7,8 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/status"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -17,8 +20,8 @@ import (
 // The reasons a host is not Ready for (HostReadiness.ready_reason).
 const (
 	ReasonProviderUnavailable  = "ProviderUnavailable"
-	ReasonOutstandingHostFence = "OutstandingHostFence"
 	ReasonFenceObligationLimit = "FenceObligationLimit"
+	ReasonClientAddresses      = "ClientAddresses"
 )
 
 // assessTimeout bounds one AssessHosts: within the 30 s core gives it, and
@@ -34,8 +37,10 @@ const incidentScopeProvider = "Provider"
 // or why it could not be read; and the pool's integrity, the last known
 // one while the record cannot be read.
 type assessment struct {
-	o         *obligations
-	err       error
+	o   *obligations
+	err error
+	// addresses is why clients can have no address (clientRange), if so.
+	addresses error
 	integrity FenceIntegrity
 	done      chan struct{}
 }
@@ -51,12 +56,12 @@ type assessor struct {
 
 // AssessHosts reports the readiness of each host (design §4.26): not Ready
 // while the cluster is unreachable (its monitors have no quorum, or the
-// fence record cannot be read), while a host-wide fence stands on one of
-// its addresses, or while its cell is at the limit of its fence obligations
+// fence record cannot be read), while its monitors are not of one address family,
+// or while its cell is at the limit of its fence obligations
 // (limit.go); with the pool's fence integrity and its open incidents. Central
 // names no cell for its hosts, so only a cell's own call (cell_uid) tells of the
 // limit. The message of a Ready host has the number of the cell's obligations,
-// or the cluster's for central.
+// or the cluster's for central, and that of the blocks of former clients.
 // The backend is asked anew by every call: a host is never reported Ready
 // from what was true before.
 func (r *Runtime) AssessHosts(ctx context.Context, req *volumeruntimev1alpha1.AssessHostsRequest) (*volumeruntimev1alpha1.AssessHostsResponse, error) {
@@ -86,7 +91,7 @@ func (r *Runtime) AssessHosts(ctx context.Context, req *volumeruntimev1alpha1.As
 	resp := &volumeruntimev1alpha1.AssessHostsResponse{}
 	for _, h := range req.GetHosts() {
 		// ExclusionGuarantee: a Fence cuts a host's clients off, whatever
-		// the host does (hostfence.go, fence.go).
+		// the host does (fence.go).
 		out := &corev1alpha1.HostReadiness{Host: h.GetHost(), Ready: true, ExclusionGuarantee: true, FenceIntegrityHealthy: a.integrity.Healthy}
 		if !a.integrity.Healthy {
 			out.Message = a.integrity.Message
@@ -103,29 +108,31 @@ func (r *Runtime) AssessHosts(ctx context.Context, req *volumeruntimev1alpha1.As
 				// The text of Ceph's errors is not a cell's to read (answer).
 				out.Message = "the storage cluster cannot be reached, or does not answer"
 			}
-		} else if key := a.o.fencedHost(hostRangesOf(h.GetAddresses())); key != "" {
-			out.Ready, out.ReadyReason = false, ReasonOutstandingHostFence
-			out.Message = "a host-wide fence stands on the host (" + key + "): an operator releases it on evidence (fence release)"
+		} else if a.addresses != nil {
+			out.Ready, out.ReadyReason, out.Message = false, ReasonClientAddresses, status.Convert(a.addresses).Message()
+			if cell != "" {
+				out.Message = "the storage cluster is not set up so that hosts can use it"
+			}
 		} else if cell != "" && outstanding >= r.cfg.FenceObligationLimit {
 			out.Ready, out.ReadyReason = false, ReasonFenceObligationLimit
 			out.Message = limitMessage(outstanding, r.cfg.FenceObligationLimit)
-		} else if out.Message == "" && outstanding > 0 {
-			out.Message = fmt.Sprintf("%d fence obligations are outstanding", outstanding)
-			if cell != "" {
-				out.Message += fmt.Sprintf(" for the cell, of at most %d", r.cfg.FenceObligationLimit)
+		} else if out.Message == "" {
+			var notes []string
+			if outstanding > 0 {
+				note := fmt.Sprintf("%d fence obligations are outstanding", outstanding)
+				if cell != "" {
+					note += fmt.Sprintf(" for the cell, of at most %d", r.cfg.FenceObligationLimit)
+				}
+				notes = append(notes, note)
 			}
+			if n := a.integrity.ClientBlocks; n > 0 {
+				notes = append(notes, fmt.Sprintf("the storage cluster keeps %d blocks of former clients", n))
+			}
+			out.Message = strings.Join(notes, "; ")
 		}
 		resp.Hosts = append(resp.Hosts, out)
 	}
 	return resp, nil
-}
-
-// hostRangesOf are the single addresses of addrs, as networks. Unlike a
-// credential's, one outside the storage networks counts: a fence on it
-// stands on the host.
-func hostRangesOf(addrs []string) []string {
-	nets, _ := hostRanges(addrs, hostGuard{})
-	return nets
 }
 
 // assess returns the running assessment, or starts one.
@@ -146,7 +153,9 @@ func (r *Runtime) assess() *assessment {
 	s.inflight = a
 	go func() {
 		defer end()
-		o, err := r.readForAssessment()
+		var o *obligations
+		var err error
+		o, a.addresses, err = r.readForAssessment()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		switch {
@@ -174,13 +183,14 @@ func (r *Runtime) unassessed(err error) *assessment {
 	return &assessment{err: err, integrity: r.assessor.last}
 }
 
-func (r *Runtime) readForAssessment() (*obligations, error) {
-	if _, err := r.cluster.quorum(); err != nil {
-		return nil, err
-	}
-	o, err := r.readFenceRecord()
+func (r *Runtime) readForAssessment() (o *obligations, addresses, err error) {
+	st, err := r.cluster.quorumStatus()
 	if err != nil {
+		return nil, nil, err
+	}
+	_, addresses = r.cluster.clientRangeOf(st)
+	if o, err = r.readFenceRecord(); err != nil {
 		r.recoverFrom(err)
 	}
-	return o, err
+	return o, addresses, err
 }

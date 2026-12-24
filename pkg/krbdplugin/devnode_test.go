@@ -77,7 +77,7 @@ func (k *devNodeKernel) mknods() []mknodCall {
 }
 
 func devNodeSpec() mapSpec {
-	return mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "[v2:192.0.2.1:3300]",
+	return mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "[v2:192.0.2.1:3300]", Address: fakeAddress,
 		Key: base64.StdEncoding.EncodeToString([]byte("secret"))}, User: "ecto-a"}
 }
 

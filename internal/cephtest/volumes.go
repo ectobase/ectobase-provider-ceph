@@ -124,7 +124,7 @@ func (c *Cluster) NewReadOnlyUser(t testing.TB, name, ns string) string {
 func (c *Cluster) newUser(t testing.TB, name, ns string, readOnly bool) string {
 	t.Helper()
 	conn := c.Admin(t)
-	mon, osd := rbdconn.Caps(c.Pool, ns, Image, c.ImageID(t, ns), nil, readOnly)
+	mon, osd := rbdconn.Caps(c.Pool, ns, Image, c.ImageID(t, ns), rbdconn.Scope{}, readOnly)
 	cmd, err := json.Marshal(map[string]any{
 		"prefix": "auth get-or-create",
 		"entity": "client." + name,

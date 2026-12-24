@@ -95,8 +95,8 @@ volumeprovider:
     capacity: ""
     ceph-pool: ""
     ceph-user: admin
+    client-range: ""
     experimental-volume-writer-handoff: false
-    fence-blocklists-hosts: false
     # How many fence obligations of one cell may stand before it gets no new
     # volume; "" is the binary's default.
     fence-obligation-limit: ""

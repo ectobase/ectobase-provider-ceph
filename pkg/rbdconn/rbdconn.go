@@ -3,9 +3,9 @@
 
 // Package rbdconn is the ceph-rbd VolumeConnection rbdruntime publishes and
 // krbdplugin stages (spec §3, §11): driver "ceph-rbd", handle
-// <pool>/<namespace>/<image>, attributes mon_host and cluster_fsid, and the
-// attachment's cephx key as the credential. The cephx user is not in the
-// connection: it is derived from the attachment id (User).
+// <pool>/<namespace>/<image>, attributes mon_host and cluster_fsid, and as the
+// credential the attachment's cephx user, its key, and the address that its
+// clients state.
 package rbdconn
 
 import (
@@ -111,9 +111,12 @@ type Connection struct {
 	Pool, Namespace, Image string
 	MonHost, FSID          string
 	// User is the cephx user, without "client."; Key its key. Never log
-	// Key. Together they are the connection's credential ("<user>:<key>"),
-	// which AuthorizeHost answers: a published connection has neither.
+	// Key. Address is what the clients of the credential state as their own: made up
+	// for this credential alone, no real host has it. The three are the
+	// connection's credential ("<user>:<key>:<address>"), which AuthorizeHost
+	// answers: a published connection has none of them.
 	User, Key string
+	Address   netip.Addr
 }
 
 // String prints c without its key, as GoString (%#v) and LogValue do:
@@ -123,7 +126,7 @@ func (c Connection) String() string {
 	if c.Key != "" {
 		key = "redacted"
 	}
-	return fmt.Sprintf("%s (mon_host %s, fsid %s, user %q, key %s)", c.Handle(), c.MonHost, c.FSID, c.User, key)
+	return fmt.Sprintf("%s (mon_host %s, fsid %s, user %q, key %s, address %s)", c.Handle(), c.MonHost, c.FSID, c.User, key, c.Address)
 }
 
 // GoString is String.
@@ -131,19 +134,19 @@ func (c Connection) GoString() string { return "rbdconn.Connection{" + c.String(
 
 // LogValue is c without its key.
 func (c Connection) LogValue() slog.Value {
-	return slog.GroupValue(slog.String("handle", c.Handle()), slog.String("mon_host", c.MonHost), slog.String("fsid", c.FSID), slog.String("user", c.User), slog.Bool("key", c.Key != ""))
+	return slog.GroupValue(slog.String("handle", c.Handle()), slog.String("mon_host", c.MonHost), slog.String("fsid", c.FSID), slog.String("user", c.User), slog.Bool("key", c.Key != ""), slog.Any("address", c.Address))
 }
 
 // Handle is <pool>/<namespace>/<image>.
 func (c Connection) Handle() string { return c.Pool + "/" + c.Namespace + "/" + c.Image }
 
-// Credential is c's credential, "<user>:<key>"; nil without a user. Never
-// log it.
+// Credential is c's credential, "<user>:<key>:<address>"; nil without a user.
+// Never log it.
 func (c Connection) Credential() []byte {
 	if c.User == "" {
 		return nil
 	}
-	return []byte(c.User + ":" + c.Key)
+	return fmt.Appendf(nil, "%s:%s:%s", c.User, c.Key, c.Address)
 }
 
 // Proto encodes c.
@@ -166,8 +169,8 @@ func Parse(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 	if len(vc.GetCredential()) == 0 {
 		return Connection{}, errors.New("the connection has no credential")
 	}
-	if c.User == "" || c.Key == "" {
-		return Connection{}, errors.New("the connection's credential is not <user>:<key>")
+	if c.User == "" || c.Key == "" || !c.Address.IsValid() {
+		return Connection{}, errors.New("the connection's credential is not <user>:<key>:<address>")
 	}
 	return c, nil
 }
@@ -191,7 +194,11 @@ func ParseWithoutKey(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 		MonHost: vc.GetAttributes()[AttrMonHost],
 		FSID:    vc.GetAttributes()[AttrClusterFSID],
 	}
-	c.User, c.Key, _ = strings.Cut(string(vc.GetCredential()), ":")
+	var rest, address string
+	c.User, rest, _ = strings.Cut(string(vc.GetCredential()), ":")
+	c.Key, address, _ = strings.Cut(rest, ":")
+	// Left out if it is none: an error would show what may be a key.
+	c.Address, _ = netip.ParseAddr(address)
 	if c.MonHost == "" {
 		return Connection{}, fmt.Errorf("the connection has no %s attribute", AttrMonHost)
 	}
@@ -204,15 +211,49 @@ func ParseWithoutKey(vc *corev1alpha1.VolumeConnection) (Connection, error) {
 	return c, nil
 }
 
-// WithoutKey returns credential without its key: the user's name alone,
-// which may be stored and logged.
+// WithoutKey returns credential without its key: the user's name and the
+// address, which may be stored and logged. It is nil for what is no credential of
+// this driver.
 func WithoutKey(credential []byte) []byte {
-	user, _, ok := strings.Cut(string(credential), ":")
-	if !ok {
-		// Not a credential of this driver: nothing of it is kept.
+	user, rest, _ := strings.Cut(string(credential), ":")
+	_, address, ok := strings.Cut(rest, ":")
+	ip, err := netip.ParseAddr(address)
+	if !ok || err != nil {
 		return nil
 	}
-	return []byte(user)
+	return fmt.Appendf(nil, "%s::%s", user, ip)
+}
+
+// Scope is where caps are good: for clients that state Client as their address,
+// which connect from one of Networks (single addresses, as a /32 or /128). A zero
+// Scope is no limit.
+type Scope struct {
+	Client   netip.Addr
+	Networks []string
+}
+
+// mon scopes a grant of the monitors, which look at the address that a client
+// states. They compare it only if it is of the family of the connection.
+func (s Scope) mon(grant string) string {
+	if !s.Client.IsValid() {
+		return grant
+	}
+	return grant + " network " + netip.PrefixFrom(s.Client, s.Client.BitLen()).String()
+}
+
+// osd scopes grants of the OSDs, each once per network: they look at the address
+// that a client connects from.
+func (s Scope) osd(grants ...string) string {
+	if len(s.Networks) == 0 {
+		return strings.Join(grants, ", ")
+	}
+	var out []string
+	for _, n := range s.Networks {
+		for _, g := range grants {
+			out = append(out, g+" network "+n)
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 // Caps returns the cephx caps of an attachment of image, whose RBD image id
@@ -236,14 +277,15 @@ func WithoutKey(credential []byte) []byte {
 //
 // A read-only attachment gets the same objects read-only.
 //
-// networks (single addresses, as a /32 or /128) are the client's: every
-// grant, the mon's too, holds only from one of them. The monitors and OSDs
-// check the address a client connects from, for each command and
-// operation, so the key, and a ticket made with it, is worth nothing from
-// another. The caps name a network source, not a host: another machine at
-// the address passes. Without networks the caps hold from anywhere (an
-// import's user, on the provider's own host).
-func Caps(pool, ns, image, imageID string, networks []string, readOnly bool) (mon, osd string) {
+// The caps hold only within where. The OSDs check, for each operation, the address
+// that a client connects from, so a ticket is worth nothing from another host. The
+// monitors check the address that a client states, and give one that states another
+// no map of the cluster: it cannot even find the OSDs. So whoever leaves out the
+// address of the credential, or states another one, maps nothing, and a block of that
+// address reaches every client of the credential. That is against mistakes, not
+// against root on the host, which can state what it likes. Only an import's user,
+// on the provider's own host, has no such limit.
+func Caps(pool, ns, image, imageID string, where Scope, readOnly bool) (mon, osd string) {
 	const read = "r class-read"
 	rw := "rwx"
 	if readOnly {
@@ -258,7 +300,7 @@ func Caps(pool, ns, image, imageID string, networks []string, readOnly bool) (mo
 		fmt.Sprintf("allow %s %s rbd_data.%s.", rw, at, imageID),
 		fmt.Sprintf("allow %s %s rbd_object_map.%s", rw, at, imageID),
 	}
-	return scoped([]string{"allow r"}, networks), scoped(grants, networks)
+	return where.mon("allow r"), where.osd(grants...)
 }
 
 // ExcludedCaps returns the cephx caps of an attachment that a Fence cut off. Its
@@ -267,28 +309,14 @@ func Caps(pool, ns, image, imageID string, networks []string, readOnly bool) (mo
 // looks at the caps first, and at its blocklist then, so the one operation that
 // the plugin asks with, the size of the image, stays allowed. No data can be read
 // with them, and nothing written, locked or watched.
-func ExcludedCaps(pool, ns, imageID string, networks []string) (mon, osd string) {
-	return scoped([]string{"allow r"}, networks),
-		scoped([]string{fmt.Sprintf("allow pool=%s namespace=%s object_prefix rbd_header.%s class rbd get_size", pool, ns, imageID)}, networks)
+func ExcludedCaps(pool, ns, imageID string, where Scope) (mon, osd string) {
+	return where.mon("allow r"),
+		where.osd(fmt.Sprintf("allow pool=%s namespace=%s object_prefix rbd_header.%s class rbd get_size", pool, ns, imageID))
 }
 
 // CapsExcluded reports whether osd caps are ExcludedCaps, and not Caps.
 func CapsExcluded(osd string) bool {
 	return strings.Contains(osd, "class rbd get_size") && !strings.Contains(osd, " rbd_data.")
-}
-
-// scoped joins grants into a cap string, each once per network.
-func scoped(grants, networks []string) string {
-	if len(networks) == 0 {
-		return strings.Join(grants, ", ")
-	}
-	var out []string
-	for _, n := range networks {
-		for _, g := range grants {
-			out = append(out, g+" network "+n)
-		}
-	}
-	return strings.Join(out, ", ")
 }
 
 // CapsOn reports whether osd caps given by Caps or ExcludedCaps are on namespace

@@ -7,8 +7,6 @@ import (
 	"slices"
 	"testing"
 
-	"google.golang.org/protobuf/proto"
-
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -56,33 +54,24 @@ func TestNoClientLeftReleases(t *testing.T) {
 	}
 }
 
-// TestNoClientLeftIsTheHostsOwn: a client seen at an address that is not the
-// host's may run anywhere. So may one that no session shows with the host's
-// credential.
+// TestNoClientLeftIsTheHostsOwn: a client on record that no session showed with the
+// host's credential, or that stated another address, may run anywhere.
 func TestNoClientLeftIsTheHostsOwn(t *testing.T) {
 	rt := newRuntime(t)
 	f := newBoundFixture(t, rt)
 	credential := authorize(t, rt, f.req)
 	c := connectAs(t, rt, credential, f.vol)
-	moved := proto.CloneOf(f.req)
-	moved.Addresses = []string{lostAddr()}
-	authorize(t, rt, moved)
-	expectReason(t, f.unpublish(t, f.noneLeft(t, flushed, true)), eristatus.ReasonReleaseRequired, "Unpublish with a client at another address")
 	rec, err := recordRead(rt, f.vol)
 	if err != nil {
 		t.Fatal(err)
 	}
+	const elsewhere = "198.18.0.7:0/77"
 	a := rec.Attachments[f.att]
-	if !slices.Contains(a.Clients, c) || len(a.HostClients) != 0 {
-		t.Fatalf("on record are %v, the host's %v; want %s, and none of the host's", a.Clients, a.HostClients, c)
+	other := &attachment{Binding: a.Binding, Addresses: a.Addresses, Clients: []string{c, elsewhere}}
+	if other.saw([]string{elsewhere}); slices.Contains(other.holder(f.vol, f.att).HostClients, elsewhere) || slices.Contains(other.holder(f.vol, f.att).HostClients, c) {
+		t.Fatalf("the holder %+v; want both clients to be named", other.holder(f.vol, f.att))
 	}
-	// At the host's address, but the provider only took it for the attachment's.
-	other := &attachment{Binding: a.Binding, Clients: []string{c}}
-	other.Binding.Networks = []string{testHostAddr + "/32"}
-	if h := other.holder(f.vol, f.att); !slices.Contains(h.Clients, c) || len(h.HostClients) != 0 {
-		t.Fatalf("the holder %+v; want the client to be named", h)
-	}
-	if other.saw([]string{c}); !slices.Equal(other.holder(f.vol, f.att).HostClients, []string{c}) {
+	if other.saw([]string{c}); !slices.Contains(other.holder(f.vol, f.att).HostClients, c) || slices.Contains(other.HostClients, elsewhere) {
 		t.Fatalf("a client of the host is not covered: %+v", other)
 	}
 }
@@ -93,17 +82,15 @@ func TestNoClientLeftEndsAFence(t *testing.T) {
 	rt := newRuntime(t)
 	f := newBoundFixture(t, rt)
 	releaseLater(t, rt, f.vol)
-	clients := seenOnce(t, rt, f.req)
+	seenOnce(t, rt, f.req)
+	address := addressOf(t, authorize(t, rt, f.req))
 	fence(t, rt, f.vol, "Manual")
 	for _, settled := range []bool{false, true} {
 		if err := f.unpublish(t, f.noneLeft(t, unsure, settled)); err != nil {
 			t.Fatal(err)
 		}
-		listed := listedUntil(t)
-		for _, c := range clients {
-			if _, on := listed[c]; on == settled {
-				t.Errorf("after a word that is settled %v, %s is blocklisted %v", settled, c, on)
-			}
+		if on := blockedNow(t, address); on == settled {
+			t.Errorf("after a word that is settled %v, %s is blocklisted %v", settled, address, on)
 		}
 		if left := obligationsOf(t, rt, f.vol); (len(left) == 0) != settled {
 			t.Errorf("after a word that is settled %v the obligations are %+v", settled, left)

@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
@@ -25,37 +24,18 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
-// Fence revokes every holder at an epoch ≤ up_to: the tracker refuses
-// them, their users lose their access and every session they have is
-// blocklisted, and the image's exclusive lock is broken if one of them
-// owns it (spec §3). A user stays, without access to any data, until its host says
-// that it let go, or an operator releases the fence: a host that comes back needs
-// it to learn that it is excluded (rbdconn.ExcludedCaps). The entries exclude it,
-// never the caps. A lost host's addresses (host_addresses) are
-// blocklisted first, as ranges: every client there is cut off
-// (fenceHosts). Nothing else cuts a holder off, but for an incident
-// (revokeUnused).
-//
-// Every entry it adds is a fence obligation (obligations.go): recorded
-// durably before it is added, added until 2106, and checked listed
-// so before Fence answers. A krbd client has no blocklist latch, and
-// writes again once its entry is gone; so the entries stay until an
-// operator releases them on evidence (ReleaseFence), whatever Unfence,
-// DeleteVolume or a restart do, or the host says that the client is gone
-// (releaseClients). A Fence that cannot record or
-// establish an entry fails: never does it answer OK for an exclusion
-// that may lapse.
+// Fence revokes every holder at an epoch ≤ up_to: the tracker refuses them, and
+// their clients are cut off (Runtime.cut), whatever became of their hosts. So it is
+// done once it answers, for the client that nobody ever saw too, and waits for no
+// word of a host. host_exclusion_required asks for nothing more, and host_addresses
+// are ignored: no client states them.
 //
 // Fenced means in effect. The watermark is recorded once the clients are cut
 // off and their entries read back, so a Fence that dies before leaves the holder
-// one, and every later one RELEASE_REQUIRED. Only the proof that a lost host is
-// excluded comes after it: until then HostPending, in the same write, keeps
-// everybody else from write access (fencesInEffect).
+// one, and every later one RELEASE_REQUIRED.
 //
 // The volume's record judges the call first (subject.Record.Fence): one that it
-// refuses, or that changes nothing, cuts nothing off, host_addresses included.
-// With host_exclusion_required the answer waits for the proof that the lost host
-// is excluded (hostexclusion.go); everything else is durable by then.
+// refuses, or that changes nothing, cuts nothing off.
 func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceRequest) (*volumeruntimev1alpha1.FenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -66,7 +46,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
 	}
-	var fenced, blocked, ranges []string
+	var fenced []string
 	err := r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
@@ -79,35 +59,10 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if ok, err := rc.Fence(req); err != nil || !ok {
 			return err
 		}
-		before := rec.Tracker
-		if ref := req.GetDelegation(); ref != nil {
-			if err := r.checkFenceLimit(ref.GetCellUid(), id, req.GetReason(), upTo, before.FencedUpTo >= upTo, req.GetHostAddresses()); err != nil {
-				return err
-			}
-		}
-		b := r.newFenceBatch(ctx, rec, id, req.GetReason(), upTo)
-		set := holdersUpTo(rc.State(), upTo)
-		known, err := r.knownClients(rec, id, set)
-		if err != nil {
+		fenced = slices.Sorted(maps.Keys(holdersUpTo(rc.State(), upTo)))
+		if err := r.cut(ctx, l, rec, id, fenced, req.GetReason(), upTo, true); err != nil {
 			return err
 		}
-		// First, at once, what is known now: the clients seen, and every client at a
-		// lost host's addresses, whatever it holds (fenceHosts).
-		var refused []refusal
-		if ranges, refused, err = r.fenceHosts(b, req.GetHostAddresses(), known); err != nil {
-			return err
-		}
-		if blocked, err = r.cutOff(b, l, rec, set); err != nil {
-			return err
-		}
-		fenced = slices.Sorted(maps.Keys(set))
-		// Pending until proved, in the same write: whatever happens next, the
-		// call repeated asks for the proof again.
-		var hosts []string
-		if req.GetHostExclusionRequired() {
-			hosts = hostCandidates(rec, before, set, upTo)
-		}
-		rec.settleHosts(upTo, hosts)
 		rec.setSubject(rc)
 		if err := l.save(rec); err != nil {
 			return err
@@ -115,20 +70,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if rec.Phase == phaseReady {
 			r.reapImage(ctx, id, func() (string, error) { return imageID(l.ioctx) })
 		}
-		if err := faults.Hit("rbdruntime.fence.recorded"); err != nil {
-			return err
-		}
-		if !req.GetHostExclusionRequired() {
-			return nil
-		}
-		if err := r.excludeHosts(b, rec, hosts, refused); err != nil {
-			return err
-		}
-		if len(hosts) == 0 {
-			return nil
-		}
-		rec.settleHosts(upTo, nil)
-		return l.save(rec)
+		return faults.Hit("rbdruntime.fence.recorded")
 	})
 	if errors.Is(err, errNoVolume) {
 		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
@@ -136,232 +78,178 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 	if err != nil {
 		return nil, r.answer("Fence", id, req.GetDelegation(), err)
 	}
-	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "blocklisted", blocked, "hostRanges", ranges, "reason", req.GetReason())
+	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "reason", req.GetReason())
 	return &volumeruntimev1alpha1.FenceResponse{}, nil
 }
 
-// knownClients returns the clients of the attachments in set of volume id: those on
-// record, and those with a monitor session, which it adds. A Fence blocklists them
-// in one pass, before it looks for more (fence).
-func (r *Runtime) knownClients(rec *record, id string, set map[string]bool) ([]exclusion, error) {
-	users := map[string]*attachment{}
-	for att := range set {
+// cut cuts off every client of the attachments atts of volume id, and marks them so
+// in rec (attachment.Cut), which the caller saves before it relies on that. In this
+// order:
+//
+//  1. the entry for each address that a credential of them came with is put on the
+//     cluster's fence record, added to the OSD blocklist until 2106, and read back
+//     (block). From here on none of their clients writes, whether it ever had a
+//     session or not;
+//  2. their users are revoked. With keep, the one whose key a host has stays, without
+//     access to any data, until its host says that it let go, or an operator releases
+//     the entry: a host that comes back needs it to learn that it is excluded
+//     (rbdconn.ExcludedCaps). The entries exclude it, never the caps;
+//  3. their exclusive locks of the image are broken: the next holder's client may not
+//     blocklist their owner, which it would want to first.
+//
+// A krbd client has no blocklist latch, and writes again once its entry is gone. So
+// the entries stay, whatever Unfence, DeleteVolume or a restart do, until an operator
+// releases them on evidence (ReleaseFence), or the host says that no client is left
+// (releaseClients). Nobody has to: an entry in effect owes nothing (limit.go).
+//
+// Those marked before are left alone: an operator may have released their entries.
+func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, atts []string, reason string, upTo int64, keep bool) error {
+	atts = slices.DeleteFunc(slices.Clone(atts), func(att string) bool {
 		a := rec.Attachments[att]
-		if a == nil || a.Serial == 0 || !a.authorized() {
-			continue
-		}
-		_, on, err := r.cluster.userOn(a.entity(att), id)
-		if err != nil {
-			return nil, err
-		}
-		if on {
-			users[a.entity(att)] = a
-		}
+		return a == nil || a.Cut || a.Serial == 0 // without a serial it never had a user
+	})
+	if len(atts) == 0 {
+		return nil
 	}
-	if len(users) > 0 {
-		ss, err := r.cluster.sessions()
-		if err != nil {
-			return nil, err
-		}
+	// The host has to name its clients still, or to say that none is left.
+	ss, err := r.cluster.sessions()
+	if err != nil {
+		return err
+	}
+	for _, att := range atts {
+		a := rec.Attachments[att]
 		for _, s := range ss {
-			if a := users[s.Entity]; a != nil {
+			if a.authorized() && s.Entity == a.entity(att) {
 				a.saw(s.Addrs)
 			}
 		}
 	}
-	var known []exclusion
-	for att := range set {
-		if a := rec.Attachments[att]; a != nil && a.Serial > 0 {
-			for _, addr := range a.Clients {
-				known = append(known, exclusion{holder: attachmentHolder(att), addr: addr})
-			}
+	if err := r.block(ctx, rec, id, atts, reason, upTo); err != nil {
+		return err
+	}
+	if err := faults.Hit("rbdruntime.cut.blocked"); err != nil {
+		return err
+	}
+	for _, att := range atts {
+		if err := r.revokeUsers(l.ioctx, id, att, rec.Attachments[att], keep); err != nil {
+			return err
 		}
 	}
-	return known, nil
-}
-
-// cutOff cuts the attachments in set off (fence), verifies every entry of b, and
-// records in rec, which the caller saves, that they are cut off.
-func (r *Runtime) cutOff(b *fenceBatch, l *locked, rec *record, set map[string]bool) ([]string, error) {
-	blocked, err := r.fence(b, l.ioctx, rec, set)
-	if err != nil {
-		return nil, err
+	if err := faults.Hit("rbdruntime.cut.revoked"); err != nil {
+		return err
 	}
-	if err := b.establish(); err != nil {
-		return nil, err
+	if err := r.breakCutLocks(l.ioctx, rec, id, atts); err != nil {
+		return err
 	}
-	for att := range set {
-		if a := rec.Attachments[att]; a != nil {
-			a.cutOff()
-		}
-	}
-	return blocked, nil
-}
-
-// fence cuts the attachments in fenced of volume id off, and returns the
-// addresses it blocklisted, each a fence obligation of batch b (b.add):
-//   - each attachment's user is revoked: every monitor session of it is
-//     blocklisted, and its access ended in between (revokeUser); so is every other
-//     client seen with the attachment's credential (attachment.Clients);
-//   - every watcher of the image that is a fenced attachment's client, or
-//     that has no monitor session (a client cut off from the monitors, or
-//     dead: it cannot be attributed to a live holder), is blocklisted;
-//   - so is the owner of the image's exclusive lock, under the same rule,
-//     and its lock is broken: the next holder takes it at once instead of
-//     waiting for the owner's watch to time out.
-//
-// A watcher or lock owner without a session may also be a live holder
-// between monitors (a monitor failover: it hunts for a new one), whose
-// entity cannot be known without its session. So it is judged again after
-// Config.FenceSessionGrace, from the sessions read anew: one that has a
-// session by then is blocklisted only if it is a fenced attachment's.
-//
-// With Config.FenceBlocklistsHosts, every IP blocklisted is also
-// blocklisted as a whole (ip:0/0), except the provider host's and the Ceph
-// daemons' (protectedIPs).
-func (r *Runtime) fence(b *fenceBatch, ioctx *rados.IOContext, rec *record, fenced map[string]bool) ([]string, error) {
-	if len(fenced) == 0 {
-		return nil, nil
-	}
-	id := b.volume
-	done := map[string]bool{}
-	for att := range fenced {
+	for _, att := range atts {
 		a := rec.Attachments[att]
-		if a == nil || a.Serial == 0 {
-			// Never authorized: it has no user, nor a client.
-			continue
-		}
-		addrs, err := r.revokeUsers(att, a, b, func(entity string) error {
-			image, err := imageID(ioctx)
-			if errors.Is(err, rbd.ErrNotFound) {
-				return r.cluster.deleteUser(entity)
-			}
-			if err != nil {
-				return err
-			}
-			return r.cluster.exclude(entity, id, image, a.Binding.Networks)
-		})
-		if err != nil {
-			return nil, err
-		}
-		for _, addr := range addrs {
-			done[bareAddr(addr)] = true
-		}
-		// The rest of them are blocklisted: knownClients.
-		a.Clients = mergeAddrs(a.Clients, addrs)
-		for _, addr := range a.Clients {
-			done[addr] = true
+		a.Cut = true
+		if a.Binding != nil {
+			a.Binding.State = bindingRevoked
 		}
 	}
 	r.sessionCache.forget()
-	var late []exclusion
-	block := func(addr, holder, why string) {
-		if addr = bareAddr(addr); done[addr] {
-			return
-		}
-		r.log.Info("blocklisting a fenced client", "volume", id, "addr", addr, "why", why)
-		late = append(late, exclusion{holder: holder, addr: addr})
-		done[addr] = true
-	}
-	added := func() error {
-		defer func() { late = nil }()
-		return errors.Join(b.addAll(late)...)
-	}
+	return nil
+}
 
-	// The image's watchers and lock owners, by global id.
-	var clients []imageClient
-	ws, err := r.cluster.watchers(ioctx)
-	if err != nil {
-		return nil, err
+// block blocklists every address that a credential of atts came with, until 2106,
+// and returns once each entry was read back, and the OSD map with it is here: the
+// provider's next operation, and the next holder's, carry its epoch, so no OSD
+// serves them before it refuses the clients that are blocked.
+func (r *Runtime) block(ctx context.Context, rec *record, id string, atts []string, reason string, upTo int64) error {
+	b := r.newFenceBatch(ctx, rec, id, reason, upTo)
+	var es []exclusion
+	for _, att := range atts {
+		for _, ip := range rec.Attachments[att].Addresses {
+			es = append(es, exclusion{holder: attachmentHolder(att), addr: clientEntry(ip)})
+		}
 	}
-	for _, w := range ws {
-		clients = append(clients, imageClient{gid: w.Id, addr: w.Addr, what: "watcher"})
+	if len(es) == 0 {
+		return nil
 	}
-	header, lockers, err := imageLockers(ioctx)
-	if err != nil {
-		return nil, err
+	if err := errors.Join(b.addAll(es)...); err != nil {
+		return err
 	}
-	clients = append(clients, lockers...)
+	if err := b.establish(); err != nil {
+		return err
+	}
+	for _, e := range es {
+		r.log.Warn("blocked an address: every client that states it is cut off for good. A disk of another volume that happens to have the same one gets I/O errors, until its Machine starts anew or its volume is fenced",
+			"volume", id, "holder", e.holder, "entry", e.addr, "reason", reason)
+	}
+	return r.cluster.blocklisted(len(es))
+}
 
-	self := r.cluster.self()
-	var cut []imageClient
-	var unknown []imageClient
-	judge := func(entities map[int64]string, cs []imageClient, last bool) {
-		for _, c := range cs {
-			if uint64(c.gid) == self {
-				continue
-			}
-			entity, ok := entities[c.gid]
-			switch {
-			case !ok && last:
-				c.why, c.holder = "no monitor session", clientHolder(c.gid)
-				cut = append(cut, c)
-			case !ok:
-				unknown = append(unknown, c)
-			default:
-				if att, ok := rbdconn.AttachmentOf(entity); ok && fenced[att] {
-					c.why, c.holder = "fenced attachment "+att, attachmentHolder(att)
-					cut = append(cut, c)
-				}
-			}
+// breakCutLocks breaks the exclusive locks of the image whose owners state an address
+// of atts, which are blocked.
+func (r *Runtime) breakCutLocks(ioctx *rados.IOContext, rec *record, id string, atts []string) error {
+	over := map[netip.Addr]bool{}
+	for _, att := range atts {
+		for _, ip := range rec.Attachments[att].Addresses {
+			over[ip] = true
 		}
 	}
-	entities, err := r.sessionEntities()
+	if len(over) == 0 {
+		return nil
+	}
+	header, owners, err := imageLockers(ioctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	judge(entities, clients, false)
-	if len(unknown) > 0 {
-		r.log.Info("a client of the image has no monitor session; judging it again after the grace", "volume", id, "clients", len(unknown), "grace", r.cfg.FenceSessionGrace)
-		time.Sleep(r.cfg.FenceSessionGrace)
-		if entities, err = r.sessionEntities(); err != nil {
-			return nil, err
-		}
-		again := unknown
-		unknown = nil
-		judge(entities, again, true)
-	}
-	for _, c := range cut {
-		block(c.addr, c.holder, c.what+": "+c.why)
-	}
-	if err := added(); err != nil {
-		return nil, err
-	}
-	for _, c := range cut {
-		if att, ok := strings.CutPrefix(c.holder, attachmentHolder("")); ok {
-			a := rec.Attachments[att]
-			a.Clients = mergeAddrs(a.Clients, []string{c.addr})
-		}
-		if c.cookie == "" {
+	for _, c := range owners {
+		ip, err := addrIP(c.addr)
+		if err != nil || !over[ip] {
 			continue
 		}
 		if err := breakLock(ioctx, header, c); err != nil {
-			return nil, err
+			return err
 		}
+		r.log.Info("broke the exclusive lock of a client that is cut off", "volume", id, "owner", c.locker, "addr", c.addr)
 	}
+	return nil
+}
 
-	if r.cfg.FenceBlocklistsHosts && len(done) > 0 {
-		protected, err := r.cluster.protectedIPs()
-		if err != nil {
-			return nil, err
+// revokeUsers ends the access of the cephx users of attachment att of volume id, 1 to
+// a.Serial. The last is the one a credential was given of; an earlier one exists only
+// if a call made it after it lost the volume's lock: nobody has its key.
+//
+// The users are deleted. With keep, the one whose key a host has stays, and is left
+// with rbdconn.ExcludedCaps. One that a call may still give more caps (RaisePending)
+// is deleted all the same: that call may have lost the volume's lock and come after
+// this one, and only a user that is gone gets none.
+func (r *Runtime) revokeUsers(ioctx *rados.IOContext, id, att string, a *attachment, keep bool) error {
+	for s := int64(1); s <= a.Serial; s++ {
+		entity, last := "client."+rbdconn.User(att, s), s == a.Serial
+		if last && a.UserKept && keep {
+			continue
 		}
-		for _, addr := range slices.Sorted(maps.Keys(done)) {
-			host, ok := hostEntry(addr, protected)
-			if !ok {
-				r.log.Warn("not blocklisting the host of a fenced client: it is the provider's host or a Ceph daemon's", "volume", id, "addr", addr)
+		exists, on, err := r.cluster.userOn(entity, id)
+		if err != nil {
+			return err
+		}
+		if !exists || !on {
+			continue
+		}
+		if last && keep && a.given() && a.Binding.State == bindingIssued && !a.RaisePending {
+			image, err := imageID(ioctx)
+			if err == nil {
+				if err := r.cluster.exclude(entity, id, image, a.Binding.scope()); err != nil {
+					return err
+				}
+				a.UserKept = true
 				continue
 			}
-			ip, _ := addrIP(addr)
-			block(host, hostHolder(ip), "the host of "+addr)
+			if !errors.Is(err, rbd.ErrNotFound) {
+				return err
+			}
+		} else if last && keep {
+			r.log.Warn("the user is deleted, not kept: its host cannot let go of the volume if its client has to log in again", "volume", id, "attachment", att, "user", rbdconn.User(att, s))
 		}
-		if err := added(); err != nil {
-			return nil, err
+		if err := r.cluster.deleteUser(entity); err != nil {
+			return err
 		}
 	}
-	if err := r.cluster.blocklisted(len(done)); err != nil {
-		return nil, err
-	}
-	return slices.Sorted(maps.Keys(done)), nil
+	return nil
 }
 
 // imageClient is a watcher or a lock owner of the image.
@@ -369,28 +257,8 @@ type imageClient struct {
 	gid  int64
 	addr string
 	what string
-	why  string
-	// holder is the fence obligation it is cut off for (fenceRef).
-	holder string
 	// locker and cookie name a lock owner's lock.
 	locker, cookie string
-}
-
-// name is the client's RADOS name, client.<gid>.
-func (c imageClient) name() string { return "client." + strconv.FormatInt(c.gid, 10) }
-
-// sessionEntities maps the global id of every monitor session's client to
-// its entity.
-func (r *Runtime) sessionEntities() (map[int64]string, error) {
-	ss, err := r.cluster.sessions()
-	if err != nil {
-		return nil, err
-	}
-	entities := map[int64]string{}
-	for _, s := range ss {
-		entities[s.GID] = s.Entity
-	}
-	return entities, nil
 }
 
 // imageLock is librbd's exclusive lock on an image's header.
@@ -420,17 +288,6 @@ func imageLockers(ioctx *rados.IOContext) (string, []imageClient, error) {
 		out = append(out, imageClient{gid: gid, addr: info.Addrs[i], what: "lock owner", locker: info.Clients[i], cookie: info.Cookies[i]})
 	}
 	return header, out, nil
-}
-
-// hostEntry returns the blocklist entry of every client of addr's IP
-// (ip:0/0), and false when that IP is protected (protectedIPs: the
-// provider host's or a Ceph daemon's) or addr does not parse.
-func hostEntry(addr string, protected []netip.Addr) (string, bool) {
-	ip, err := addrIP(addr)
-	if err != nil || slices.Contains(protected, ip) {
-		return "", false
-	}
-	return netip.AddrPortFrom(ip, 0).String() + "/0", true
 }
 
 // Unfence ends nothing here: a fence obligation stands until an operator

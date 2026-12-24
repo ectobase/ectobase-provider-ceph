@@ -12,10 +12,6 @@ import (
 
 	"github.com/ceph/go-ceph/rados"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
-	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	"github.com/ectobase/ectobase/eri/statement"
 	"github.com/ectobase/ectobase/eri/subject"
@@ -28,17 +24,16 @@ import (
 // until its tickets expire, so its credential's end ends nothing. A holder ends
 //   - released: the VolumePlugin of its host says, signed, that it let go
 //     (eri/statement). Its users are deleted, and nothing is blocklisted;
-//   - fenced: Fence cut its clients off (fence.go). Each blocklist entry is an
-//     obligation, which stays until an operator releases it (ReleaseFence), or a
-//     statement says that the client is gone and that Ceph answered all it had
-//     sent.
+//   - fenced: Fence cut its clients off (fence.go). The entry stays until an
+//     operator releases it (ReleaseFence), or a statement says that no client is
+//     left and that Ceph answered all they had sent. It waits for neither.
 //
 // Unpublish, AuthorizeHost and Promote blocklist nobody. Who has a credential on
 // a host needs that host's word to be released: also one whose user an incident
 // deleted since (revokeUnused).
 //
 // A statement counts if it names every client on record: attachment.Clients, for
-// which the monitors' sessions are read again first, and attachment.Excluded. A
+// which the monitors' sessions are read again first. A
 // client is named by its address (rbdconn.ClientName). One that a failed Stage
 // left, its host cannot name: if it says that no client is left, that covers
 // attachment.HostClients.
@@ -47,9 +42,16 @@ import (
 func (a *attachment) given() bool { return a.Binding != nil && a.Binding.Given }
 
 // holder is attachment att, a, of volume as a statement about it has to name it.
+//
+// The entries for its addresses are among the clients that "no client is left"
+// covers: only that word ends them, as they stand for clients nobody saw too.
 func (a *attachment) holder(volume, att string) statement.Holder {
+	hosts := slices.Clone(a.HostClients)
+	for _, ip := range a.Addresses {
+		hosts = append(hosts, clientEntry(ip))
+	}
 	return statement.Holder{VolumeID: volume, AttachmentID: att, Epoch: a.Epoch, BindingRevision: a.Binding.Revision,
-		HostName: a.Binding.HostName, HostUID: a.Binding.HostUID, Clients: mergeAddrs(a.Clients, a.Excluded), HostClients: a.HostClients}
+		HostName: a.Binding.HostName, HostUID: a.Binding.HostUID, Generation: a.Binding.Generation, Clients: a.Clients, HostClients: hosts}
 }
 
 // cellCA returns the CA whose certificates speak for the hosts of cell; nil, for
@@ -68,8 +70,8 @@ func (r *Runtime) cellCA(cell string) *x509.CertPool {
 }
 
 // letGo checks that the host attachment att was given a credential for let go of
-// it: its error is RELEASE_REQUIRED or RELEASE_UNSURE, and nothing has changed
-// but for the clients on record. It then forgets them; the caller saves the
+// it. Its error is RELEASE_REQUIRED or RELEASE_UNSURE, and nothing has changed but
+// for the clients on record. It then forgets the clients; the caller saves the
 // record.
 func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att string, signed []*corev1alpha1.SignedStatement) error {
 	a := rec.Attachments[att]
@@ -85,14 +87,15 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 			return err
 		}
 	}
-	st, err := statement.Judge(signed, r.cellCA(a.Binding.CellUID), time.Now(), a.holder(id, att))
+	holder := a.holder(id, att)
+	st, err := statement.Judge(signed, r.cellCA(a.Binding.CellUID), time.Now(), holder)
 	if err != nil {
 		return callerOwn{err}
 	}
-	// An incident may have excluded some of them.
+	// An incident may have cut them off.
 	gone := st.GetClients()
 	if st.GetNoClientLeft() {
-		gone = slices.Concat(gone, a.HostClients)
+		gone = slices.Concat(gone, holder.HostClients)
 	}
 	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
 		return err
@@ -102,7 +105,8 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 			return err
 		}
 	}
-	a.Clients, a.Excluded, a.HostClients, a.Networks, a.Outcome = nil, nil, nil, nil, st.GetOutcome().String()
+	a.forgetClients()
+	a.Outcome = st.GetOutcome().String()
 	r.log.Info("the host let go", "volume", id, "attachment", att, "revision", a.Binding.Revision, "host", a.Binding.HostName, "hostUID", a.Binding.HostUID, "outcome", a.Outcome, "clients", gone)
 	return nil
 }
@@ -204,7 +208,7 @@ func (r *Runtime) late(ctx context.Context, rec *record, id, att string, signed 
 		return nil
 	}
 	outcome, gone := statement.Late(signed, r.cellCA(a.Binding.CellUID), time.Now(), a.holder(id, att))
-	// Nothing takes back that every write is in the volume.
+	// Nothing takes back that every write is in the volume, nor that nobody knows it.
 	if had := a.outcome(); outcome != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED &&
 		had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED && had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED {
 		a.Outcome = outcome.String()
@@ -212,7 +216,7 @@ func (r *Runtime) late(ctx context.Context, rec *record, id, att string, signed 
 	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
 		return err
 	}
-	if a.UserKept && (outcome == corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED || outcome == corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED) {
+	if a.UserKept && a.clean() {
 		// It had no client on record, or an operator released the last.
 		return r.dropKept(id, att, a)
 	}
@@ -226,6 +230,12 @@ func (r *Runtime) dropKept(id, att string, a *attachment) error {
 	}
 	a.UserKept = false
 	return nil
+}
+
+// clean reports whether a's host said that every write is in the volume.
+func (a *attachment) clean() bool {
+	o := a.outcome()
+	return o == corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED || o == corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED
 }
 
 // outcome is what a's host said when it let go.
@@ -258,8 +268,8 @@ func (r *record) said(id, att string) error {
 const EvidenceHostStatement Evidence = "host-statement"
 
 // releaseClients releases the obligations of attachment att, a, of volume id for
-// the clients gone, and no other: not another holder's for the same client, nor
-// one for the whole host. The attachment's users are deleted first, so that no
+// the clients gone, and no other: not another holder's for the same address, nor
+// one for a range. The attachment's users are deleted first, so that no
 // entry goes while one can log in. What a crash leaves, the repeated call finds
 // again; an entry without an obligation is the auditor's.
 func (r *Runtime) releaseClients(ctx context.Context, id, att string, a *attachment, gone []string) error {
@@ -315,20 +325,6 @@ func (r *Runtime) releaseClients(ctx context.Context, id, att string, a *attachm
 		return err
 	}
 	r.log.Info("released fence obligations on the host's word", "volume", id, "attachment", att, "obligations", ids, "removed", removed, "kept", kept)
-	return nil
-}
-
-// fencesInEffect refuses while an attachment that match selects is fenced on
-// record, but the exclusion of its host is not proved (HostPending): the Fence
-// did not answer OK, and a client of it may write. Nobody gets write access
-// next to it, and it is not released: the Fence repeated proves the exclusion,
-// or an operator vouches for it.
-func (r *record) fencesInEffect(id string, match func(att string, a *attachment) bool) error {
-	for att, a := range r.Attachments {
-		if a.HostPending && match(att, a) {
-			return callerOwn{status.Errorf(codes.Unavailable, "volume %s is fenced, but the exclusion of a lost host is not established yet (%s): repeat the Fence", id, eristatus.ReasonHostAddressesRequired)}
-		}
-	}
 	return nil
 }
 

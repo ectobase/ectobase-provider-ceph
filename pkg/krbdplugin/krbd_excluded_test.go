@@ -112,7 +112,7 @@ func TestKrbdExcludedClientLetsGo(t *testing.T) {
 			f := newKrbdFixture(t)
 			clients, user := f.clients(t), oneMapping(t, f.n, f.att()).User
 			blocklist(t, f)
-			mon, osd := rbdconn.ExcludedCaps(c.Pool, f.vol, c.ImageID(t, f.vol), nil)
+			mon, osd := rbdconn.ExcludedCaps(c.Pool, f.vol, c.ImageID(t, f.vol), rbdconn.Scope{})
 			monCmd(t, map[string]any{"prefix": "auth caps", "entity": "client." + user, "caps": []string{"mon", mon, "osd", osd}})
 			if lost == "its tickets" {
 				time.Sleep(2 * ttl * time.Second) // As long as they live, and one more life.

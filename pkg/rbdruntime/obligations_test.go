@@ -55,9 +55,8 @@ func listedUntil(t testing.TB) map[string]time.Time {
 	}
 }
 
-// TestFenceEntriesLastUntil2106: every entry a Fence adds, a fenced
-// holder's sessions and watch and a lost host's range, is listed with the
-// latest expiry Ceph can represent: a krbd client has no blocklist latch
+// TestFenceEntriesLastUntil2106: the entry that a Fence adds for a holder's
+// clients is listed with the latest expiry Ceph can represent: a krbd client has no blocklist latch
 // and writes again once its entry is gone.
 func TestFenceEntriesLastUntil2106(t *testing.T) {
 	rt := newRuntime(t)
@@ -77,35 +76,30 @@ func TestFenceEntriesLastUntil2106(t *testing.T) {
 	if err != nil || len(ws) != 1 {
 		t.Fatalf("watchers = %v, %v; want the holder's one", ws, err)
 	}
-	host := "192.0.2.61"
 	releaseLater(t, rt, id)
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{host}}); err != nil {
-		t.Fatal(err)
+	fence(t, rt, id, "HostLost")
+	entry := clientEntry(addressOf(t, key))
+	if ip, err := addrIP(ws[0].Addr); err != nil || clientEntry(ip) != entry {
+		t.Fatalf("the client %s does not state its credential's address, %s", ws[0].Addr, entry)
 	}
-	listed := listedUntil(t)
-	for _, entry := range []string{bareAddr(ws[0].Addr), host + ":0/32"} {
-		until, ok := listed[entry]
-		if !ok {
-			t.Fatalf("%s is not blocklisted: %v", entry, listed)
-		}
-		if until.Unix() != cephLatest.Unix() {
-			t.Errorf("%s is blocklisted until %v, want %v", entry, until.UTC(), cephLatest.UTC())
-		}
+	if until, ok := listedUntil(t)[entry]; !ok || until.Unix() != cephLatest.Unix() {
+		t.Fatalf("%s is blocklisted until %v (%v), want %v", entry, until.UTC(), ok, cephLatest.UTC())
 	}
 }
 
-// TestFenceEntriesAreObligations: the entries of
-// TestFenceEntriesLastUntil2106 are recorded as obligations, one per entry,
-// each with an id of its own: the holder's on its client's address, the
-// lost host's on its range. A repeated Fence records none again.
+// TestFenceEntriesAreObligations: every entry is recorded as an obligation with an
+// id of its own, a holder's on its clients' address. A repeated Fence records none
+// again.
 func TestFenceEntriesAreObligations(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	att, key := publishKey(t, rt, id, 1)
 	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
-	fence(t, rt, id, "HostLost", "192.0.2.67")
-	fence(t, rt, id, "HostLost", "192.0.2.67")
+	for range 2 {
+		fence(t, rt, id, "HostLost")
+		fenceHost(t, rt, id, "192.0.2.67")
+	}
 	obs := obligationsOf(t, rt, id)
 	want := map[string]string{
 		attachmentHolder(att): mustKey(t, false, addr),
@@ -183,7 +177,8 @@ func TestReleaseOnEvidenceOnly(t *testing.T) {
 	att, key := publishKey(t, rt, id, 1)
 	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
-	fence(t, rt, id, "HostLost", "192.0.2.68")
+	fence(t, rt, id, "HostLost")
+	fenceHost(t, rt, id, "192.0.2.68")
 	held := obligationOf(t, rt, id, attachmentHolder(att))
 	host := obligationOf(t, rt, id, "host/192.0.2.68")
 	_, seq, err := rt.FenceObligations(t.Context())
@@ -233,9 +228,9 @@ func TestSharedRangeIsReferenceCounted(t *testing.T) {
 	releaseLater(t, rt, a)
 	releaseLater(t, rt, b)
 	const host, rng = "192.0.2.69", "range 192.0.2.69/32"
-	fence(t, rt, a, "HostLost", host)
-	fence(t, rt, b, "HostLost", host)
-	fence(t, rt, a, "HostLost", host)
+	fenceHost(t, rt, a, host)
+	fenceHost(t, rt, b, host)
+	fenceHost(t, rt, a, host)
 	oa, ob := obligationOf(t, rt, a, "host/"+host), obligationOf(t, rt, b, "host/"+host)
 	if !slices.Equal(oa.SharedWith, []string{ob.ID}) || !slices.Equal(ob.SharedWith, []string{oa.ID}) {
 		t.Fatalf("obligations %+v and %+v, want each sharing %s with the other", oa, ob, rng)
@@ -283,7 +278,7 @@ func TestStaleReleaseCannotUnfenceANewerFence(t *testing.T) {
 	key := "range " + host + "/32"
 	newer := func(upTo int64) {
 		t.Helper()
-		if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: upTo, Reason: "HostLost", HostAddresses: []string{host}}); err != nil {
+		if err := fenceRange(rt, id, upTo, host); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -347,7 +342,7 @@ func TestStaleReleaseCannotUnfenceANewerFence(t *testing.T) {
 			}
 		})
 		wg.Go(func() {
-			if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: int64(round + 3), Reason: "HostLost", HostAddresses: []string{host}}); err != nil {
+			if err := fenceRange(rt, id, int64(round+3), host); err != nil {
 				t.Errorf("round %d: Fence: %v", round, err)
 			}
 		})
@@ -378,7 +373,7 @@ func TestAuditReportsARemovedOrShortenedEntry(t *testing.T) {
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
 	const host = "192.0.2.70"
-	fence(t, rt, id, "HostLost", host)
+	fenceHost(t, rt, id, host)
 	key := "range " + host + "/32"
 
 	monCmd(t, map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": host + "/32"})
@@ -476,7 +471,7 @@ func TestRestartReestablishesObligations(t *testing.T) {
 	}
 	releaseLater(t, rt, id)
 	const removed, crashed = "192.0.2.71", "192.0.2.72"
-	fence(t, rt, id, "HostLost", removed)
+	fenceHost(t, rt, id, removed)
 	// A Fence that crashed between its record and its add.
 	err := rt.store.withObligations(t.Context(), func(tx *obligationTx) error {
 		tx.o.Seq++
@@ -555,16 +550,17 @@ func TestFenceNeverRemovesAnOwedShorterEntry(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	const host = "192.0.2.73"
-	monCmd(t, map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "add", "addr": host + "/32", "expire": json.Number("8.0")})
-	short := listedUntil(t)[host+":0/32"]
-	req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{host}}
+	att, key := publishKey(t, rt, id, 1)
+	entry := clientEntry(addressOf(t, key))
+	monCmd(t, map[string]any{"prefix": "osd blocklist", "blocklistop": "add", "addr": entry, "expire": json.Number("8.0")})
+	short := listedUntil(t)[entry]
+	req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}
 	_, err := rt.Fence(t.Context(), req)
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence whose entry is listed to lapse")
-	if until, ok := listedUntil(t)[host+":0/32"]; !ok || !until.Equal(short) {
-		t.Fatalf("the shorter range after the Fence: until %v (%v), want it left until %v", until, ok, short)
+	if until, ok := listedUntil(t)[entry]; !ok || !until.Equal(short) {
+		t.Fatalf("the shorter entry after the Fence: until %v (%v), want it left until %v", until, ok, short)
 	}
-	if o := obligationOf(t, rt, id, "host/"+host); o.Installed {
+	if o := obligationOf(t, rt, id, attachmentHolder(att)); o.Installed {
 		t.Fatalf("obligation %+v installed on a shorter entry", o)
 	}
 	done := false
@@ -581,8 +577,8 @@ func TestFenceNeverRemovesAnOwedShorterEntry(t *testing.T) {
 	if !done {
 		t.Fatalf("the Fence still fails after the shorter entry lapsed: %v", err)
 	}
-	if until := listedUntil(t)[host+":0/32"]; until.Unix() != cephLatest.Unix() {
-		t.Fatalf("the range is listed until %v, want %v", until, cephLatest)
+	if until := listedUntil(t)[entry]; until.Unix() != cephLatest.Unix() {
+		t.Fatalf("the entry is listed until %v, want %v", until, cephLatest)
 	}
 }
 
@@ -594,8 +590,9 @@ func TestFenceFailsWhenTheEntryWouldExpire(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
+	publishKey(t, rt, id, 1)
 	rt.cluster.fenceExpire = time.Hour
-	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{"192.0.2.74"}})
+	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"})
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence whose entry expires")
 }
 
@@ -667,8 +664,8 @@ func TestFenceRecordIsTheClusters(t *testing.T) {
 	releaseLater(t, first, a)
 	releaseLater(t, other, b)
 	const host = "192.0.2.78"
-	fence(t, first, a, "HostLost", host)
-	fence(t, other, b, "HostLost", host)
+	fenceHost(t, first, a, host)
+	fenceHost(t, other, b, host)
 	oa, ob := obligationOf(t, other, a, "host/"+host), obligationOf(t, first, b, "host/"+host)
 	if oa.Pool != c.Pool || ob.Pool != second || !slices.Equal(oa.SharedWith, []string{ob.ID}) {
 		t.Fatalf("obligations %+v and %+v, want one per pool sharing the range", oa, ob)
@@ -723,7 +720,7 @@ func TestFenceRecordClaimIsACompareAndSwap(t *testing.T) {
 }
 
 // openClient opens volume id's image as attachment att, so its client has
-// a session and a watch, and returns the address Fence blocklists.
+// a session and a watch, and returns the entry that a Fence adds for it.
 func openClient(t testing.TB, rt *Runtime, key, id string) string {
 	t.Helper()
 	img, err := openAs(t, key, id)
@@ -740,12 +737,36 @@ func openClient(t testing.TB, rt *Runtime, key, id string) string {
 	if err != nil || len(ws) != 1 {
 		t.Fatalf("watchers = %v, %v; want the client's one", ws, err)
 	}
-	return bareAddr(ws[0].Addr)
+	ip, err := addrIP(ws[0].Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return clientEntry(ip)
 }
 
-func fence(t testing.TB, rt *Runtime, id, reason string, hosts ...string) {
+func fence(t testing.TB, rt *Runtime, id, reason string) {
 	t.Helper()
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: reason, HostAddresses: hosts}); err != nil {
+	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: reason}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fenceRange records and installs an obligation of volume id for the range of the one
+// address host. No call makes one any more, but ReestablishRecord adopts those that
+// stand. They show best what the record does with an entry that several obligations
+// share.
+func fenceRange(rt *Runtime, id string, upTo int64, host string) error {
+	b := rt.newFenceBatch(context.Background(), nil, id, "HostLost", upTo)
+	if err := errors.Join(b.add("host/"+host, true, host+"/32"), b.establish()); err != nil {
+		return rt.answer("Fence", id, nil, err)
+	}
+	return nil
+}
+
+// fenceHost is fenceRange, which has to work.
+func fenceHost(t testing.TB, rt *Runtime, id, host string) {
+	t.Helper()
+	if err := fenceRange(rt, id, 1, host); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -991,7 +1012,7 @@ func TestFenceFailsWhenItCannotRecord(t *testing.T) {
 	}
 	defer func() { _, _ = sys.Unlock(h.oid, lockName, cookie) }()
 	const host = "192.0.2.75"
-	_, err = rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost", HostAddresses: []string{host}})
+	err = fenceRange(rt, id, 1, host)
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence that cannot record its obligation")
 	if _, ok := listedUntil(t)[host+":0/32"]; ok {
 		t.Fatal("a Fence that recorded no obligation blocklisted the range")
@@ -1021,7 +1042,7 @@ func TestReleaseRacingAFence(t *testing.T) {
 		}
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: int64(round + 1), Reason: "HostLost", HostAddresses: []string{host}}); err != nil {
+			if err := fenceRange(rt, id, int64(round+1), host); err != nil {
 				t.Errorf("round %d: Fence: %v", round, err)
 			}
 		})

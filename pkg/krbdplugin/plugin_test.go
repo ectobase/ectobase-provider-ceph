@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -79,8 +80,11 @@ func fakeKey() string {
 }
 
 // fakeReq is a Stage request on a fake cluster.
+// fakeAddress is the address of every fake credential.
+var fakeAddress = netip.MustParseAddr("100::9")
+
 func fakeReq(vol, att string, epoch int64, mode corev1alpha1.GrantMode) *volumepluginv1alpha1.StageRequest {
-	conn := rbdconn.Connection{Pool: "rbd", Namespace: vol, Image: "disk", MonHost: "[v2:192.0.2.1:3300,v1:192.0.2.1:6789]", FSID: "f5c7a5d6-1a7e-4b52-9a4e-2f1d7a9b0c11", User: rbdconn.User(att, 1), Key: fakeKey()}
+	conn := rbdconn.Connection{Pool: "rbd", Namespace: vol, Image: "disk", MonHost: "[v2:192.0.2.1:3300,v1:192.0.2.1:6789]", FSID: "f5c7a5d6-1a7e-4b52-9a4e-2f1d7a9b0c11", User: rbdconn.User(att, 1), Key: fakeKey(), Address: fakeAddress}
 	return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: mode, Connection: conn.Proto()}
 }
 
@@ -184,7 +188,7 @@ func TestRestartReadopts(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A mapping no staging names, of another attachment.
-	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "x", Image: "disk", MonHost: "192.0.2.1"}, User: "ecto-orphan"}); err != nil {
+	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "x", Image: "disk", MonHost: "192.0.2.1", Address: fakeAddress}, User: "ecto-orphan"}); err != nil {
 		t.Fatal(err)
 	}
 	n2 := fakePlugin(t, dir, k)
@@ -308,7 +312,7 @@ func TestUnstage(t *testing.T) {
 	}
 	// A mapping of a lost state's attachment is unmapped all the same.
 	lost := newID("att")
-	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1"}, User: rbdconn.User(lost, 1)}); err != nil {
+	if _, err := k.Map(t.Context(), mapSpec{Conn: rbdconn.Connection{Pool: "rbd", Namespace: "v", Image: "disk", MonHost: "192.0.2.1", Address: fakeAddress}, User: rbdconn.User(lost, 1)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := n.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: lost, VolumeId: "v", Epoch: 1}); err != nil || k.count() != 0 {
@@ -506,5 +510,25 @@ func TestRestartLogsReadoption(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "found a staging's device") || strings.Contains(logs.String(), "is gone") {
 		t.Fatalf("the restart's log:\n%s", logs.String())
+	}
+}
+
+// TestTheClientStatesItsAddress: a mapping whose client states another address than
+// the credential's is not used: the provider's block would not reach it.
+func TestTheClientStatesItsAddress(t *testing.T) {
+	k := newFakeKernel(t)
+	n := fakePlugin(t, newStateDir(t), k)
+	req := fakeReq(newID("vol"), newID("att"), 1, active)
+	if _, err := n.Stage(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	k.set(func() {
+		for id, m := range k.maps {
+			m.stated = netip.MustParseAddr("192.0.2.9")
+			k.maps[id] = m
+		}
+	})
+	if _, err := n.Stage(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Stage beside a mapping whose client states another address: %v, want FailedPrecondition", err)
 	}
 }

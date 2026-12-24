@@ -36,11 +36,11 @@ import (
 // credential, of attachment att.
 func credentialWorks(t testing.TB, rt *Runtime, att string, credential []byte) bool {
 	t.Helper()
-	user, key, ok := strings.Cut(string(credential), ":")
-	if owner, mine := rbdconn.AttachmentOfUser(user); !ok || !mine || owner != att {
+	user, _, _ := splitCredential(t, string(credential))
+	if owner, mine := rbdconn.AttachmentOfUser(user); !mine || owner != att {
 		t.Fatalf("the credential is of user %q, not attachment %s's", user, att)
 	}
-	conn, err := cephtest.Shared(t).ConnectAs(user, key)
+	conn, err := cephtest.Shared(t).ConnectWith(string(credential))
 	if err != nil {
 		return false
 	}
@@ -131,7 +131,7 @@ func newBoundFixture(t *testing.T, rt *Runtime) *boundFixture {
 func rebound(req *volumeruntimev1alpha1.AuthorizeHostRequest) *volumeruntimev1alpha1.AuthorizeHostRequest {
 	next := proto.CloneOf(req)
 	next.BindingRevision++
-	next.Host = &corev1alpha1.HostIncarnation{Name: fmt.Sprintf("host-%d", next.BindingRevision), Uid: fmt.Sprintf("host-uid-%d", next.BindingRevision)}
+	next.Host = &corev1alpha1.HostIncarnation{Name: fmt.Sprintf("host-%d", next.BindingRevision), Uid: fmt.Sprintf("host-uid-%d", next.BindingRevision), Generation: fmt.Sprintf("gen-%d-%s", next.BindingRevision, next.GetAttachmentId())}
 	return next
 }
 
@@ -176,8 +176,7 @@ func recordOf(t testing.TB, rt *Runtime, id string) (*record, uint64) {
 // a watch or a lock.
 func writerAs(t *testing.T, credential, id string) *writer {
 	t.Helper()
-	user, key, _ := strings.Cut(credential, ":")
-	conn, err := cephtest.Shared(t).ConnectAs(user, key)
+	conn, err := cephtest.Shared(t).ConnectWith(credential)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +275,7 @@ func TestCredentialWorksFromTheHostsAddressesOnly(t *testing.T) {
 	const host, elsewhere = "127.0.0.6", "127.0.0.7"
 	f.req.Addresses = []string{host}
 	credential := authorize(t, rt, f.req)
-	user, key, _ := strings.Cut(credential, ":")
+	user, key, address := splitCredential(t, credential)
 
 	dir := t.TempDir()
 	keyring, conf := filepath.Join(dir, "keyring"), filepath.Join(dir, "ceph.conf")
@@ -289,7 +288,7 @@ func TestCredentialWorksFromTheHostsAddressesOnly(t *testing.T) {
 	src := fmt.Sprintf(`json:{"driver":"raw","file":{"driver":"rbd","pool":%q,"namespace":%q,"image":%q,"user":%q,"conf":%q}}`, c.Pool, f.vol, ImageName, user, conf)
 	reads := func(ip string) bool {
 		t.Helper()
-		q := startQemuIO(t, src, "PATH="+os.Getenv("PATH"), "LD_PRELOAD="+preload, "ECTOBASE_TEST_BIND_ADDR="+ip)
+		q := startQemuIO(t, src, bindEnv(t, preload, address.String(), ip)...)
 		// Without a file open, qemu-io says so to every command.
 		out := q.do(t, "read -P 0 0 4k", "read 4096/4096", "failed", "no file open")
 		return strings.Contains(out, "read 4096/4096")
@@ -615,7 +614,7 @@ func TestAnIncidentsRevocationAfterACrash(t *testing.T) {
 	f := newBoundFixture(t, rt)
 	credential := authorize(t, rt, f.req)
 	defer openIncident(rt)(t, "Provider", f.vol, nil)()
-	reset := faults.Set("rbdruntime.exclude.user", func() error { return errors.New("crash") })
+	reset := faults.Set("rbdruntime.cut.blocked", func() error { return errors.New("crash") })
 	_, err := rt.AuditFences(t.Context())
 	reset()
 	if err == nil {
@@ -640,8 +639,7 @@ func TestAnIncidentsRevocationAfterACrash(t *testing.T) {
 // were cut off, its tickets still working.
 func seenOnce(t *testing.T, rt *Runtime, req *volumeruntimev1alpha1.AuthorizeHostRequest) []string {
 	t.Helper()
-	user, key, _ := strings.Cut(authorize(t, rt, req), ":")
-	conn, err := cephtest.Shared(t).ConnectAs(user, key)
+	conn, err := cephtest.Shared(t).ConnectWith(authorize(t, rt, req))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,7 +658,9 @@ func seenOnce(t *testing.T, rt *Runtime, req *volumeruntimev1alpha1.AuthorizeHos
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.ContainsFunc(ss, func(s monSession) bool { return s.Entity == "client."+user }) {
+		if !slices.ContainsFunc(ss, func(s monSession) bool {
+			return s.Entity == "client."+rbdconn.User(req.GetAttachmentId(), rec.Attachments[req.GetAttachmentId()].Serial)
+		}) {
 			return clients
 		}
 		if time.Now().After(deadline) {
@@ -722,10 +722,9 @@ func TestARevocationFencesAClientSeenOnce(t *testing.T) {
 			releaseLater(t, rt, f.vol)
 			clients := seenOnce(t, rt, f.req)
 			revoke(t, f)
-			listed := listedUntil(t)
 			for _, c := range clients {
-				if !untilCephLatest(listed[c]) {
-					t.Errorf("%s is listed until %v, want 2106", c, listed[c])
+				if ip, err := addrIP(c); err != nil || !blockedNow(t, ip) {
+					t.Errorf("%s is not blocklisted until 2106 (%v)", c, err)
 				}
 			}
 			if len(obligationsOf(t, rt, f.vol)) == 0 {
@@ -792,20 +791,17 @@ func TestRebindOfATargetAfterAnUnfinishedPromote(t *testing.T) {
 }
 
 // TestAssessHosts: every host is Ready with the exclusion guarantee while
-// the cluster answers; one with a host-wide fence on an address is not
-// (OutstandingHostFence), and AuthorizeHost on it is HOST_NOT_AUTHORIZED,
-// until the fence is released; an incident of the pool marks every host's
-// fence integrity, a volume's none.
+// the cluster answers; an incident of the pool marks every host's fence integrity, a
+// volume's none.
 func TestAssessHosts(t *testing.T) {
 	rt := newRuntime(t)
 	f := newBoundFixture(t, rt)
 	releaseLater(t, rt, f.vol)
-	const lost = "192.0.2.120"
 	assess := func() map[string]*corev1alpha1.HostReadiness {
 		t.Helper()
 		resp, err := rt.AssessHosts(t.Context(), &volumeruntimev1alpha1.AssessHostsRequest{Hosts: []*corev1alpha1.HostTarget{
 			{Host: &corev1alpha1.HostIncarnation{Name: "h1", Uid: "u1"}, Addresses: []string{testHostAddr}},
-			{Host: &corev1alpha1.HostIncarnation{Name: "h2", Uid: "u2"}, Addresses: []string{"2001:db8::120", lost}},
+			{Host: &corev1alpha1.HostIncarnation{Name: "h2", Uid: "u2"}, Addresses: []string{"2001:db8::120", "192.0.2.120"}},
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -827,19 +823,6 @@ func TestAssessHosts(t *testing.T) {
 		if !h.GetReady() || !h.GetFenceIntegrityHealthy() || len(h.GetIncidents()) != 0 {
 			t.Fatalf("host %s: %v, want it Ready and healthy", uid, h)
 		}
-	}
-	other := newReadyVolume(t, rt)
-	releaseLater(t, rt, other)
-	fence(t, rt, other, "HostLost", lost)
-	got = assess()
-	if !got["u1"].GetReady() || got["u2"].GetReady() || got["u2"].GetReadyReason() != ReasonOutstandingHostFence {
-		t.Fatalf("with a host-wide fence on h2: %v", got)
-	}
-	onLost := proto.CloneOf(f.req)
-	onLost.Addresses = []string{lost}
-	f.refused(t, onLost, eristatus.ReasonHostNotAuthorized, "AuthorizeHost on a fenced host")
-	if users := usersOf(t, f.att); len(users) != 0 {
-		t.Fatalf("the refused AuthorizeHost made %v", users)
 	}
 
 	end := openIncident(rt)(t, "Volume", f.vol, nil)

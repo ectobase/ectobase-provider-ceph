@@ -5,18 +5,13 @@ package rbdruntime
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"fmt"
+	"io"
 	"net/netip"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/ceph/go-ceph/rados"
 
 	"google.golang.org/grpc/codes"
 
@@ -90,8 +85,8 @@ func TestFence(t *testing.T) {
 		}
 	}
 	expectNoAccess(t, att)
-	if !slices.Contains(blocklisted(t), ws[0].Addr) {
-		t.Fatalf("the fenced holder's watcher %s is not blocklisted (%v)", ws[0].Addr, blocklisted(t))
+	if ip, err := addrIP(ws[0].Addr); err != nil || ip != conn.Address || !blockedNow(t, ip) {
+		t.Fatalf("the fenced holder's watcher %s, of address %s, is not blocklisted (%v)", ws[0].Addr, conn.Address, blocklisted(t))
 	}
 	if left, _ := rt.cluster.watchers(ioctx.IOContext); len(left) != 0 {
 		t.Fatalf("the fenced holder still watches the image: %v", left)
@@ -176,75 +171,21 @@ func TestFenceBreaksTheFencedOwnersLock(t *testing.T) {
 	}
 }
 
-// TestFenceBlocklistsAWatcherWithoutASession: a client that lost its
-// monitor session (here: killed, its watch lingering) cannot be attributed
-// to a live holder, and Fence blocklists its watch too.
-func TestFenceBlocklistsAWatcherWithoutASession(t *testing.T) {
-	c := cephtest.Shared(t)
-	cfg := testConfig(t)
-	cfg.FenceSessionGrace = time.Second
-	rt := newRuntimeWith(t, cfg)
-	id := newReadyVolume(t, rt)
-	att, key := publishKey(t, rt, id, 1)
-	dir := t.TempDir()
-	keyring, conf := filepath.Join(dir, "keyring"), filepath.Join(dir, "ceph.conf")
-	if err := os.WriteFile(keyring, []byte(fmt.Sprintf("[client.%s]\n\tkey = %s\n", rbdconn.User(att, 1), secretOf(key))), 0o600); err != nil {
-		t.Fatal(err)
+// splitCredential takes a credential, <user>:<key>:<address>, apart.
+func splitCredential(t testing.TB, credential string) (user, key string, address netip.Addr) {
+	p := strings.SplitN(credential, ":", 3)
+	if len(p) == 3 {
+		address, _ = netip.ParseAddr(p[2])
 	}
-	body := fmt.Sprintf("[global]\nfsid = %s\nmon_host = %s\nkeyring = %s\n", c.FSID, c.MonHost, keyring)
-	if err := os.WriteFile(conf, []byte(body), 0o600); err != nil {
-		t.Fatal(err)
+	if !address.IsValid() {
+		t.Fatal("the credential is not <user>:<key>:<address>")
 	}
-	src := fmt.Sprintf(`json:{"driver":"raw","file":{"driver":"rbd","pool":%q,"namespace":%q,"image":%q,"user":%q,"conf":%q}}`,
-		c.Pool, id, ImageName, rbdconn.User(att, 1), conf)
-	qemuIO := exec.Command("qemu-io", "-c", "sleep 600000", src)
-	qemuIO.Env = []string{"PATH=" + os.Getenv("PATH")}
-	if err := qemuIO.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = qemuIO.Process.Kill(); _ = qemuIO.Wait() })
-	ioctx, err := rt.cluster.ioctx(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ioctx.Destroy()
-	waitWatchers(t, rt, ioctx.IOContext, 1)
-	_ = qemuIO.Process.Kill()
-	_ = qemuIO.Wait()
-	// Its session closes with the process; its watch lingers.
-	if ws, _ := rt.cluster.watchers(ioctx.IOContext); len(ws) != 1 {
-		t.Fatalf("the killed client's watch is gone already (%v)", ws)
-	}
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if ws, err := rt.cluster.watchers(ioctx.IOContext); err != nil || len(ws) != 0 {
-		t.Fatalf("watchers after the fence: %v, %v; want none", ws, err)
-	}
-}
-
-// waitWatchers waits until the image in ioctx's namespace has n watchers.
-func waitWatchers(t testing.TB, rt *Runtime, ioctx *rados.IOContext, n int) {
-	t.Helper()
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		ws, err := rt.cluster.watchers(ioctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(ws) == n {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the image has watchers %v, want %d", ws, n)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	return p[0], p[1], address
 }
 
 // secretOf is the key of a credential.
 func secretOf(credential string) string {
-	_, key, _ := strings.Cut(credential, ":")
+	_, key, _ := splitCredential(nil, credential)
 	return key
 }
 
@@ -262,53 +203,6 @@ func publishKey(t testing.TB, rt *Runtime, id string, epoch int64) (att, key str
 		t.Fatal(err)
 	}
 	return att, string(conn.Credential())
-}
-
-// TestFenceBlocklistsHostsButNotItsOwn: with FenceBlocklistsHosts, Fence
-// blocklists a fenced client's whole IP, except the provider's own: every
-// test client shares the provider's 127.0.0.1, so none is, and the
-// provider still works.
-func TestFenceBlocklistsHostsButNotItsOwn(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.FenceBlocklistsHosts = true
-	rt := newRuntimeWith(t, cfg)
-	id := newReadyVolume(t, rt)
-	_, conn := tenant(t, rt, id)
-	w := newWriter(t, conn, id)
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
-		t.Fatal(err)
-	}
-	w.expectCutOff(t, "Fence")
-	for _, a := range blocklisted(t) {
-		if strings.HasSuffix(a, ":0/0") {
-			t.Fatalf("Fence blocklisted the provider's own host: %s", a)
-		}
-	}
-	newReadyVolume(t, rt)
-}
-
-// TestHostEntry: a fenced client's host is blocklisted whole unless its IP
-// is protected: the provider host's or a Ceph daemon's (an OSD's, say, on
-// a host that runs both).
-func TestHostEntry(t *testing.T) {
-	protected := []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.50"), netip.MustParseAddr("fd00::50")}
-	for _, c := range []struct {
-		addr, want string
-		ok         bool
-	}{
-		{"10.0.0.7:0/1234", "10.0.0.7:0/0", true},
-		{"10.0.0.1:0/1234", "", false},
-		{"10.0.0.50:0/1234", "", false},
-		{"[fd00::50]:0/1234", "", false},
-		{"[fd00::7]:0/1234", "[fd00::7]:0/0", true},
-		{"garbage", "", false},
-		{bareAddr("v1:10.0.0.7:0/1"), "10.0.0.7:0/0", true},
-	} {
-		got, ok := hostEntry(c.addr, protected)
-		if got != c.want || ok != c.ok {
-			t.Errorf("hostEntry(%q) = %q, %v; want %q, %v", c.addr, got, ok, c.want, c.ok)
-		}
-	}
 }
 
 // TestUnfenceBringsNoHolderBack: Unfence lowers no watermark. The fenced
@@ -348,59 +242,66 @@ func TestUnfenceBringsNoHolderBack(t *testing.T) {
 	_ = img.Close()
 }
 
-// TestFenceSparesALiveHolderBetweenMonitors: a live holder hunting for a
-// monitor (a failover) has no monitor session for a moment, and Fence,
-// seeing only its watch, blocklisted it as it would a dead client. Fence
-// judges a session-less watcher again after FenceSessionGrace: the
-// unfenced holder of the next epoch, whose session the monitors hide from
-// the first reads (as during its hunt), keeps writing.
-func TestFenceSparesALiveHolderBetweenMonitors(t *testing.T) {
+// blocklistedRanges returns the ranges on the OSD blocklist, as Ceph
+// prints them (ip:0/bits).
+func blocklistedRanges(t testing.TB) []string {
+	t.Helper()
+	out, info, err := cephtest.Shared(t).Admin(t).MonCommand([]byte(`{"prefix":"osd blocklist ls","format":"json"}`))
+	if err != nil {
+		t.Fatalf("osd blocklist ls: %v (%s)", err, info)
+	}
+	// Ceph 20 prints two JSON arrays: the addresses, then the ranges.
+	dec := json.NewDecoder(bytes.NewReader(out))
+	var addrs []json.RawMessage
+	if err := dec.Decode(&addrs); err != nil {
+		t.Fatal(err)
+	}
+	var entries []struct {
+		Range string `json:"range"`
+	}
+	if err := dec.Decode(&entries); err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	var ranges []string
+	for _, e := range entries {
+		ranges = append(ranges, e.Range)
+	}
+	return ranges
+}
+
+// releaseLater releases, when the test ends, every fence obligation of
+// volume id, which removes the entries no other obligation needs.
+func releaseLater(t testing.TB, _ *Runtime, id string) {
+	t.Helper()
 	cfg := testConfig(t)
-	cfg.FenceSessionGrace = time.Second
-	rt := newRuntimeWith(t, cfg)
-	id := newReadyVolume(t, rt)
-	publishKey(t, rt, id, 1)
-	// The next epoch's holder is authorized once this one is fenced; core may
-	// repeat the Fence.
-	fence(t, rt, id, "Manual")
-	live, key := newAttachmentID(), ""
-	resp, err := publish(t, rt, publishReq(live, id, 2, active))
+	t.Cleanup(func() { releaseWhere(t, cfg, func(o FenceObligation) bool { return o.Volume == id }) })
+}
+
+// releaseWhere releases the fence obligations that match, as an operator
+// would after fencing their hosts physically.
+func releaseWhere(t testing.TB, cfg Config, match func(FenceObligation) bool) {
+	t.Helper()
+	a, err := NewAdmin(cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Error(err)
+		return
 	}
-	if c, err := rbdconn.Parse(resp.GetConnection()); err != nil {
-		t.Fatal(err)
-	} else {
-		key = string(c.Credential())
-	}
-	img, err := openAs(t, key, id)
+	defer a.Close()
+	obs, seq, err := a.FenceObligations(context.Background())
 	if err != nil {
-		t.Fatal(err)
+		t.Error(err)
+		return
 	}
-	t.Cleanup(func() { _ = img.Close() })
-	if _, err := img.WriteAt([]byte("target"), 0); err != nil {
-		t.Fatal(err)
-	}
-	// The target's session is hidden from the Fence's first read of them, and
-	// shown from the second on (after the grace).
-	reads := 0
-	entity := "client." + rbdconn.User(live, 1)
-	rt.cluster.monSessionsHook = func(_ string, ss []monSession) []monSession {
-		if reads++; reads > 1 {
-			return ss
+	var ids []string
+	for _, o := range obs {
+		if match(o) {
+			ids = append(ids, o.ID)
 		}
-		return slices.DeleteFunc(ss, func(s monSession) bool { return s.Entity == entity })
 	}
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
-		t.Fatal(err)
+	if len(ids) == 0 {
+		return
 	}
-	for i := range 20 {
-		if _, err := img.WriteAt([]byte("target"), 0); err != nil {
-			t.Fatalf("the unfenced target's write %d after the fence: %v", i, err)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if reads < 2 {
-		t.Fatalf("Fence read the sessions %d times; the test hides the target from the first", reads)
+	if _, err := a.ReleaseFence(context.Background(), FenceRelease{Obligations: ids, AsOf: seq, Evidence: EvidencePhysicallyFenced, Note: "test cleanup"}); err != nil {
+		t.Errorf("releasing %v: %v", ids, err)
 	}
 }
