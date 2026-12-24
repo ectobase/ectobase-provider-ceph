@@ -824,6 +824,10 @@ func TestAStatementIsAboutOneVolume(t *testing.T) {
 		t.Fatalf("the clients %v (%v), want one", clients, err)
 	}
 	fence(t, rt, first, "Manual")
+	// As after an incident: else the second one's user gets another name.
+	if err := cephtest.Shared(t).RemoveUser(rbdconn.User(att, 1)); err != nil {
+		t.Fatal(err)
+	}
 	hold(second)
 	fence(t, rt, second, "Manual")
 	owes := func(id string) []FenceObligation {
