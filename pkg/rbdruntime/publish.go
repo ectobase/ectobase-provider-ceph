@@ -190,10 +190,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			}
 		}
 		for _, g := range gone {
-			if a := rec.Attachments[g]; a != nil && !a.Released {
-				// One that a Fence kept is for the host, which was not heard yet.
-				a.Released, a.UsersLeft = true, a.Serial > 0 && !a.UserKept
-			}
+			rec.release(g)
 		}
 		if rec.setSubject(rc); !known && epochOver(before, req.GetEpoch()) {
 			// It was dropped (compact), or never published. Its tombstone would refuse

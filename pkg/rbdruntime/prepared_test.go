@@ -186,6 +186,7 @@ func TestAHalfPromotedTargetOfAnotherCell(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.expectCutOff(t, name)
+			expectUseless(t, c.credential, c.vol, name)
 			// Its host may never come back to say anything: the cell needs no word of it.
 			// The block stays all the same, until that host says that no client is left.
 			had := len(obligationsOf(t, c.rt, c.vol))
@@ -266,5 +267,58 @@ func TestTheEndOfAnUnknownDelegationCutsNobodyOff(t *testing.T) {
 	}
 	if err := c.promote(t, rt); err != nil {
 		t.Fatalf("its Promote again: %v", err)
+	}
+}
+
+// TestATargetThatCentralsFenceEnded: central's Fence ends a target whose cell is lost and
+// never releases it. Nothing of it is left for that: no user, no entry on the volume's
+// record once its epoch is over, and it stands in the way of no later move.
+func TestATargetThatCentralsFenceEnded(t *testing.T) {
+	c := newCrossing(t)
+	c.letGo(t)
+	listed := blocklistOf(t)
+	end := &volumeruntimev1alpha1.FenceRequest{VolumeId: c.vol, UpToEpoch: c.to.GetBaseEpoch(), Reason: "HostLost", EndsDelegation: endedOf(c.from)}
+	if _, err := c.rt.Fence(t.Context(), end); err != nil {
+		t.Fatal(err)
+	}
+	c.rt.reapAll(t.Context())
+	if left := usersOf(t, c.tgt.GetAttachmentId()); len(left) > 0 {
+		t.Errorf("the target still has the users %v", left)
+	}
+	if now := blocklistOf(t); !slices.Equal(now, listed) { // it could not write
+		t.Errorf("the blocklist is %v, was %v", now, listed)
+	}
+
+	next := newDelegation("cell-" + randHex(4))
+	next.BaseEpoch, next.UpToEpoch = 2001, 3000
+	move := newDelegation("cell-" + randHex(4))
+	move.BaseEpoch, move.UpToEpoch, move.HandoverFromAssignmentUid = 3001, 4000, next.GetAssignmentUid()
+	if _, err := c.rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: c.vol, Delegation: next}); err != nil {
+		t.Fatal(err)
+	}
+	src := cellHolder(t, c.rt, c.vol, next, 2002, testHostAddr)
+	if _, err := c.rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: c.vol, Delegation: move}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = c.rt.Fence(context.Background(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: c.vol, Reason: "Manual"}, move))
+		_, _ = c.rt.Unpublish(context.Background(), baseRelease(c.vol, move))
+	})
+	pub := cellPublish(c.vol, move, 3002)
+	pub.Mode = target
+	if _, err := c.rt.Publish(t.Context(), pub); err != nil {
+		t.Fatalf("Publish of the next move's target: %v", err)
+	}
+	later := &crossing{rt: c.rt, vol: c.vol, from: next, to: move, src: src, tgt: cellBind(pub, testHostAddr)}
+	authorize(t, c.rt, later.tgt)
+	later.letGo(t)
+	if err := later.promote(t, c.rt); err != nil {
+		t.Fatalf("Promote of the next move: %v", err)
+	}
+	if _, err := c.rt.Unpublish(t.Context(), baseRelease(c.vol, next)); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := recordOf(t, c.rt, c.vol); rec.Attachments[c.tgt.GetAttachmentId()] != nil {
+		t.Errorf("the volume's record still has the target: %+v", rec.Attachments[c.tgt.GetAttachmentId()])
 	}
 }

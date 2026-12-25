@@ -281,6 +281,14 @@ func (r *record) raisedUnder(st *subject.SubjectState) []string {
 	})
 }
 
+// release marks attachment att, which the volume's subject released: what is left to do for
+// it is tidy's. The user of one that a Fence kept is for the host, which was not heard yet.
+func (r *record) release(att string) {
+	if a := r.Attachments[att]; a != nil && !a.Released {
+		a.Released, a.UsersLeft = true, a.Serial > 0 && !a.UserKept
+	}
+}
+
 // subject returns volume id's epochs, holders and delegation, which judge every
 // request before it has an effect.
 func (r *record) subject(id string) (*subject.Record, error) {

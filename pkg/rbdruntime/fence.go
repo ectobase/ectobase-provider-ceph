@@ -68,6 +68,11 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 			return err
 		}
 		rec.setSubject(rc)
+		// The targets that ended with a prepared delegation are released there. Their cell
+		// may be lost, and never ask for it.
+		for _, att := range rec.Tracker.ReleasedIDs {
+			rec.release(att)
+		}
 		if err := l.save(rec); err != nil {
 			return err
 		}
