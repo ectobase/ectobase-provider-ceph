@@ -12,6 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 )
 
@@ -83,6 +86,31 @@ func (r *Runtime) grantUnderFenceIntegrity(ctx context.Context, a access) error 
 	if err := r.checkAdmission(a.verb, a.volume); err != nil {
 		a.undo()
 		return err
+	}
+	return nil
+}
+
+// errUserEnded: whoever cut the attachment off did not finish, and its present user
+// gets no rights any more.
+var errUserEnded = status.Error(codes.Unavailable, "a Fence of this attachment began and did not finish: its user gets no access any more; repeat the Fence")
+
+// checkNotEnded is asked before a user that exists gets other caps, once
+// attachment.RaisePending is on record: a user that an obligation names never gets
+// rights again (errUserEnded). N of blockend.go is right only as long as that holds.
+//
+// Either this call or one that cuts off may have lost the volume's lock and go on. Two writes
+// carry it, which Ceph refuses to a call that another one had the lock after (locked.operate):
+// this one puts RaisePending on record only with the lock, and the other looks whether it
+// still has the lock before it ends the user (cut). So whoever cuts off read RaisePending, and
+// deletes the user, or its obligation was there before RaisePending was, and is found here.
+// That this call writes first and looks afterwards is a second safeguard.
+func (r *Runtime) checkNotEnded(id, att string, a *attachment) error {
+	o, err := r.readFenceRecord()
+	if err != nil {
+		return err
+	}
+	if o.names(r.cfg.Pool, id, att, a.Serial) {
+		return errUserEnded
 	}
 	return nil
 }

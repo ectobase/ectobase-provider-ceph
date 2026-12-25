@@ -891,7 +891,8 @@ No Unfence, Unpublish, DeleteVolume, restart of the provider or passing of time 
 
 **How an entry ends by itself.** An OSD takes a client's ticket only while it has the secret that sealed it. The monitors
 make a new secret about every ticket lifetime, and number them. The provider
-1. notes the highest number once the client's user can write no more;
+1. notes the highest number once the client's user can write no more. That user never gets the right back: if a Fence died
+   half way and its host is authorized again, the host gets another user, at another address;
 2. waits until the lowest number is two higher: no old ticket is sealed with one of these;
 3. makes a user for this one pass, logs in, and asks every OSD of the map for its connections. An OSD that takes this new
    ticket has none of the old secrets left;

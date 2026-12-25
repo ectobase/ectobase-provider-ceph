@@ -361,6 +361,11 @@ func (l *locked) save(rec *record) error {
 	return nil
 }
 
+// held fails as save does if another call had the lock since, and changes nothing.
+func (l *locked) held() error {
+	return l.operate("checking the volume's lock", func(op *rados.WriteOp) { op.Create(rados.CreateIdempotent) })
+}
+
 // drop deletes the record, under the same condition as save; the lock goes
 // with it.
 func (l *locked) drop() error {
@@ -372,7 +377,9 @@ func (l *locked) drop() error {
 	return nil
 }
 
-// operate runs one write on the record object, asserting its version.
+// operate runs one write on the record object, asserting its version. Ceph checks and
+// writes in one step, and taking the lock is a write too: a call that lost the lock to
+// another one changes nothing.
 func (l *locked) operate(what string, add func(*rados.WriteOp)) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()

@@ -121,6 +121,9 @@ func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, at
 	if len(atts) == 0 {
 		return nil
 	}
+	if err := faults.Hit("rbdruntime.cut.read"); err != nil {
+		return err
+	}
 	// The host has to name its clients still, or to say that none is left.
 	ss, err := r.cluster.sessions()
 	if err != nil {
@@ -138,6 +141,11 @@ func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, at
 		return err
 	}
 	if err := faults.Hit("rbdruntime.cut.blocked"); err != nil {
+		return err
+	}
+	// A call that had the lock since may have found no obligation, and give the user
+	// more caps yet. Its RaisePending is not in rec (checkNotEnded).
+	if err := l.held(); err != nil {
 		return err
 	}
 	for _, att := range atts {

@@ -730,3 +730,33 @@ func TestAnAnswerThatLacksSomethingIsNone(t *testing.T) {
 		}
 	}
 }
+
+// TestRightsThatCannotBeRead: they count as the right to write. Only caps that are
+// ExcludedCaps, or that are on another volume, show that a user cannot.
+func TestRightsThatCannotBeRead(t *testing.T) {
+	_, full := rbdconn.Caps("p", "v", ImageName, "1", rbdconn.Scope{}, false)
+	_, other := rbdconn.Caps("p", "w", ImageName, "1", rbdconn.Scope{}, false)
+	_, excluded := rbdconn.ExcludedCaps("p", "v", "1", rbdconn.Scope{})
+	for caps, want := range map[string]bool{full: true, other: false, excluded: false, "allow *": true, "allow rwx pool=p": true} {
+		if got := (&ticketState{users: map[string]string{"client.u": caps}}).mayWrite("client.u", "p", "v"); got != want {
+			t.Errorf("%q: %v, want %v", caps, got, want)
+		}
+	}
+	for name, caps := range map[string]string{
+		"none":         `[]`,
+		"another name": `[{"service":"osd","access_spec":"allow rwx"}]`,
+		"another form": `[{"service_name":"osd","spec":"allow rwx"}]`,
+	} {
+		st, err := parseTicketState([]byte(`{"data":{"secrets":[{"entity":{"type_str":"client","id":"u"},"auth":{"caps":` + caps + `}}],
+			"rotating_secrets":[{"entity":{"type_str":"osd"},"secrets":{"keys":[{"id":4},{"id":5},{"id":6}]}}]}}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.mayWrite("client.u", "p", "v") {
+			t.Errorf("caps in the answer: %s: the user counts as one that cannot write", name)
+		}
+		if st.mayWrite("client.gone", "p", "v") {
+			t.Error("a user that does not exist can write")
+		}
+	}
+}

@@ -254,6 +254,9 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 // itself is released, by a statement that names its client, or fenced
 // (raisedBeside), or cut off with the prepared delegation it is of (raisedUnder).
 //
+// A target that a Fence began to cut off gets no caps: that is Unavailable
+// (errUserEnded), until the Fence is repeated. Core then asks again, and changes nothing.
+//
 // As the previous writer of a later target it does not count (rc.PreviousWriter):
 // its host makes the device writable only after a Promote that was OK, and that
 // is on record before the answer.
@@ -339,12 +342,19 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			}
 			return r.cluster.setCaps(a.entity(att), id, imageID, a.Binding.scope(), readOnly)
 		}
-		pending := a.RaisePending
-		if upgrade && (!a.UpgradeBegun || !pending) {
+		begun, pending := a.UpgradeBegun, a.RaisePending
+		if upgrade {
 			rec.Tracker = before
-			a.UpgradeBegun, a.RaisePending = true, true
-			if err := l.save(rec); err != nil {
-				return err
+			if !begun || !pending {
+				a.UpgradeBegun, a.RaisePending = true, true
+				if err := l.save(rec); err != nil {
+					return err
+				}
+			}
+			if err := r.checkNotEnded(id, att, a); err != nil {
+				// This call gave nothing.
+				a.UpgradeBegun, a.RaisePending = begun, pending
+				return errors.Join(err, l.save(rec))
 			}
 			rec.Tracker = promoted
 		}

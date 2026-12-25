@@ -206,6 +206,19 @@ type releaseRecord struct {
 
 func attachmentHolder(att string) string { return "attachment/" + att }
 
+// names reports whether an obligation is for the user serial of attachment att, or for
+// a later one of it.
+func (o *obligations) names(pool, volume, att string, serial int64) bool {
+	for _, e := range o.Entries {
+		for _, ref := range e.Refs {
+			if ref.Pool == pool && ref.Volume == volume && ref.Holder == attachmentHolder(att) && ref.Serial >= serial {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // newRecordID returns an id: seq, then random bytes.
 func newRecordID(prefix string, seq uint64) string {
 	b := make([]byte, 4)

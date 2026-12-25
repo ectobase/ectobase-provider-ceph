@@ -324,16 +324,18 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 		}
 		if exists {
 			key, err := r.reissue(ctx, l, rec, id, att, imageID, networks)
-			if err != nil {
+			if err != nil && !errors.Is(err, errUserEnded) {
 				return nil, err
 			}
-			if o, err := r.readFenceRecord(); err == nil && o.blocks(b.Address) {
-				r.log.Error("the address of an attachment in use is blocked, but nobody cut it off: an attachment of another volume had the same one, or its Fence died. Its disk gets I/O errors until its Machine starts anew: the next credential has another address", "volume", id, "attachment", att, "host", b.HostName, "address", b.Address)
+			if err == nil {
+				if o, err := r.readFenceRecord(); err == nil && o.blocks(b.Address) {
+					r.log.Error("the address of an attachment in use is blocked, but nobody cut it off: an attachment of another volume had the same one, or its Fence died. Its disk gets I/O errors until its Machine starts anew: the next credential has another address", "volume", id, "attachment", att, "host", b.HostName, "address", b.Address)
+				}
+				return credential(key), r.noteClients(l, rec, att)
 			}
-			return credential(key), r.noteClients(l, rec, att)
 		}
-		// Its user is gone, though the provider recorded no revocation: a Fence
-		// cut short, or somebody else deleted it. The attachment stays on this
+		// Its user is gone, or gets no rights any more, though the provider recorded no
+		// revocation: a Fence cut short, or somebody else deleted it. The attachment stays on this
 		// host, which gets another user for it; its clients so far stay on
 		// record, and its host answers for them all.
 		ss, err := r.cluster.sessions()
@@ -343,7 +345,7 @@ func (r *Runtime) authorize(ctx context.Context, l *locked, rec *record, rc *sub
 		if err := noteSessions(l, rec, att, ss); err != nil {
 			return nil, err
 		}
-		r.log.Warn("the user of an authorized host is gone; it gets another", "volume", id, "attachment", att, "user", rbdconn.User(att, a.Serial))
+		r.log.Warn("the user of an authorized host is gone, or a Fence that did not finish ended it; the host gets another", "volume", id, "attachment", att, "user", rbdconn.User(att, a.Serial))
 		b.State = bindingRevoked
 		if err := save("vanished"); err != nil {
 			return nil, err
@@ -444,7 +446,8 @@ func (r *Runtime) notReady(err error) error {
 
 // reissue returns the key of attachment att's issued user, its caps scoped
 // to networks: the host's addresses may have changed since. It never makes
-// a user: one deleted meanwhile fails it, and the next call sees it gone. Nor may
+// a user: one deleted meanwhile fails it, and the next call sees it gone. One that a
+// Fence ended gets no caps any more (errUserEnded). Nor may
 // it ever give a target before its Promote more than a reader's caps: the target
 // would be released without its host's word all the same (neverRaised).
 func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, imageID string, networks []string) (string, error) {
@@ -477,6 +480,9 @@ func (r *Runtime) reissue(ctx context.Context, l *locked, rec *record, id, att, 
 	pending := a.RaisePending
 	a.RaisePending = true
 	if err := l.save(rec); err != nil {
+		return "", err
+	}
+	if err := r.checkNotEnded(id, att, a); err != nil {
 		return "", err
 	}
 	if err := r.grantUnderFenceIntegrity(ctx, access{verb: "AuthorizeHost", volume: id,

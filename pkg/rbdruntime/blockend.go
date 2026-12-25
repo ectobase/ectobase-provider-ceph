@@ -36,7 +36,8 @@ import (
 // highest one. The steps, for all obligations of the pool at once:
 //
 //  1. The Fence, or whoever cuts a client off: it blocks the address, and ends the
-//     right to write of the user (cut).
+//     right to write of the user (cut). A user that an obligation names never gets it
+//     back, also if the Fence died half way (checkNotEnded).
 //  2. N is noted, the highest number of the secrets, from the same answer of the
 //     monitors that shows the user's end. No ticket with the old rights has a
 //     higher number.
@@ -174,10 +175,10 @@ func (f *fenceRef) ends(e *fenceEntry, st *ticketState, err error) string {
 }
 
 // mayWrite reports whether entity is a user of volume ns that has more than
-// rbdconn.ExcludedCaps.
+// rbdconn.ExcludedCaps. Caps that name no volume, or that the answer lacks, count too.
 func (s *ticketState) mayWrite(entity, pool, ns string) bool {
 	osd, ok := s.users[entity]
-	return ok && rbdconn.CapsOn(osd, pool, ns) && !rbdconn.CapsExcluded(osd)
+	return ok && !rbdconn.CapsExcluded(osd) && (rbdconn.CapsOn(osd, pool, ns) || !strings.Contains(osd, " namespace="))
 }
 
 // dueBlock is an obligation that may end by itself, and the users that it is for.
@@ -698,11 +699,20 @@ func (a radosAsker) discards(osd int) (bool, error) {
 }
 
 func (a radosAsker) connections(osd int) (map[string]bool, error) {
-	out, err := a.tell(osd, map[string]any{"prefix": "messenger dump", "msgr": "client", "format": "json"})
-	if err != nil {
-		return nil, err
+	seen := map[string]bool{}
+	// The messenger for the other OSDs takes a client too.
+	for _, m := range []string{"client", "cluster"} {
+		out, err := a.tell(osd, map[string]any{"prefix": "messenger dump", "msgr": m, "format": "json"})
+		if err != nil {
+			return nil, err
+		}
+		of, err := parseConnections(out)
+		if err != nil {
+			return nil, fmt.Errorf("messenger %s: %w", m, err)
+		}
+		maps.Copy(seen, of)
 	}
-	return parseConnections(out)
+	return seen, nil
 }
 
 // messengerDump is what an OSD says of its connections. One whose ticket was checked
