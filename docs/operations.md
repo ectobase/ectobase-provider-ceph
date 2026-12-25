@@ -870,7 +870,7 @@ grant, so only while there is one:
 |---|---|
 | A live migration whose source was fenced because it let go too late (`--handover-deadline`) | counts: the source's grant waits for its host |
 | A lost host, a Machine that central runs | **reaches nobody** once the Machine is recovered. Its old grant is gone by then, whatever the host says when it is back. The entry and the user stay until an operator releases the entry; the user goes with the volume too |
-| A lost host, a Machine that is delegated to its cell | counts if the same host comes back and was not deleted: the cell keeps the old grant for it |
+| A lost host, a Machine that is delegated to its cell | should count if the same host comes back and was not deleted, as the cell keeps the old grant for it. Not tested yet |
 
 So the list grows by one entry for each disk whose attachment did not end cleanly: a
 crashed or lost host leaves one for each disk that was attached there. A
