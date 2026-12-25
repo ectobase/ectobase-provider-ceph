@@ -105,6 +105,11 @@ upgrade a Job per pool, `<release>-register-<volumePools[].name>`, runs
 the identity of the one there. It may write these VolumePools only and
 never deletes one: the VolumePool is no resource of the release, so its UID,
 which is the installation, stays through upgrades and an uninstall.
+Whoever installs or upgrades the chart must be allowed to `get` what it looks for, or
+helm ends with `forbidden`: the Namespace `kube-system`; for each pool the Secret
+`<release>-volumeprovider-<name>-cells` in `ectobase-providers`, or with
+`certManager.enabled` the Issuer `ectobase-provider-ca` there; and for each of
+`volumeplugin.hosts` the Secret `ectobase-volumeplugin-<host>` in the release's namespace.
 
 **Without it**, as an operator: create the ServiceAccount in
 `ectobase-providers` (its token goes into the provider's `--kubeconfig`),
