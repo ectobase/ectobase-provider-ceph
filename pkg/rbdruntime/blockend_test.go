@@ -20,8 +20,8 @@ import (
 
 // The tests of a block's own end (blockend.go) name the steps as it does. The record,
 // the users and the blocklist are the test cluster's. The secrets turn over, and the
-// OSDs answer, as the test says. That an old client writes nothing after the end of its
-// block is the VM tests' (nix/vmtest/tickets.py).
+// OSDs answer, as the test says. No test here shows that a real client writes nothing
+// after the end of its block: that takes a VM, whose kernel has the volume mapped.
 
 // scriptedCeph is ticketCeph as a test wants it.
 type scriptedCeph struct {
@@ -727,6 +727,18 @@ func TestAnAnswerThatLacksSomethingIsNone(t *testing.T) {
 	for _, s := range []string{`{}`, `{"data":{"secrets":[],"rotating_secrets":[]}}`, `[]`} {
 		if _, err := parseTicketState([]byte(s)); err == nil {
 			t.Errorf("auth dump-keys %s counts", s)
+		}
+	}
+	// The monitors keep three secrets, one after the other.
+	for ids, want := range map[string]bool{"4 5 6": true, "6 4 5": true, "": false, "6": false, "5 6": false, "4 6": false, "4 5 7": false, "4 5 5": false, "4 5 6 7": false} {
+		var keys []string
+		for _, id := range strings.Fields(ids) {
+			keys = append(keys, `{"id":`+id+`}`)
+		}
+		st, err := parseTicketState([]byte(`{"data":{"secrets":[{"entity":{"type_str":"client","id":"u"},"auth":{"caps":[]}}],
+			"rotating_secrets":[{"entity":{"type_str":"osd"},"secrets":{"keys":[` + strings.Join(keys, ",") + `]}}]}}`))
+		if (err == nil) != want || want && (st.lowest != 4 || st.highest != 6) {
+			t.Errorf("the secrets %q: %+v, %v; want them to count: %v", ids, st, err, want)
 		}
 	}
 }

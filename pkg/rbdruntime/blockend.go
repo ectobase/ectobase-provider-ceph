@@ -96,6 +96,10 @@ var HeldReasons = []string{HeldByOSD, HeldByConnection, HeldByOption, HeldByCeph
 // secretTurns is how far the lowest number has to be above N.
 const secretTurns = 2
 
+// secretsKept is how many secrets the monitors keep for the OSDs' tickets (Ceph's
+// KEY_ROTATE_NUM).
+const secretsKept = 3
+
 // ticketState is what the monitors say in one answer.
 type ticketState struct {
 	// lowest and highest are the numbers of the secrets that seal the tickets for
@@ -595,10 +599,16 @@ func parseTicketState(out []byte) (*ticketState, error) {
 			}
 		}
 	}
-	if len(ids) == 0 || len(st.users) == 0 {
-		return nil, errors.New("auth dump-keys names no user, or no secret for the OSDs")
+	if len(st.users) == 0 {
+		return nil, errors.New("auth dump-keys names no user")
 	}
-	st.lowest, st.highest = slices.Min(ids), slices.Max(ids)
+	// The monitors keep three, one after the other. With any others the answer is not
+	// whole, or means something else than thought here: the lowest may be missing.
+	slices.Sort(ids)
+	if len(ids) != secretsKept || ids[1] != ids[0]+1 || ids[2] != ids[1]+1 {
+		return nil, fmt.Errorf("auth dump-keys names the secrets %d for the OSDs, and not %d numbers in a row: no block ends on that", ids, secretsKept)
+	}
+	st.lowest, st.highest = ids[0], ids[2]
 	return st, nil
 }
 

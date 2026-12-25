@@ -913,7 +913,7 @@ the client (`blocks cannot end by themselves`).
 | `osd` | an OSD does not answer, or refuses the new ticket as it reaches no monitor. Also one that is marked down: its process may live on | the OSD comes back, or `ceph osd purge` once it is gone for good |
 | `connection` | an OSD has a connection of the client | its host lets go of the disk, restarts or goes down. An OSD closes the connection of a host that is gone after `ms_connection_idle_timeout` (15 minutes) |
 | `option` | `osd_discard_disconnected_ops` is off at an OSD, so it may still do what a client asked for that is gone | turn it on (Ceph's default) |
-| `ceph` | Ceph is older than 20.2.4, or the pass failed | an upgrade; else the log says why. Until then only the host's word or an operator ends an entry |
+| `ceph` | Ceph is older than 20.2.4, the monitors do not name three secrets in a row, or the pass failed | an upgrade; else the log says why. Until then only the host's word or an operator ends an entry |
 | `user` | the client's user can still write: its Fence has not ended yet | core repeats the Fence |
 | `operator` | a range, an entry that a re-established record adopted, or an obligation of a provider before this rule | *Releasing a fence* |
 
