@@ -705,12 +705,12 @@ func TestWhatAnObligationWaitsFor(t *testing.T) {
 		ref fenceRef
 		err error
 	}{
-		"only by fence release":                                            {ref: fenceRef{Holder: att}},
-		"only by fence release: Ceph is older than 20.2.4":                 {ref: fenceRef{Holder: att, Serial: 1}, err: errNoTicketState},
-		"unknown: no answer to auth dump-keys":                             {ref: fenceRef{Holder: att, Serial: 1}, err: errors.New("timed out")},
-		"by itself: waits for a pass (none with --end-fence-blocks=false)": {ref: fenceRef{Holder: att, Serial: 1, Secret: 40}},
-		"by itself: secrets from 17, needs 19":                             {ref: fenceRef{Holder: att, Serial: 1, Secret: 17}},
-		"by itself: due (the provider's log says what holds it)":           {ref: fenceRef{Holder: att, Serial: 1, Secret: 15}},
+		"only by fence release":                                                                       {ref: fenceRef{Holder: att}},
+		"only by fence release: Ceph is older than 20.2.4":                                            {ref: fenceRef{Holder: att, Serial: 1}, err: errNoTicketState},
+		"unknown: no clear answer to auth dump-keys":                                                  {ref: fenceRef{Holder: att, Serial: 1}, err: errors.New("timed out")},
+		"by itself: waits for a pass (none with --end-fence-blocks=false)":                            {ref: fenceRef{Holder: att, Serial: 1, Secret: 40}},
+		"by itself: secrets from 17, needs 19 (never with --end-fence-blocks=false)":                  {ref: fenceRef{Holder: att, Serial: 1, Secret: 17}},
+		"by itself: due, the provider's log says what holds it (never with --end-fence-blocks=false)": {ref: fenceRef{Holder: att, Serial: 1, Secret: 15}},
 	} {
 		if got := tc.ref.ends(&tc.e, st, tc.err); got != want {
 			t.Errorf("%+v, %v: %q, want %q", tc.ref, tc.err, got, want)

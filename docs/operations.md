@@ -1401,7 +1401,8 @@ ectobase-ceph-volumeprovider fence reestablish-record --ceph-keyring=... --ceph-
 the cluster: id, pool, volume, the UID of the cell it counts for, holder, reason, `up_to`, since, its entry,
 the entry's expiry as Ceph lists it, whether it is installed, the other
 obligations on the same entry, its open incidents, and what it waits for to end (`ENDS`):
-`by itself: secrets from 17, needs 19`, for example, or `only by fence release`. `fence release`
+`by itself: secrets from 17, needs 19`, for example, or `only by fence release`. It cannot see the provider's switch:
+with `--end-fence-blocks=false` none ends by itself, whatever stands there. `fence release`
 names obligations by id, and the seq it listed them at. **It is
 conditional**: it is refused when a named id is not standing, and when an
 entry of a named obligation gained an obligation after `--as-of` that it

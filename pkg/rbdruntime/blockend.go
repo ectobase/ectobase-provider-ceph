@@ -169,13 +169,13 @@ func (f *fenceRef) ends(e *fenceEntry, st *ticketState, err error) string {
 	case errors.Is(err, errNoTicketState):
 		return "only by fence release: Ceph is older than 20.2.4"
 	case err != nil:
-		return "unknown: no answer to auth dump-keys"
+		return "unknown: no clear answer to auth dump-keys"
 	case f.Secret == 0 || st.highest < f.Secret:
 		return "by itself: waits for a pass (none with --end-fence-blocks=false)"
 	case st.lowest < f.Secret+secretTurns:
-		return fmt.Sprintf("by itself: secrets from %d, needs %d", st.lowest, f.Secret+secretTurns)
+		return fmt.Sprintf("by itself: secrets from %d, needs %d (never with --end-fence-blocks=false)", st.lowest, f.Secret+secretTurns)
 	}
-	return "by itself: due (the provider's log says what holds it)"
+	return "by itself: due, the provider's log says what holds it (never with --end-fence-blocks=false)"
 }
 
 // mayWrite reports whether entity is a user of volume ns that has more than
