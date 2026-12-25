@@ -265,6 +265,59 @@ func TestAnEndedBlockLetsItsAttachmentGo(t *testing.T) {
 	}
 }
 
+// TestTheBlockOfAHalfPromotedTargetEnds: a target of another cell could write when its
+// delegation ended, and neither its host nor its cell ever says a word. Its user went with
+// the cut, as its Promote may still be under way. Its block ends like any other, and then
+// the volume's record forgets the target.
+func TestTheBlockOfAHalfPromotedTargetEnds(t *testing.T) {
+	for name, end := range map[string]func(*crossing) error{
+		"central's Fence": func(c *crossing) error {
+			_, err := c.rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: c.vol, UpToEpoch: c.to.GetBaseEpoch(), Reason: "HostLost", EndsDelegation: endedOf(c.from)})
+			return err
+		},
+		"the release of its base grant": func(c *crossing) error {
+			_, err := c.rt.Unpublish(t.Context(), baseRelease(c.vol, c.to))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCrossing(t)
+			ceph := script(c.rt)
+			target := c.tgt.GetAttachmentId()
+			c.letGo(t)
+			w := c.halfPromote(t)
+			if err := end(c); err != nil {
+				t.Fatal(err)
+			}
+			w.expectCutOff(t, name)
+			obs := obligationsOf(t, c.rt, c.vol)
+			if len(obs) == 0 {
+				t.Fatal("no obligation for the target's client")
+			}
+			endBlocks(t, c.rt)
+			for _, o := range obs {
+				expectBlocked(t, c.rt, o.Entry, true, "the secrets did not turn over")
+			}
+			if us := usersOf(t, target); len(us) != 0 {
+				t.Fatalf("a late Promote may still give the users %v write access", us)
+			}
+			ceph.turn(4)
+			endBlocks(t, c.rt)
+			for _, o := range obs {
+				expectBlocked(t, c.rt, o.Entry, false, "the secrets turned over")
+			}
+			if _, err := c.rt.Unpublish(t.Context(), baseRelease(c.vol, c.from)); err != nil {
+				t.Fatal(err)
+			}
+			// Its epoch is over with the next writer, and the call after that drops it.
+			unpublishOK(t, c.rt, nextEpoch(t, c.rt, c.vol, 2001), c.vol)
+			if left := attachmentsOf(t, c.rt, c.vol); slices.Contains(left, target) {
+				t.Fatalf("on record are %v, with the target whose block is gone", left)
+			}
+		})
+	}
+}
+
 // TestWhatHoldsABlock: each cause keeps the entry and has a reason of its own. Once it
 // is over, the next pass ends the block.
 func TestWhatHoldsABlock(t *testing.T) {
