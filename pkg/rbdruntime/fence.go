@@ -59,7 +59,11 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if ok, err := rc.Fence(req); err != nil || !ok {
 			return err
 		}
-		fenced = slices.Sorted(maps.Keys(holdersUpTo(rc.State(), upTo)))
+		ends := holdersUpTo(rc.State(), upTo)
+		for _, att := range rec.raisedUnder(rc.State()) {
+			ends[att] = true
+		}
+		fenced = slices.Sorted(maps.Keys(ends))
 		if err := r.cut(ctx, l, rec, id, fenced, req.GetReason(), upTo, true); err != nil {
 			return err
 		}

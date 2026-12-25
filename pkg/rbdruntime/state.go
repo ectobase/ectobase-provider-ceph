@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
@@ -238,6 +240,44 @@ func (a *attachment) readOnlyCaps() bool {
 // target a reader's caps too (reissue).
 func (a *attachment) neverRaised() bool {
 	return a != nil && a.Mode == subject.MigrationTarget && !a.Promoted && !a.UpgradeBegun
+}
+
+// halfPromoted are the migration targets that a Promote began to give write access,
+// and did not finish with. Their clients may write, but the volume's subject takes them
+// for targets that never could: no epoch of it keeps anybody else from writing beside
+// one. Those that are released or cut off do not count.
+func (r *record) halfPromoted() []string {
+	var atts []string
+	for att, a := range r.Attachments {
+		if a.Mode == subject.MigrationTarget && a.UpgradeBegun && !a.Promoted && !a.Released && !a.Cut {
+			atts = append(atts, att)
+		}
+	}
+	slices.Sort(atts)
+	return atts
+}
+
+// raisedBeside refuses with RELEASE_REQUIRED that attachment att gets write access
+// while another one is half promoted.
+func (r *record) raisedBeside(att string) error {
+	for _, o := range r.halfPromoted() {
+		if o != att {
+			return eristatus.ReleaseRequired("migration target %s at epoch %d may write since a Promote that did not finish, and is neither released nor fenced", o, r.Attachments[o].Epoch)
+		}
+	}
+	return nil
+}
+
+// raisedUnder are the half promoted targets of the prepared delegation in st, once it
+// has ended: the call that ends it cuts them off. Nobody else would, as their epochs
+// lie above a Fence that ends it by its base epoch.
+func (r *record) raisedUnder(st *subject.SubjectState) []string {
+	if st == nil || st.Prepared == nil || !st.Prepared.Ended {
+		return nil
+	}
+	return slices.DeleteFunc(r.halfPromoted(), func(att string) bool {
+		return !strings.HasPrefix(att, st.Prepared.BaseAttachmentID+".")
+	})
 }
 
 // subject returns volume id's epochs, holders and delegation, which judge every

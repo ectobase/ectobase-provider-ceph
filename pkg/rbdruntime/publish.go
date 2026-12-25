@@ -119,7 +119,8 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 // comes next: the users are deleted after that.
 //
 // Of a base grant (ends_delegation) it ends the delegation, once every holder up
-// to its end is released or fenced.
+// to its end is released or fenced. One that was only prepared ends at once, and a
+// target of it that a Promote began to give write access is cut off.
 func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -182,6 +183,11 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			}
 		} else if err := r.late(ctx, rec, id, att, req.GetStatements()); err != nil {
 			return err
+		}
+		if req.GetEndsDelegation() != nil {
+			if err := r.cut(ctx, l, rec, id, rec.raisedUnder(rc.State()), reasonDelegationEnded, 0, true); err != nil {
+				return err
+			}
 		}
 		for _, g := range gone {
 			if a := rec.Attachments[g]; a != nil && !a.Released {
@@ -248,7 +254,8 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 // saved before the caps are given, keeps that on record for good: the target
 // counts as a writer. Only it could write then. The caps are given only once no
 // earlier holder is left, and nobody else gets write access before the target
-// itself is released, by a statement that names its client, or fenced.
+// itself is released, by a statement that names its client, or fenced
+// (raisedBeside), or cut off with the prepared delegation it is of (raisedUnder).
 //
 // As the previous writer of a later target it does not count (rc.PreviousWriter):
 // its host makes the device writable only after a Promote that was OK, and that
@@ -317,6 +324,9 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 				return err
 			}
 			return held
+		}
+		if err := rec.raisedBeside(att); err != nil {
+			return err
 		}
 		if r.beforeGrant != nil {
 			if err := r.beforeGrant(); err != nil {

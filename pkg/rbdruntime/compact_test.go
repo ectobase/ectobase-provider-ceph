@@ -237,10 +237,6 @@ func TestLateCallsOfADroppedAttachment(t *testing.T) {
 		att, epoch := pub.GetAttachmentId(), pub.GetEpoch()
 		promote := promoteReq(att, id, epoch)
 		promote.Delegation = ref
-		promoteReason := reason
-		if ref != nil {
-			promoteReason = eristatus.ReasonModeConflict // A cell migrates nothing live.
-		}
 		out := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: id, Epoch: epoch, Delegation: ref}
 		word := proto.CloneOf(out)
 		word.Statements = said
@@ -249,7 +245,7 @@ func TestLateCallsOfADroppedAttachment(t *testing.T) {
 			{"Publish", func() (proto.Message, error) { return rt.Publish(t.Context(), pub) }, reason, codes.FailedPrecondition, nil},
 			{"AuthorizeHost", func() (proto.Message, error) { return rt.AuthorizeHost(t.Context(), bound) }, authorizeReason, authorizeCode, nil},
 			{"AuthorizeHost of a newer binding", func() (proto.Message, error) { return rt.AuthorizeHost(t.Context(), rebound(bound)) }, authorizeReason, authorizeCode, nil},
-			{"Promote", func() (proto.Message, error) { return rt.Promote(t.Context(), promote) }, promoteReason, codes.FailedPrecondition, nil},
+			{"Promote", func() (proto.Message, error) { return rt.Promote(t.Context(), promote) }, reason, codes.FailedPrecondition, nil},
 			{"Unpublish", func() (proto.Message, error) { return rt.Unpublish(t.Context(), out) }, "", codes.OK, gone},
 			{"Unpublish with the host's word", func() (proto.Message, error) { return rt.Unpublish(t.Context(), word) }, "", codes.OK, gone},
 		}

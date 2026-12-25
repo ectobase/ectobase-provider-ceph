@@ -183,6 +183,8 @@ func (r *Runtime) unsure(ctx context.Context, l *locked, rec *record, id, att st
 const (
 	reasonHostRestarted = "HostRestarted"
 	reasonCutOff        = "CutOff"
+	// This one ends with the prepared delegation it is of.
+	reasonDelegationEnded = "DelegationEnded"
 )
 
 // blocked reports whether the OSD blocklist has every address of a's credentials, for

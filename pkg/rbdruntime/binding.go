@@ -201,6 +201,11 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		if a == nil || a.Released {
 			return status.Errorf(codes.NotFound, "attachment %s of volume %s is not published", att, id)
 		}
+		if a.Mode == subject.Active || a.Promoted {
+			if err := rec.raisedBeside(att); err != nil {
+				return err
+			}
+		}
 		newer := a.Binding == nil || want.Revision > a.Binding.Revision
 		switch {
 		case newer:
