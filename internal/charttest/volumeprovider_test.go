@@ -142,10 +142,11 @@ func TestVolumeproviderSecretAccessInvalid(t *testing.T) {
 }
 
 // The volumeprovider has the rights core's chart gives a volume provider,
-// and its two Leases by name.
+// and by name its two Leases and the ConfigMap in which it keeps the cells it knows.
 func TestVolumeproviderRights(t *testing.T) {
+	const known = charttest.Release + "-known-cells"
 	objs := pool(t)
-	want := []string{"ectobase-system/Role/" + serviceAccount + "-provider-lease", providerNamespace + "/Role/" + serviceAccount + "-leader-election"}
+	want := []string{"ectobase-system/Role/" + serviceAccount + "-provider-lease", providerNamespace + "/Role/" + serviceAccount + "-leader-election", providerNamespace + "/Role/" + known}
 	if cluster, namespaced := bound(t, objs); !slices.Equal(cluster, []string{coreRole}) || !slices.Equal(namespaced, want) {
 		t.Fatalf("the volumeprovider's roles: %v and %v, want %s and %v", cluster, namespaced, coreRole, want)
 	}
