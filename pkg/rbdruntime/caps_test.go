@@ -87,7 +87,14 @@ func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatalf("Unpublish: %v", err)
 	}
+	// The Fence kept the user, and the deletion finds it.
+	if len(usersOf(t, att)) != 1 {
+		t.Fatal("no user is left for the deletion to find")
+	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
 		t.Fatalf("DeleteVolume: %v", err)
+	}
+	if left := usersOf(t, att); len(left) != 0 {
+		t.Fatalf("the deletion left %v", left)
 	}
 }

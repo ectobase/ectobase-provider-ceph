@@ -16,6 +16,7 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
 )
 
@@ -249,12 +250,21 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		// Users that outlived their Unpublish (spec §3: "deletes leftover
 		// per-attachment users"), before the purge: no key then reaches
 		// the namespace. Every attachment is released or fenced (rc.Delete), so
-		// nobody needs to be cut off with them.
-		if rec != nil {
-			for att, a := range rec.Attachments {
-				if err := r.deleteUsers(id, att, a); err != nil {
-					return err
-				}
+		// nobody needs to be cut off with them. The monitors say which there are, as
+		// the record does not name every attachment there ever was (compact).
+		left, err := r.cluster.usersOn(id)
+		if err != nil {
+			return err
+		}
+		for i, entity := range left {
+			if i > 0 && ctx.Err() != nil {
+				return status.Errorf(codes.Unavailable, "volume %s is being deleted: %d users of its former attachments are left, and the next DeleteVolume goes on", id, len(left)-i)
+			}
+			if err := r.cluster.deleteUser(entity); err != nil {
+				return err
+			}
+			if err := faults.Hit("rbdruntime.delete.user"); err != nil {
+				return err
 			}
 		}
 		if rec == nil {
@@ -262,6 +272,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 			// record marks the delete all the same.
 			rec = &record{}
 		}
+		r.compact(rec, id)
 		rec.Phase, rec.Message, rec.Reason = phaseDeleting, "deleting", ""
 		if err := l.save(rec); err != nil {
 			return err

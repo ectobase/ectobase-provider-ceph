@@ -91,7 +91,8 @@ type record struct {
 	// conditional write. A provider older than delegation refuses the state of
 	// a volume that was ever delegated (subject.SubjectState.Version).
 	Tracker *subject.SubjectState `json:"tracker,omitempty"`
-	// Attachments are the attachments ever published, by id.
+	// Attachments are the published attachments by id, and the released ones that
+	// still decide something (compact).
 	Attachments map[string]*attachment `json:"attachments,omitempty"`
 
 	// StaleHosts are the host incarnations ("cell/UID") that a newer binding

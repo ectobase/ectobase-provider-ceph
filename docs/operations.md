@@ -156,7 +156,9 @@ record`): both mean a holder used its key beyond serving its disk.
 
 ### Deleting a volume
 
-DeleteVolume revokes every key of the volume and marks it `DELETING`, then
+DeleteVolume deletes every user on the volume that the monitors know. If its
+time is over before the last one is gone, it answers `Unavailable`, and the
+next call goes on with the rest. Then it marks the volume `DELETING`, and
 purges its namespace without holding the record's lock: the objects that
 exist (listed: the image's size, which a holder can grow, does not matter),
 then the snapshot ids. A call purges for at most `--purge-budget`, or three
@@ -1391,7 +1393,9 @@ In the Ceph cluster:
 |---|---|---|
 | Block of a cut-off attachment, on Ceph's blocklist and in the fence record | **after the loss of a host, by an operator who releases it**, at the latest in 2106. By the provider only if the attachment's host says that its client is gone and that Ceph answered all its requests, while core still has the attachment's grant: *When an entry goes* has the cases | *Releasing a fence*. That such an entry goes by itself, without the host's word, is planned |
 | cephx user of an attachment | by the provider, as the attachment is released. A Fence keeps it, without access to data. **After the loss of a host it stays until an operator releases the block**, or the volume is deleted. The host's word ends it only while core still has the attachment's grant | `ceph auth ls` shows it as `client.ecto-<attachment>.<n>` |
-| **Record of a volume** (`volume.<id>` in the namespace `_ectobase-system`): one entry for each attachment the volume ever had, one for each host that registered anew meanwhile | with the volume, by `DeleteVolume`. It does not get shorter before | nothing to do; never edit it |
+| Record of a volume (`volume.<id>` in the namespace `_ectobase-system`) | with the volume, by `DeleteVolume` | never edit it |
+| Entry of an ended attachment in that record, about 420 bytes | by the provider, at a later Publish or Unpublish, once its epoch is over, its user is gone and no block stands for it. The last two writers stay | an entry whose block stands goes after the block: *Releasing a fence*. **One that ended with its host's `UNSURE`** (the host restarted, or the client was cut off) stays with the volume, as a repeated `Unpublish` has to answer the same |
+| In that record: the id of an attachment that was unpublished before its Publish, and each host that registered anew while an attachment was bound to it, some 40 to 80 bytes each | with the volume | – |
 | Data of a deleted volume | by `DeleteVolume`, over several calls if it is large. Core repeats the call | the Volume's `Ready` condition; *Deleting a volume* |
 | Snapshots that a holder made | by the provider, at each change of a holder and every `--snapshot-reap-interval` | *Snapshots* |
 | cephx user of an import, and the block of its client | the user when the import ends, or with the next attempt or `DeleteVolume` after a crash. The block ends by time, as `qemu-img` cannot write again after it | – |

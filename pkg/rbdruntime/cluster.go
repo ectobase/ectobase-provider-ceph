@@ -430,6 +430,31 @@ func (c *cluster) user(entity string) (*cephxUser, error) {
 	return &cephxUser{caps: users[0].Caps, key: users[0].Key}, nil
 }
 
+// usersOn returns the attachments' cephx users whose caps are on namespace ns.
+func (c *cluster) usersOn(ns string) ([]string, error) {
+	out, err := c.mon(map[string]any{"prefix": "auth ls", "format": "json"})
+	if err != nil {
+		return nil, err
+	}
+	// The answer holds every key: only names and caps are decoded.
+	var all struct {
+		Dump *[]struct {
+			Entity string            `json:"entity"`
+			Caps   map[string]string `json:"caps"`
+		} `json:"auth_dump"`
+	}
+	if err := json.Unmarshal(out, &all); err != nil || all.Dump == nil {
+		return nil, errors.New("auth ls: an answer without a list of users")
+	}
+	var users []string
+	for _, u := range *all.Dump {
+		if _, ok := rbdconn.AttachmentOf(u.Entity); ok && rbdconn.CapsOn(u.Caps["osd"], c.pool, ns) {
+			users = append(users, u.Entity)
+		}
+	}
+	return users, nil
+}
+
 // userOn reports whether cephx user entity exists, and whether its caps
 // are on namespace ns.
 func (c *cluster) userOn(entity, ns string) (exists, on bool, err error) {

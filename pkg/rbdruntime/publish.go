@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 
 	"google.golang.org/grpc/codes"
@@ -51,6 +52,7 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 		if rec == nil {
 			return errNoVolume
 		}
+		r.compact(rec, id)
 		rc, err := rec.subject(id)
 		if err != nil {
 			return err
@@ -152,6 +154,8 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		default:
 			rec = &record{Phase: phaseUnborn}
 		}
+		changed := r.compact(rec, id)
+		before, known := rec.Tracker, rec.Attachments[att] != nil
 		rc, err := rec.subject(id)
 		if err != nil {
 			return err
@@ -185,7 +189,14 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 				a.Released, a.UsersLeft = true, a.Serial > 0 && !a.UserKept
 			}
 		}
-		rec.setSubject(rc)
+		if rec.setSubject(rc); !known && epochOver(before, req.GetEpoch()) {
+			// It was dropped (compact), or never published. Its tombstone would refuse
+			// nothing that the epochs do not, and nobody would ever take it away.
+			rec.Tracker.ReleasedIDs = slices.DeleteFunc(rec.Tracker.ReleasedIDs, func(id string) bool { return id == att && !slices.Contains(before.ReleasedIDs, id) })
+			changed = changed || !reflect.DeepEqual(before, rec.Tracker)
+		} else {
+			changed = true
+		}
 		if err := rec.said(id, att); err != nil {
 			return err
 		}
@@ -198,8 +209,10 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		if a := rec.Attachments[att]; a != nil {
 			resp.Excluded = a.Over
 		}
-		if err := l.save(rec); err != nil {
-			return err
+		if changed {
+			if err := l.save(rec); err != nil {
+				return err
+			}
 		}
 		if err := faults.Hit("rbdruntime.release.recorded"); err != nil {
 			return err
@@ -268,6 +281,9 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			return err
 		}
 		a := rec.Attachments[att]
+		if a == nil && epochOver(rec.Tracker, req.GetEpoch()) {
+			return rc.Promote(req) // refused: FENCED or STALE_EPOCH
+		}
 		if a == nil {
 			return status.Errorf(codes.NotFound, "attachment %s of volume %s not found", att, id)
 		}

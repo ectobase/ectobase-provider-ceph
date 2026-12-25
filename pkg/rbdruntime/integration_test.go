@@ -146,7 +146,8 @@ func TestTrackerSurvivesARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	a, b := newAttachmentID(), newAttachmentID()
-	if _, err := first.Publish(ctx, publishReq(a, id, 1, active)); err != nil {
+	// a has a host: one of the last two writers stays on record (compact).
+	if _, err := publishBound(first, publishReq(a, id, 1, active)); err != nil {
 		t.Fatal(err)
 	}
 	bReq := publishReq(b, id, 2, active)
