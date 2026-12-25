@@ -198,6 +198,10 @@ type Config struct {
 	// condition after every audit: False while an incident that touches
 	// one of the pool's obligations is open (not acknowledged).
 	FenceIntegrity func(FenceIntegrity)
+	// KeepFenceBlocks: no block ends by itself (blockend.go), and no asking user is
+	// ever made. A block then stays until the client's host says that no client is left, or
+	// an operator releases it.
+	KeepFenceBlocks bool
 	// BlocksHeld, when set, receives how many blocks of the pool cannot end by
 	// themselves, for each of HeldReasons, after every pass (blockend.go).
 	BlocksHeld func(map[string]int)

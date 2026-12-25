@@ -96,6 +96,10 @@ volumeprovider:
     ceph-pool: ""
     ceph-user: admin
     client-range: ""
+    # false: the block of a cut-off client stays until its host answers or an
+    # operator releases it, and the provider never makes the powerful Ceph user
+    # that it needs to end one by itself (docs/operations.md).
+    end-fence-blocks: true
     experimental-volume-writer-handoff: false
     # How many fence obligations of one cell may stand before it gets no new
     # volume; "" is the binary's default.

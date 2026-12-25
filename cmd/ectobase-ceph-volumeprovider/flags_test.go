@@ -97,7 +97,7 @@ func TestParseFlagsCoreDefaults(t *testing.T) {
 		o.MetricsBindAddress != "0" || o.ReachableFrom != nil || o.Labels != nil {
 		t.Fatalf("defaults %+v", o)
 	}
-	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout || c.ceph.EnableDelegation ||
+	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout || c.ceph.EnableDelegation || c.ceph.KeepFenceBlocks ||
 		c.ceph.FenceObligationLimit != rbdruntime.DefaultFenceObligationLimit || len(o.Cells) != 0 {
 		t.Fatalf("ceph defaults %+v", c.ceph)
 	}
@@ -109,6 +109,15 @@ func TestParseFlagsHandoverDeadline(t *testing.T) {
 	c, err := parseFlags(append(slices.Clone(required), "--handover-deadline=8s"))
 	if err != nil || c.options.HandoverDeadline != 8*time.Second {
 		t.Fatalf("--handover-deadline=8s: %v, %+v", err, c)
+	}
+}
+
+// TestParseFlagsEndFenceBlocks: an operator can keep the blocks from ending by
+// themselves.
+func TestParseFlagsEndFenceBlocks(t *testing.T) {
+	c, err := parseFlags(append(slices.Clone(required), "--end-fence-blocks=false"))
+	if err != nil || !c.ceph.KeepFenceBlocks {
+		t.Fatalf("--end-fence-blocks=false: %v, %+v", err, c)
 	}
 }
 

@@ -214,6 +214,7 @@ in the provider's memory only, never in a file, a Secret or a log. The provider 
 too: `mon 'allow *'` allows it. Deleting the user does not end the tickets that it has, so the provider closes the
 connection too. The next pass deletes a user that a dead provider left. Do it yourself only if the provider was
 removed for good: `ceph auth ls` shows it, `ceph auth rm` removes it.
+`--end-fence-blocks=false` keeps the provider from ever making one (*The switch for it*).
 
 ### Key types and the hosts' kernel
 
@@ -403,6 +404,7 @@ instance).
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |
 | `--cells-config` | none | file with the cells the provider serves directly (*Cells and delegation*) |
 | `--enable-delegation` | off | advertise delegation (`eri.ectobase.dev/delegation`): central may give a cell a range of a volume's epochs (*Cells and delegation*) |
+| `--end-fence-blocks` | on | end the block of a cut-off client once every OSD shows that it can write no more. It needs a powerful cephx user for each pass (*The switch for it*) |
 | `--fence-obligation-limit` | `1000` | how many fence obligations may be outstanding for one cell before it gets no new authority (*A cell's limit*) |
 
 The other core flags (`--kubeconfig`, `--pool-labels`, `--reachable-from`,
@@ -912,6 +914,18 @@ the client (`blocks cannot end by themselves`).
 | `ceph` | Ceph is older than 20.2.4, or the pass failed | an upgrade; else the log says why. Until then only the host's word or an operator ends an entry |
 | `user` | the client's user can still write: its Fence has not ended yet | core repeats the Fence |
 | `operator` | a range, an entry that a re-established record adopted, or an obligation of a provider before this rule | *Releasing a fence* |
+
+**The switch for it.** `--end-fence-blocks` is on by default (in the chart `end-fence-blocks` under
+`volumeprovider.flags`, or under a pool's own `flags`). To end an entry the provider makes the user
+`client.ectobase-fence-ask.*` for one pass, and its key can read and write every pool of the cluster (*The provider's cephx
+user*). It is needed because only the OSDs know their connections, and Ceph has no smaller right to ask them. With
+`--end-fence-blocks=false` no pass runs, and no such user is ever made. Each entry then stays until the client's host says that
+no client of it is left, or an operator releases it. That is safe, but the entries pile up, one for each disk of a lost or
+crashed host. So watch their number, the gauge `ectobase_ceph_client_blocks` (for the whole cluster), and release them by
+hand: `fence list` shows each with its id, and `fence release` ends it on evidence (*Releasing a fence*).
+`ectobase_ceph_fence_removal_held` has no values then. The switch counts for the entries of the provider's own pool, so set
+it for every VolumePool on the cluster. If a provider was killed in a pass just before it was switched off, its user
+is left: `ceph auth ls` shows it, `ceph auth rm` removes it.
 
 **A host that comes back after its entry is gone** can write nothing with its old connection to the disk, and hears nothing either. The old
 device on it hangs until the host reboots.

@@ -33,6 +33,7 @@ by every VolumePool's provider on it.
 The provider ends an obligation by itself once every OSD shows that it takes no
 ticket of the client any more and has no connection of it: about 3 to 4 h after
 the fence with Ceph's default ticket lifetime. It needs Ceph 20.2.4 or later.
+With --end-fence-blocks=false it ends none by itself.
 
 list shows every obligation, by id, the record's seq ("as of"), and what each
 waits for (ENDS). audit

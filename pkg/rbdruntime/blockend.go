@@ -138,6 +138,8 @@ type blockEnder struct {
 	said map[string]string
 	// swept: a pass looked for askers that a dead process left.
 	swept bool
+	// wait is blockEndWait; a test has a shorter one.
+	wait time.Duration
 }
 
 // endingUsers are the entities of the users that a client which ref cuts off may have
@@ -164,7 +166,7 @@ func (f *fenceRef) ends(e *fenceEntry, st *ticketState, err error) string {
 	case err != nil:
 		return "unknown: no answer to auth dump-keys"
 	case f.Secret == 0 || st.highest < f.Secret:
-		return "by itself: waits for a pass"
+		return "by itself: waits for a pass (none with --end-fence-blocks=false)"
 	case st.lowest < f.Secret+secretTurns:
 		return fmt.Sprintf("by itself: secrets from %d, needs %d", st.lowest, f.Secret+secretTurns)
 	}
@@ -489,7 +491,7 @@ func (w *blockWait) done(e *blockEnder) map[string]int {
 }
 
 func newBlockEnder(r *Runtime) *blockEnder {
-	return &blockEnder{ceph: clusterTickets{r.cluster}, said: map[string]string{}, log: func(reason, why string) {
+	return &blockEnder{ceph: clusterTickets{r.cluster}, wait: blockEndWait, said: map[string]string{}, log: func(reason, why string) {
 		if why == "" {
 			r.log.Info("this holds no block any more", "reason", reason)
 			return
@@ -498,13 +500,18 @@ func newBlockEnder(r *Runtime) *blockEnder {
 	}}
 }
 
-// endBlocksUntil runs passes until ctx ends, the first after a random wait.
+// endBlocksUntil runs passes until ctx ends, the first after a random wait. With
+// Config.KeepFenceBlocks it runs none.
 func (r *Runtime) endBlocksUntil(ctx context.Context) {
+	if r.cfg.KeepFenceBlocks {
+		r.log.Info("no block of a former client ends by itself: that is switched off")
+		return
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(mathrand.N(blockEndWait)):
+		case <-time.After(mathrand.N(r.ender.wait)):
 		}
 		held, err := r.endBlocks(ctx)
 		if ctx.Err() != nil {

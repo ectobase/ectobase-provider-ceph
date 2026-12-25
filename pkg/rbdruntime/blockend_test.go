@@ -4,11 +4,13 @@
 package rbdruntime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
@@ -517,6 +519,37 @@ func TestLeftoverAskers(t *testing.T) {
 	}
 }
 
+// TestBlocksStayWithTheSwitchOff: with Config.KeepFenceBlocks no pass runs and no asking
+// user is made, also for a block that is due. Without it the same block has one at once.
+func TestBlocksStayWithTheSwitchOff(t *testing.T) {
+	rt := newRuntime(t)
+	c := script(rt)
+	f, key := fencedFixture(t, rt)
+	endBlocks(t, rt)
+	c.turn(4) // It is due.
+	rt.ender.wait = time.Millisecond
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c.asked = cancel // A pass that asks is the last one.
+	rt.cfg.KeepFenceBlocks = true
+	rt.endBlocksUntil(ctx)
+	if ctx.Err() != nil || len(c.logins) != 0 {
+		t.Fatalf("switched off, a pass logged in as %v", c.logins)
+	}
+	expectBlocked(t, rt, key, true, "switched off")
+	if len(usersOf(t, f.att)) != 1 {
+		t.Fatal("switched off, the user that the Fence kept is gone")
+	}
+
+	rt.cfg.KeepFenceBlocks = false
+	rt.endBlocksUntil(ctx)
+	if len(c.logins) != 1 {
+		t.Fatalf("switched on, the passes logged in as %v, want one", c.logins)
+	}
+	expectNoAskers(t, rt, "switched on")
+}
+
 // TestAskingCeph: what a pass asks, of the test cluster itself. The OSD names the
 // client of an attachment by its user, and no more once it is gone.
 func TestAskingCeph(t *testing.T) {
@@ -589,12 +622,12 @@ func TestWhatAnObligationWaitsFor(t *testing.T) {
 		ref fenceRef
 		err error
 	}{
-		"only by fence release":                                  {ref: fenceRef{Holder: att}},
-		"only by fence release: Ceph is older than 20.2.4":       {ref: fenceRef{Holder: att, Serial: 1}, err: errNoTicketState},
-		"unknown: no answer to auth dump-keys":                   {ref: fenceRef{Holder: att, Serial: 1}, err: errors.New("timed out")},
-		"by itself: waits for a pass":                            {ref: fenceRef{Holder: att, Serial: 1, Secret: 40}},
-		"by itself: secrets from 17, needs 19":                   {ref: fenceRef{Holder: att, Serial: 1, Secret: 17}},
-		"by itself: due (the provider's log says what holds it)": {ref: fenceRef{Holder: att, Serial: 1, Secret: 15}},
+		"only by fence release":                                            {ref: fenceRef{Holder: att}},
+		"only by fence release: Ceph is older than 20.2.4":                 {ref: fenceRef{Holder: att, Serial: 1}, err: errNoTicketState},
+		"unknown: no answer to auth dump-keys":                             {ref: fenceRef{Holder: att, Serial: 1}, err: errors.New("timed out")},
+		"by itself: waits for a pass (none with --end-fence-blocks=false)": {ref: fenceRef{Holder: att, Serial: 1, Secret: 40}},
+		"by itself: secrets from 17, needs 19":                             {ref: fenceRef{Holder: att, Serial: 1, Secret: 17}},
+		"by itself: due (the provider's log says what holds it)":           {ref: fenceRef{Holder: att, Serial: 1, Secret: 15}},
 	} {
 		if got := tc.ref.ends(&tc.e, st, tc.err); got != want {
 			t.Errorf("%+v, %v: %q, want %q", tc.ref, tc.err, got, want)
