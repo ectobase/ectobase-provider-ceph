@@ -1363,3 +1363,38 @@ they lapse. Before the fixed provider runs on a cluster:
 5. Deploy the fixed provider on every pool of the cluster at once, all
    with the same `--fence-record-pool`, and the caps above. Its first
    start claims the record's pool (`client.ectobase-fence-record`).
+
+## What stays, and who removes it
+
+This is Ceph's part of core's guide *Who cleans up what* (`docs/cleanup.md`). A planned
+stop, move or deletion leaves no block and no cephx user. What is below in bold has no
+end of its own.
+
+In the Ceph cluster:
+
+| State | Removed when, and by whom | If it stays |
+|---|---|---|
+| Block of a cut-off attachment, on Ceph's blocklist and in the fence record | by the provider, once the attachment's host says that its client is gone and that Ceph answered all its requests. **Else it stays until an operator releases it**, at the latest until 2106 | *When an entry goes*, *Releasing a fence*. That such an entry goes by itself, without the host's word, is planned |
+| cephx user of an attachment | by the provider, as the attachment is released. A Fence keeps it, without access to data, until the host has let go, an operator releases the block, or the volume is deleted | `ceph auth ls` shows it as `client.ecto-<attachment>.<n>` |
+| **Record of a volume** (`volume.<id>` in the namespace `_ectobase-system`): one entry for each attachment the volume ever had, one for each host that registered anew meanwhile | with the volume, by `DeleteVolume`. It does not get shorter before | nothing to do; never edit it |
+| Data of a deleted volume | by `DeleteVolume`, over several calls if it is large. Core repeats the call | the Volume's `Ready` condition; *Deleting a volume* |
+| Snapshots that a holder made | by the provider, at each change of a holder and every `--snapshot-reap-interval` | *Snapshots* |
+| cephx user of an import, and the block of its client | the user when the import ends, or with the next attempt or `DeleteVolume` after a crash. The block ends by time, as `qemu-img` cannot write again after it | – |
+| History in the fence record | the last 100 releases, 100 closed incidents and 100 deletions are kept | – |
+| Open incident in the fence record | **stays until an operator** acknowledged it and resolved each of its volumes, or deleted them | *Fence obligations* |
+| **Copy of a fence record that was lost** (`fence-obligations.<fsid>.lost-<time>`) | never. `fence reestablish-record` makes one each time | an operator may delete it, with `rados rm`, once the incident is closed |
+| `client.ectobase-fence-record` and the fence record itself | never: one of each for the cluster | never delete them |
+
+A volume or an attachment that core does not know, for example after central's database
+was restored from a backup, is not found by the provider either. It stays until an
+operator removes it.
+
+On a host:
+
+| State | Removed when, and by whom | If it stays |
+|---|---|---|
+| Mapped device, with its device-mapper device | by the plugin, at `Unstage`. A reboot ends it too | *How a holder ends* lists what keeps one. A device that no record of the plugin names is logged and left alone, until a Stage or an Unstage for its attachment |
+| Record of an attachment, in `node.json` | **not before the next reboot of the host.** After one the plugin begins empty | a few hundred bytes for each attachment since the last start of the host |
+
+In the provider's `--state-dir`, the directories of interrupted imports go at its next
+start.
