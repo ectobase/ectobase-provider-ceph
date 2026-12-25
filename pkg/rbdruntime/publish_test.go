@@ -8,6 +8,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
@@ -93,13 +94,17 @@ func publish(t testing.TB, rt *Runtime, req *volumeruntimev1alpha1.PublishReques
 // openAs opens volume id's image read-write with credential.
 func openAs(t testing.TB, credential, id string) (*rbd.Image, error) {
 	t.Helper()
-	c := cephtest.Shared(t)
 	conn, err := cephtest.Shared(t).ConnectWith(credential)
 	if err != nil {
 		return nil, err
 	}
 	t.Cleanup(conn.Shutdown)
-	ioctx, err := conn.OpenIOContext(c.Pool)
+	return openImage(t, conn, id)
+}
+
+// openImage opens volume id's image read-write over conn.
+func openImage(t testing.TB, conn *rados.Conn, id string) (*rbd.Image, error) {
+	ioctx, err := conn.OpenIOContext(cephtest.Shared(t).Pool)
 	if err != nil {
 		return nil, err
 	}
