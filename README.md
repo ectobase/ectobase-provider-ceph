@@ -346,8 +346,9 @@ provider's cephx caps, host requirements, Fencing and egress.
 - Nothing is migrated from an earlier layout (the record moved out of the
   volume's namespace): nothing was deployed.
 - Record updates are serialized per volume by its `cls_lock`.
-- The volume plugin keeps a few hundred bytes for every attachment ever staged on
-  its host, and never prunes them.
+- The volume plugin keeps a few hundred bytes for every attachment since the last
+  start of its host. It does not prune them before the next one, after which it
+  begins empty.
 - Without `--device-group` the hypervisor must run as root (the staged
   devices are root's, mode 0600).
 - The images are not published yet (`make images` builds and loads them);
