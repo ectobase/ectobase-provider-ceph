@@ -325,9 +325,6 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 			}
 			return held
 		}
-		if err := rec.raisedBeside(att); err != nil {
-			return err
-		}
 		if r.beforeGrant != nil {
 			if err := r.beforeGrant(); err != nil {
 				return err

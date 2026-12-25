@@ -258,7 +258,8 @@ func (r *record) halfPromoted() []string {
 }
 
 // raisedBeside refuses with RELEASE_REQUIRED that attachment att gets write access
-// while another one is half promoted.
+// while another one is half promoted. Only AuthorizeHost can meet one: the subject has
+// one migration target at a time, so a Promote is of the half promoted one itself.
 func (r *record) raisedBeside(att string) error {
 	for _, o := range r.halfPromoted() {
 		if o != att {

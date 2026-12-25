@@ -186,6 +186,38 @@ func TestAHalfPromotedTargetOfAnotherCell(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.expectCutOff(t, name)
+			// Its host may never come back to say anything: the cell needs no word of it.
+			// The block stays all the same, until that host says that no client is left.
+			had := len(obligationsOf(t, c.rt, c.vol))
+			if had == 0 {
+				t.Fatal("no obligation for the target's client")
+			}
+			for range 2 {
+				resp, err := c.rt.Unpublish(t.Context(), cellUnpublish(c.vol, c.to, c.tgt))
+				if err != nil {
+					t.Fatalf("the cell's Unpublish of its target without a statement: %v", err)
+				}
+				if resp.GetFenced() || resp.GetExcluded() || resp.GetOutcome() != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED {
+					t.Fatalf("the answer is %v", resp)
+				}
+			}
+			c.rt.reapAll(t.Context())
+			if now := len(obligationsOf(t, c.rt, c.vol)); now != had {
+				t.Fatalf("%d obligations after the cell's Unpublish, %d before", now, had)
+			}
+			w.expectCutOff(t, "the cell's Unpublish")
+			said, err := saysOf(c.rt, c.tgt.GetAttachmentId(), c.vol, &corev1alpha1.ReleaseStatement{Outcome: unsure, Settled: true, NoClientLeft: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			word := cellUnpublish(c.vol, c.to, c.tgt)
+			word.Statements = said
+			if _, err := c.rt.Unpublish(t.Context(), word); err != nil {
+				t.Fatal(err)
+			}
+			if left := obligationsOf(t, c.rt, c.vol); len(left) > 0 {
+				t.Fatalf("obligations left after the host's word: %v", left)
+			}
 			if _, err := c.rt.Unpublish(t.Context(), baseRelease(c.vol, c.from)); err != nil {
 				t.Fatalf("the release of the first base grant: %v", err)
 			}
