@@ -629,12 +629,14 @@ func (c clusterTickets) askers() (string, error) {
 	return fmt.Sprintf("%s%d.", askerPrefix, id), nil
 }
 
-// The caps of an asking user. Ceph has no smaller right for the question to the
-// OSDs: whoever has this key can read and write every pool. So the key is in this
-// process's memory only, and for one pass.
+// The caps of an asking user. An OSD answers the questions only to somebody with
+// "allow *", but does not look at the network for them. For objects it does, and
+// nobody has an address of 192.0.2.0/24 (RFC 5737): so this key can read and write
+// nothing. It can still give the OSDs commands, as changing an option. So it is in
+// this process's memory only, and for one pass.
 const (
 	askerMonCaps = "allow r"
-	askerOSDCaps = "allow *"
+	askerOSDCaps = "allow * network 192.0.2.1/32"
 )
 
 func (c clusterTickets) makeAsker(entity string) (asker, error) {

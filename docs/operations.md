@@ -205,11 +205,12 @@ And one that it hands to nobody:
 
 | User | Caps |
 |---|---|
-| `client.ectobase-fence-ask.<pool id>.<random>` | `mon 'allow r'`, **`osd 'allow *'`** |
+| `client.ectobase-fence-ask.<pool id>.<random>` | `mon 'allow r'`, **`osd 'allow * network 192.0.2.1/32'`** |
 
 With it the provider asks every OSD for its connections, to end the blocks of former clients
-(*When an entry goes*). Ceph has no smaller right for that question, and **whoever has this key can read
-and write every pool of the cluster**. So the user exists for one pass only, seconds as a rule. Its key is
+(*When an entry goes*). An OSD answers that only to `allow *`, whatever network it names. For objects the network
+counts, and nobody has this address: **the key can read and write no data**. It can still give the OSDs commands, for
+example to change an option. So the user exists for one pass only, seconds as a rule. Its key is
 in the provider's memory only, never in a file, a Secret or a log. The provider could make such a user before
 too: `mon 'allow *'` allows it. Deleting the user does not end the tickets that it has, so the provider closes the
 connection too. The next pass deletes a user that a dead provider left. Do it yourself only if the provider was
@@ -918,8 +919,8 @@ the client (`blocks cannot end by themselves`).
 
 **The switch for it.** `--end-fence-blocks` is on by default (in the chart `end-fence-blocks` under
 `volumeprovider.flags`, or under a pool's own `flags`). To end an entry the provider makes the user
-`client.ectobase-fence-ask.*` for one pass, and its key can read and write every pool of the cluster (*The provider's cephx
-user*). It is needed because only the OSDs know their connections, and Ceph has no smaller right to ask them. With
+`client.ectobase-fence-ask.*` for one pass, and its key can give the OSDs commands, but read and write no data (*The provider's cephx
+user*). It is needed because only the OSDs know their connections. With
 `--end-fence-blocks=false` no pass runs, and no such user is ever made. Each entry then stays until the client's host says that
 no client of it is left, or an operator releases it. That is safe, but the entries pile up, one for each disk of a lost or
 crashed host. So watch their number, the gauge `ectobase_ceph_client_blocks` (for the whole cluster), and release them by
