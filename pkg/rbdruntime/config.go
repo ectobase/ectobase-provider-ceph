@@ -175,10 +175,6 @@ type Config struct {
 	// the krbd kernels documented there. Off: a target's Promote works all the
 	// same, but core migrates no volume of the pool live.
 	ExperimentalWriterHandoff bool
-	// EnableDelegation implements Delegate and advertises the capability
-	// (eri.ectobase.dev/delegation; delegation.go). Off, Delegate is
-	// Unimplemented; a delegation on record stands all the same.
-	EnableDelegation bool
 	// FenceObligationLimit is how many fence obligations may stand for one
 	// ComputeCell, over every pool of the Ceph cluster, before the cell gets
 	// no new authority (limit.go). Default DefaultFenceObligationLimit.

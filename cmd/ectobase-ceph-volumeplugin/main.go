@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -36,7 +37,7 @@ func runMain(args []string) int {
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeplugin [--endpoint=unix:///...] [--state-dir=DIR] [--cert-file=FILE --key-file=FILE] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeplugin --cert-file=FILE --key-file=FILE [--endpoint=unix:///...] [--state-dir=DIR] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeplugin probe [--endpoint=unix:///...] [--live] [--timeout=5s]")
 		return 0
 	}
@@ -88,14 +89,16 @@ func lockState(ctx context.Context, dir string, log *slog.Logger) (unlock func()
 // run serves the VolumePlugin until ctx ends. The mappings stay.
 func run(ctx context.Context, c *config, log *slog.Logger) error {
 	c.node.Log = log
+	// It is read again at every use. One that is missing at the start was forgotten, or is
+	// not issued yet.
+	if _, err := tls.LoadX509KeyPair(c.node.CertFile, c.node.KeyFile); err != nil {
+		return fmt.Errorf("the certificate with which the host signs that it let go of a volume (--cert-file, --key-file): %w", err)
+	}
 	unlock, err := lockState(ctx, c.node.StateDir, log)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if c.node.CertFile == "" {
-		log.Warn("no --cert-file: the host signs no release of a volume")
-	}
 	n, err := krbdplugin.New(c.node)
 	if err != nil {
 		return err

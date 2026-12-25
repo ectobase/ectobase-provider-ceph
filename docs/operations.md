@@ -41,15 +41,15 @@ Both are supported, for each part.
     keeps a compromised volumeprovider from reading every Secret of central.
   - The cells: the volumeproviders keep those they know in the ConfigMap
     `<release>-known-cells` of `ectobase-providers`, which the chart makes empty. They
-    may read and update that one and no other. With `volumeprovider.enableDelegation`
-    each pool also needs a certificate (*Cells and delegation*).
+    may read and update that one and no other. Each pool also needs a certificate for
+    the cells before the install (*Cells and delegation*).
   - `volumeplugin` (off by default): on a cell's hosts, next to core's
     computelets, one Deployment per entry of `volumeplugin.hosts`, pinned to its
     node (`{name: <host>, node: <node name>}`, as in core's `cell.hosts`). Each
     mounts only its own Secret, `ectobase-volumeplugin-<host>` (`tls.crt`,
     `tls.key`): the certificate of that host's volume plugin, which the cell's CA
     issues (core's `docs/deployment.md`, *Release statements*). The Secret must
-    exist before the pod starts. Its key can release the host's volumes to another
+    exist before the install, which fails otherwise and names it. Its key can release the host's volumes to another
     writer: let nothing else read it. A renewed certificate needs no restart. A
     host is added or removed in the values; its state stays on its disk.
     The pod is privileged (mapping needs `CAP_SYS_ADMIN` and a writable
@@ -104,9 +104,7 @@ upgrade a Job per pool, `<release>-register-<volumePools[].name>`, runs
 `<release>-volumeprovider-<volumePools[].name>` as its identity, or updates
 the identity of the one there. It may write these VolumePools only and
 never deletes one: the VolumePool is no resource of the release, so its UID,
-which is the installation, stays through upgrades and an uninstall. Do not
-use helm's `--wait` for the first install: helm runs the Job only once the
-Deployments are ready, and the provider starts only once it is registered.
+which is the installation, stays through upgrades and an uninstall.
 
 **Without it**, as an operator: create the ServiceAccount in
 `ectobase-providers` (its token goes into the provider's `--kubeconfig`),
@@ -114,10 +112,11 @@ bind it core's ClusterRole `ectobase-volume-provider` and Roles on its two
 Leases as the chart does, run `ectobase-ceph-volumeprovider register
 --pool=<pool> --service-account=<name>`, and start the provider.
 
-At startup the provider reads its VolumePool and asks central who it is (a
-SelfSubjectReview), and exits with an error naming the cause while the pool
-is missing, registers no identity, or registers another than the one it
-runs as; its pod restarts until the Job is done. A recreated ServiceAccount
+The provider reads its VolumePool and asks central who it is (a
+SelfSubjectReview). While the pool is missing, registers no identity, or registers
+another than the one it runs as, it logs the cause every 30 s (`checking the pool's
+registration in central`), central takes nothing from it, and the cells are served all
+the same. A recreated ServiceAccount
 is another identity: register it again. Never delete and create a VolumePool
 that has volumes: the new one is another installation.
 
@@ -403,10 +402,9 @@ instance).
 | `--handover-deadline` | `5s` | how long a live migration's target waits, with its guest paused, for the source's host to let go of a volume; then the source is fenced. It bounds the pause only: the target never writes before the source let go or is fenced (*Live migration*) |
 | `--runtime-endpoint` | `unix:///run/ectobase/ceph-volume-runtime.sock` | the in-process VolumeRuntime's socket, mode 0600 |
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |
-| `--known-cells-configmap` | none | ConfigMap in central's Kubernetes, `<namespace>/<name>`, in which the provider keeps the cells it knows. It has to exist (*Cells and delegation*) |
-| `--known-cells` | none | directory in which that ConfigMap is mounted: the cells the provider knows when it starts |
-| `--cell-certificate-dir` | none | directory with the client certificate for the cells (`tls.crt`, `tls.key`). With it the provider serves every cell directly, besides central. It is read again while the provider runs |
-| `--enable-delegation` | off | advertise delegation (`eri.ectobase.dev/delegation`): central may give a cell a range of a volume's epochs (*Cells and delegation*) |
+| `--known-cells-configmap` | required | ConfigMap in the Kubernetes cluster under central, `<namespace>/<name>`, in which the provider keeps the cells it knows. It has to exist (*Cells and delegation*) |
+| `--known-cells` | required | directory in which that ConfigMap is mounted: the cells the provider knows when it starts |
+| `--cell-certificate-dir` | required | directory with the client certificate for the cells (`tls.crt`, `tls.key`), which the provider serves directly, besides central. It is read again while the provider runs |
 | `--end-fence-blocks` | on | end the block of a cut-off client once every OSD shows that it can write no more. It needs a powerful cephx user for each pass (*The switch for it*) |
 | `--fence-obligation-limit` | `1000` | how many fence obligations may be outstanding for one cell before it gets no new authority (*A cell's limit*) |
 
@@ -422,45 +420,42 @@ served; class parameters are ignored.
 
 ### Cells and delegation
 
-The provider reads in central, from the ComputeCells, which cells there are: their
-address, their CAs and their `hostRanges`. A new cell, another address or another CA
-needs no change here and no restart. It keeps them in a ConfigMap of central's
-Kubernetes, which is also mounted, so that a start while central is away goes on with
-them. It needs the CAs also without delegation: they are what the release statements of
-the cells' hosts are checked with (*How a holder ends*). Of a cell that publishes no CA,
-or that of another cell, no statement counts, and its hosts' volumes leave them only by
-a Fence. The log says so.
-
-With `--cell-certificate-dir` the provider also serves the grants and Fences of every
-cell from the cell's own API, besides central's. One certificate counts for all cells:
-`system:provider:volumepool/<pool>` in the group `ectobase:cell-providers`, of the
-providers' CA. The provider then starts, and goes on, while central is unreachable; it
-checks its registration there again every 30 s and logs what is wrong. Without the
-certificate it still ends when that check fails. Ceph must be reachable at the start in
-both cases. Core's `docs/deployment.md`, *A provider that serves cells directly*, says
-when a cell is served and when no more.
-
-`--enable-delegation` is the one switch for delegation. Off, `Delegate` is
-`Unimplemented` and core delegates no volume of the pool. The rules of a
+Central delegates a range of a volume's epochs to the cell that runs the Machine, and the
+cell then runs and recovers it by itself, also while central is away. The provider
+advertises that it takes delegations (`eri.ectobase.dev/delegation`) and serves the grants
+and Fences of every cell from the cell's own API, besides central's. The rules of a
 delegation, whose call it is and up to which epoch, are judged on the volume's
 record in Ceph, under its lock, before the call has any effect.
 
-In the chart the switch is `volumeprovider.enableDelegation`, which counts for all
-pools of the release and also has them serve the cells. Each pool's certificate is in the
-Secret `<release>-volumeprovider-<name>-cells` of `ectobase-providers`: with
-`certManager.enabled` cert-manager issues it, and the pool's name has at most 37
-characters; otherwise you fill it. The pod starts without it too, for central. Core's
-`docs/deployment.md`, *Turning on delegation*, has every step in order, what a
-forgotten one looks like, and how to turn delegation off again.
+**Which cells there are** the provider reads from the ComputeCells in central's ectobase
+apiserver: their address, their CAs and their `hostRanges`. A new cell, another address or
+another CA needs no change here and no restart. It keeps them in a ConfigMap of the
+Kubernetes cluster under central, which is also mounted, so that a start while central is
+away goes on with them. Their CAs are also what the release statements of the cells' hosts
+are checked with (*How a holder ends*). Of a cell that publishes no CA, or that of another
+cell, no statement counts, and its hosts' volumes leave them only by a Fence. The log says
+so.
 
-**Turning it off, or going back.** End every delegation first, by the steps
-in core's guide: a delegated Machine stays delegated until it is deleted. A
-provider with the switch off still keeps the delegations on record, but core
-sends it no cell's call any more, so the cells can neither recover nor release.
-Central cannot end a delegation either, so none of these Machines can be deleted
-until the switch is on again. A version of the provider without delegation
-refuses every call for a volume that was ever delegated: its record has a format
-that version does not read. Never roll back while a delegation exists.
+**The certificate.** One counts for all cells: `system:provider:volumepool/<pool>` in the
+group `ectobase:cell-providers`, of the providers' CA. The provider does not start without
+it. In the chart it is in the Secret `<release>-volumeprovider-<name>-cells` of
+`ectobase-providers`: with `certManager.enabled` cert-manager issues it, with the Issuer
+`ectobase-provider-ca` that core's central chart makes, and the pool's name has at most 37
+characters; otherwise fill the Secret before the install. An install or upgrade into a
+cluster that lacks the Issuer or the Secret fails and says so.
+
+The provider starts, and goes on, while central is unreachable. Ceph must be reachable at
+the start. Core's `docs/deployment.md`, *A provider that serves cells directly*, says when
+a cell is served and when no more.
+
+**When central is not served**, the pod is ready all the same: its probes ask whether the
+provider's own backend works. The provider's log has `the connection ended; starting it
+again` with `connection=central`, or `the API does not answer; asking again until it does`
+with `api=central`. The annotation `runtime.ectobase.dev/assessment-sequence` on its
+provider Lease, `volume-pool.<pool>` in `--provider-lease-namespace`, stands still, where
+it otherwise rises about every 10 s. The Lease may go on being renewed meanwhile, so that
+`NoProvider` at the Machines does not show every case: a missing permission to list, for
+one. The `status.servingProviders` of the ComputeCells say whether the cells are served.
 
 **What a cell is told.** A cell's call gets the reason of a refusal, but not the
 text of a Ceph error or of an incident, which may name other cells' volumes and
@@ -534,7 +529,7 @@ the mapping under a migrated guest (*Live migration*).
 |---|---|---|
 | `--endpoint` | `unix:///run/ectobase/plugins/ceph-volume-plugin.sock` | the VolumePlugin socket, mode 0600 |
 | `--state-dir` | `/var/lib/ectobase/ceph-volumeplugin` | node state (`node.json`), of one boot of the host. One plugin at a time: a second one waits for the first one's end |
-| `--cert-file`, `--key-file` | none | the certificate of this host's volume plugin and its key (PEM), which sign its release statements; read at every use. Without them volumes leave the host only by a Fence |
+| `--cert-file`, `--key-file` | required | the certificate of this host's volume plugin and its key (PEM), which sign its release statements: without one a volume leaves the host only by a Fence. The plugin does not start without them, and reads them again at every use |
 | `--device-group` | none | group that may open the staged devices (mode 0660); none: root's, 0600 |
 | `--map-timeout` | `30s` | how long a mapping may take: the kernel client's `mount_timeout` (whole seconds; the add to `add_single_major` fails after it when no monitor answers) and the wait for `/dev/rbd<N>` |
 | `--log-level` | `info` | `debug`, `info`, `warn` or `error` |
@@ -952,8 +947,7 @@ grant, so only while there is one:
 | Case | The host's word after the Fence |
 |---|---|
 | A live migration whose source was fenced because it let go too late (`--handover-deadline`) | counts: the source's grant waits for its host |
-| A lost host, a Machine that central runs | **reaches nobody** once the Machine is recovered. Its old grant is gone by then, whatever the host says when it is back. The entry and the user stay until the entry ends by itself |
-| A lost host, a Machine that is delegated to its cell | **reaches nobody** once the cell has cut the host off and recovers the Machine: from then on core does not wait for that host. The entry and the user stay, as in the row above |
+| A lost host | **reaches nobody** once the cell has cut the host off and recovers the Machine: from then on core does not wait for that host. The entry and the user stay until the entry ends by itself |
 
 So each disk whose attachment did not end cleanly leaves an entry for some hours: a
 crashed or lost host leaves one for each disk that was attached there. A
@@ -1292,8 +1286,7 @@ so do repeated calls. Its hosts are not Ready, with reason
 own assessment of a host names no cell, so it cannot show that.
 
 Whatever takes authority away never waits for the limit: no `Fence`, `Unfence` or
-`Unpublish` is refused for it, whoever calls. Other cells are not affected, nor are
-Machines that are not delegated.
+`Unpublish` is refused for it, whoever calls. Other cells are not affected.
 
 Watch `ectobase_ceph_fence_obligations{cell="<UID>"}` against
 `ectobase_ceph_fence_obligation_limit`. The count covers the whole Ceph cluster,

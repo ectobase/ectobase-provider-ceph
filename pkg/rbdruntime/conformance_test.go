@@ -24,15 +24,6 @@ import (
 	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
-// TestConformance runs core's ERI VolumeRuntime suite against the real
-// server on the test cluster (spec §6), with delegation, whose rows restart the
-// provider on the same cluster.
-func TestConformance(t *testing.T) { conform(t, true) }
-
-// TestConformanceWithoutDelegation runs it as the provider is by default: it
-// does not advertise delegation, and Delegate is Unimplemented.
-func TestConformanceWithoutDelegation(t *testing.T) { conform(t, false) }
-
 // restartedConn is a connection to the provider that runs now.
 type restartedConn struct{ grpc.ClientConnInterface }
 
@@ -76,7 +67,10 @@ func (c *suiteClients) excluded(t *testing.T, rt *Runtime, id string) []string {
 	return names
 }
 
-func conform(t *testing.T, delegation bool) {
+// TestConformance runs core's ERI VolumeRuntime suite against the real
+// server on the test cluster (spec §6). The rows about delegation restart the
+// provider on the same cluster.
+func TestConformance(t *testing.T) {
 	raw := ocidisktest.Pattern(1<<20, 41)
 	src, err := registry.PushDisk(t.Context(), "disks/conformance", raw, "raw", "")
 	if err != nil {
@@ -108,7 +102,6 @@ func conform(t *testing.T, delegation bool) {
 	}
 
 	cfg := testConfig(t)
-	cfg.EnableDelegation = delegation
 	var rt *Runtime
 	// The rows go on, and clean up, with the client they had before a restart.
 	conn := &restartedConn{}

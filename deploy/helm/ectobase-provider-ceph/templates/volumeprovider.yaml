@@ -135,18 +135,16 @@ subjects:
 {{- $flags := mergeOverwrite (deepCopy $.Values.volumeprovider.flags) (deepCopy (.flags | default dict)) }}
 {{- $_ := set $flags "ceph-conf" "/etc/ceph/ceph.conf" }}
 {{- $_ := set $flags "ceph-keyring" "/etc/ceph/keyring" }}
-{{- /* With delegation the volumeprovider serves the cells directly. Without it, it needs
-to know them too: a cell's CA is what its hosts' release statements are checked with. */}}
-{{- $certificate := "" }}
-{{- if include "ectobase.bool" (list $.Values.volumeprovider.enableDelegation "volumeprovider.enableDelegation") }}
-{{- $_ := set $flags "enable-delegation" true }}
-{{- $certificate = printf "%s-cells" $name }}
-{{- if include "ectobase.bool" (list $.Values.certManager.enabled "certManager.enabled") }}
+{{- /* The volumeprovider serves the cells directly. */}}
+{{- $certificate := printf "%s-cells" $name }}
+{{- $enforcer := printf "volumepool/%s" (required "volumePools[].flags.pool is required" (get $flags "pool")) }}
+{{- $issued := include "ectobase.bool" (list $.Values.certManager.enabled "certManager.enabled") }}
+{{- include "ectobase.cellCertificateIsThere" (list $ $certificate $enforcer) }}
+{{- if $issued }}
 ---
-{{ include "ectobase.cellCertificate" (list $ "volumeprovider" $certificate (printf "volumepool/%s" (required "volumePools[].flags.pool is required" (get $flags "pool")))) }}
+{{ include "ectobase.cellCertificate" (list $ "volumeprovider" $certificate $enforcer) }}
 {{- end }}
-{{- end }}
-{{- include "ectobase.cellFlags" (list $ $flags $certificate) }}
+{{- include "ectobase.cellFlags" (list $ $flags) }}
 {{- if $.Values.egressPolicy.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -244,7 +242,7 @@ spec:
               mountPath: /run/ectobase
             - name: tmp
               mountPath: /tmp
-            {{- include "ectobase.cellMounts" $certificate | nindent 12 }}
+            {{- include "ectobase.cellMounts" $ | nindent 12 }}
       volumes:
         - name: ceph-conf
           secret:

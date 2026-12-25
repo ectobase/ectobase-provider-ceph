@@ -17,7 +17,7 @@ import (
 // reads, also in the calls that do not judge that state: saving the record would drop
 // what it does not know.
 func TestANewerProvidersStateIsLeftAlone(t *testing.T) {
-	rt := newRuntimeWith(t, delegating(t))
+	rt := newRuntimeWith(t, testConfig(t))
 	id, d := newDelegated(t, rt, "cell-"+randHex(4))
 	cellHolder(t, rt, id, d, 11, testHostAddr)
 	// A release that left the reaper something to do.

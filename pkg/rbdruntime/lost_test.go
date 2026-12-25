@@ -156,7 +156,7 @@ func TestALostHostLeavesNothingForAnOperator(t *testing.T) {
 // address that the cell's credentials came with and whose host did not let go. The
 // addresses are the provider's: central and cell get none twice.
 func TestAFenceOfAWholeAssignmentKnowsTheCellsAttachments(t *testing.T) {
-	rt, cells := newRuntimeWith(t, delegating(t)), newRuntimeWith(t, delegating(t))
+	rt, cells := newRuntimeWith(t, testConfig(t)), newRuntimeWith(t, testConfig(t))
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
 	first := publishReq(newAttachmentID(), id, 1, active)

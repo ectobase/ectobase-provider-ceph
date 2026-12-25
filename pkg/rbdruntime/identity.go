@@ -18,20 +18,18 @@ import (
 )
 
 // identity is the Runtime's Identity (spec §3): the ceph-rbd driver, the
-// oci-disk source, the writer handoff when advertised, and a Probe that
+// oci-disk source, delegation, the writer handoff when advertised, and a Probe that
 // does an OSD operation: a blocklisted connection is not ready (and is
 // replaced).
 func (r *Runtime) identity() *identity.Server {
 	caps := map[string]string{
 		identity.CapabilityVolumeDrivers: rbdconn.Driver,
 		identity.CapabilityVolumeSources: identity.SourceOCIDisk,
+		capability.Delegation:            "true",
 	}
 	if r.writerHandoff {
 		// Experimental (Config.ExperimentalWriterHandoff).
 		caps[capability.VolumeWriterHandoff] = "true"
-	}
-	if r.cfg.EnableDelegation {
-		caps[capability.Delegation] = "true"
 	}
 	return &identity.Server{
 		Services:     []string{volumeruntimev1alpha1.VolumeRuntime_ServiceDesc.ServiceName},

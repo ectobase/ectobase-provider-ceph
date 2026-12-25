@@ -20,7 +20,7 @@ import (
 // Fences that brought it there free it once they are repeated: a block in effect does
 // not count.
 func TestFenceObligationLimit(t *testing.T) {
-	cfg := delegating(t)
+	cfg := testConfig(t)
 	cfg.FenceObligationLimit = 2
 	rt := newRuntimeWith(t, cfg)
 	cell, other := "cell-"+randHex(4), "cell-"+randHex(4)

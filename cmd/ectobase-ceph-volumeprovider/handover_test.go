@@ -71,8 +71,8 @@ type movingCell struct {
 	address       string
 }
 
-// newMoving returns an Available volume, with the volumeprovider running for central and,
-// if they are served, for the cells cell-a and cell-b.
+// newMoving returns an Available volume, with the volumeprovider running for central and the
+// cells: cell-a and cell-b, or, if they are not served, cell-a, which does not answer.
 func newMoving(t *testing.T, provisioner string, served bool) *moving {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
@@ -109,14 +109,14 @@ func newMoving(t *testing.T, provisioner string, served bool) *moving {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	certificate := t.TempDir()
+	eritest.NewCell(t).IssuePlugin(t, "any", certificate) // Wrap has the one of each cell
 	args := []string{"--kubeconfig=" + impersonating(t, cen, provider), "--pool=" + pool, "--provisioner=" + provisioner,
 		"--capacity=10Gi", "--resync-interval=1s", "--handover-deadline=1h",
 		"--ceph-conf=" + ceph.ConfPath, "--ceph-keyring=" + ceph.KeyringPath, "--ceph-pool=" + ceph.Pool, "--client-range=127.64.0.0/10",
-		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock")}
-	if served {
-		args = append(args, "--enable-delegation", "--cell-certificate-dir="+t.TempDir(), "--known-cells="+t.TempDir(),
-			"--known-cells-configmap="+runtimev1alpha1.ProviderNamespace+"/"+charttest.Release+"-known-cells")
-	}
+		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"),
+		"--cell-certificate-dir=" + certificate, "--known-cells=" + t.TempDir(),
+		"--known-cells-configmap=" + runtimev1alpha1.ProviderNamespace + "/" + charttest.Release + "-known-cells"}
 	cfg, err := parseFlags(args)
 	if err != nil {
 		t.Fatal(err)
@@ -195,7 +195,7 @@ func newMoving(t *testing.T, provisioner string, served bool) *moving {
 }
 
 // newCell registers a cell in central, with what its broker publishes. If it is not served,
-// nothing is at its address, and the volumeprovider has no certificate for it.
+// nothing is at its address.
 func (m *moving) newCell(name string, n int, served bool) *movingCell {
 	m.t.Helper()
 	cc := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{fmt.Sprintf("192.0.2.%d/32", n)}}}

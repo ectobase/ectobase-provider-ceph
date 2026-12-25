@@ -204,7 +204,7 @@ func releaseRefs(t testing.TB, rt *Runtime, match func(*fenceRef) bool) {
 // TestLateCallsOfADroppedAttachment: a late call is answered as if the attachment were
 // still on record, and writes nothing.
 func TestLateCallsOfADroppedAttachment(t *testing.T) {
-	rt := newRuntimeWith(t, delegating(t))
+	rt := newRuntimeWith(t, testConfig(t))
 	const fenced, stale = eristatus.ReasonFenced, eristatus.ReasonStaleEpoch
 	type late struct {
 		what   string

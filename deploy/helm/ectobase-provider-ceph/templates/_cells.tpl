@@ -51,6 +51,19 @@ subjects:
 {{- end }}
 {{- end -}}
 
+{{/* Fails when a cluster is there to ask (not with helm template) and the certificate
+with which a provider reaches the cells will never be: without certManager.enabled its
+Secret, with it the Issuer: (list $ "<the Secret>" "<enforcer>"). */}}
+{{- define "ectobase.cellCertificateIsThere" -}}
+{{- if lookup "v1" "Namespace" "" "kube-system" -}}
+{{- if (index . 0).Values.certManager.enabled -}}
+{{- if not (lookup "cert-manager.io/v1" "Issuer" "ectobase-providers" "ectobase-provider-ca") }}{{ fail "certManager.enabled needs the Issuer ectobase-provider-ca in ectobase-providers, which is not there: install core's central chart with its certManager.enabled first" }}{{ end -}}
+{{- else if not (lookup "v1" "Secret" "ectobase-providers" (index . 1)) -}}
+{{- fail (printf "the Secret %s is not in ectobase-providers: the provider reaches the cells with the certificate in it. Make it first (tls.crt and tls.key of the common name system:provider:%s and the organization ectobase:cell-providers, issued by the providers' CA), or set certManager.enabled" (index . 1) (index . 2)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* The provider's certificate for every cell, of the Issuer that core's central
 chart makes for the providers: (list $ "<component>" "<the Secret>" "<enforcer>"). */}}
 {{- define "ectobase.cellCertificate" -}}
@@ -81,39 +94,35 @@ spec:
     name: ectobase-provider-ca
 {{- end -}}
 
-{{/* Sets the flags: (list $ $flags <whether it connects to the cells>). */}}
+{{/* Sets the flags: (list $ $flags). */}}
 {{- define "ectobase.cellFlags" -}}
 {{- $flags := index . 1 -}}
 {{- $_ := set $flags "known-cells" "/etc/ectobase/known-cells" -}}
 {{- $_ := set $flags "known-cells-configmap" (printf "ectobase-providers/%s-known-cells" (index . 0).Release.Name) -}}
-{{- if index . 2 }}{{ $_ := set $flags "cell-certificate-dir" "/etc/ectobase/cell-certificate" }}{{ end -}}
+{{- $_ := set $flags "cell-certificate-dir" "/etc/ectobase/cell-certificate" -}}
 {{- end -}}
 
-{{/* Their volumeMounts: <whether it connects to the cells>. */}}
+{{/* Their volumeMounts. */}}
 {{- define "ectobase.cellMounts" -}}
 - name: known-cells
   mountPath: /etc/ectobase/known-cells
   readOnly: true
-{{- if . }}
 - name: cell-certificate
   mountPath: /etc/ectobase/cell-certificate
   readOnly: true
-{{- end }}
 {{- end -}}
 
-{{/* Their volumes: (list $ "<the Secret, or empty>"). The Secret is optional: without
-it the provider serves central, and the cells once it is there. */}}
+{{/* Their volumes: (list $ "<the Secret>"). The Secret is optional, so that the provider
+starts without it, says that it is missing and exits, instead of a pod that waits. */}}
 {{- define "ectobase.cellVolumes" -}}
 - name: known-cells
   configMap:
     name: {{ (index . 0).Release.Name }}-known-cells
-{{- with index . 1 }}
 - name: cell-certificate
   secret:
-    secretName: {{ . }}
+    secretName: {{ index . 1 }}
     defaultMode: 0440
     optional: true
-{{- end }}
 {{- end -}}
 
 {{/* A NetworkPolicy's egress rules: egressPolicy.others. */}}

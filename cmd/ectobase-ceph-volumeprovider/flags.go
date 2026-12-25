@@ -120,7 +120,6 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	})
 	fs.StringVar(&c.ceph.AttachmentKeyType, "attachment-key-type", "", "cephx key type of the attachments' users (client.ecto-*): aes or aes256k; empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must allow it (auth_allowed_ciphers).")
 	fs.BoolVar(&c.ceph.ExperimentalWriterHandoff, "experimental-volume-writer-handoff", false, "Advertise live migration (eri.ectobase.dev/volume-writer-handoff), experimental: only on a Ceph release it was qualified on (20.2), with the hosts' kernels docs/operations.md lists. Off: core migrates no volume of the pool live.")
-	fs.BoolVar(&c.ceph.EnableDelegation, "enable-delegation", false, "Advertise delegation (eri.ectobase.dev/delegation): central may give a cell a range of a volume's epochs. Off: every call is central's. Before it is turned off, or the provider goes back to a version without it, every delegation must have ended (docs/operations.md).")
 	endBlocks := fs.Bool("end-fence-blocks", true, "End the block of a cut-off client once every OSD shows that it can write no more. For that the provider makes, for each pass, a cephx user with the right to every OSD (osd 'allow *'), and deletes it. Off: it makes no such user, and a block stays until the client's host says that no client is left, or an operator releases it (docs/operations.md).")
 	fs.IntVar(&c.ceph.FenceObligationLimit, "fence-obligation-limit", rbdruntime.DefaultFenceObligationLimit, "How many fence obligations may be outstanding for one cell, over every pool of the Ceph cluster, before the cell gets no new authority (docs/operations.md).")
 	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumeprovider dials it.")
@@ -139,8 +138,8 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 			return nil, fmt.Errorf("--fence-obligation-limit %d: must be at least 1", c.ceph.FenceObligationLimit)
 		}
 		c.ceph.KeepFenceBlocks = !*endBlocks
-		if err := c.cells.Check(); err != nil {
-			return nil, err
+		if c.cells.CertificateDir == "" || c.cells.KnownCells == "" || c.cells.ConfigMap.Name == "" {
+			return nil, errors.New("--cell-certificate-dir, --known-cells and --known-cells-configmap are required: the cells run and recover Machines by themselves, and the provider serves each of them directly")
 		}
 		q, err := resource.ParseQuantity(capacity)
 		if err != nil {

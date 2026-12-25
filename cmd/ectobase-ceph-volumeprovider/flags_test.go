@@ -24,6 +24,7 @@ import (
 var required = []string{
 	"--pool=ceph-a", "--provisioner=ceph.ectobase.dev", "--capacity=10Ti",
 	"--ceph-keyring=/etc/ceph/ceph.client.ectobase.keyring", "--ceph-pool=volumes",
+	"--cell-certificate-dir=/certs", "--known-cells=/known", "--known-cells-configmap=ns/known",
 }
 
 func TestParseFlags(t *testing.T) {
@@ -44,6 +45,9 @@ func TestParseFlags(t *testing.T) {
 	if !slices.Equal(ceph.PlainHTTPRegistries, []string{"reg:5000", "reg2:5000"}) {
 		t.Fatalf("plain-HTTP registries %v", ceph.PlainHTTPRegistries)
 	}
+	if c.cells.CertificateDir != "/certs" || c.cells.KnownCells != "/known" || c.cells.ConfigMap.String() != "ns/known" {
+		t.Fatalf("the cells %+v", c.cells)
+	}
 	if c.runtimeEndpoint != "unix:///run/ectobase/ceph-volume-runtime.sock" {
 		t.Fatalf("runtime endpoint %q", c.runtimeEndpoint)
 	}
@@ -52,8 +56,9 @@ func TestParseFlags(t *testing.T) {
 func TestParseFlagsRequired(t *testing.T) {
 	for i, flag := range required {
 		args := slices.Delete(slices.Clone(required), i, i+1)
-		if _, err := parseFlags(args); err == nil {
-			t.Errorf("parseFlags without %s succeeded", strings.SplitN(flag, "=", 2)[0])
+		name := strings.SplitN(flag, "=", 2)[0]
+		if _, err := parseFlags(args); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("parseFlags without %s: %v", name, err)
 		}
 	}
 }
@@ -71,7 +76,6 @@ func TestParseFlagsRejects(t *testing.T) {
 		"bad reachable-from": "--reachable-from=zone in a",
 		"unknown flag":       "--bogus",
 		"no obligations":     "--fence-obligation-limit=0",
-		"no known cells":     "--cell-certificate-dir=/certs",
 	}
 	for name, arg := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -97,8 +101,8 @@ func TestParseFlagsCoreDefaults(t *testing.T) {
 		o.MetricsBindAddress != "0" || o.ReachableFrom != nil || o.Labels != nil {
 		t.Fatalf("defaults %+v", o)
 	}
-	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout || c.ceph.EnableDelegation || c.ceph.KeepFenceBlocks ||
-		c.ceph.FenceObligationLimit != rbdruntime.DefaultFenceObligationLimit || c.cells.CertificateDir != "" {
+	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout || c.ceph.KeepFenceBlocks ||
+		c.ceph.FenceObligationLimit != rbdruntime.DefaultFenceObligationLimit {
 		t.Fatalf("ceph defaults %+v", c.ceph)
 	}
 }

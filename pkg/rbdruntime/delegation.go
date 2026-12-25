@@ -27,9 +27,6 @@ import (
 
 // Delegate records a cell's range of a volume's epochs.
 func (r *Runtime) Delegate(ctx context.Context, req *volumeruntimev1alpha1.DelegateRequest) (*volumeruntimev1alpha1.DelegateResponse, error) {
-	if !r.cfg.EnableDelegation {
-		return r.UnimplementedVolumeRuntimeServer.Delegate(ctx, req)
-	}
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
 		return nil, errClosed

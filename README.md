@@ -315,7 +315,6 @@ provider's cephx caps, host requirements, Fencing and egress.
 
 - No encryption, no QoS (QoS design: spec §7, client-side librbd
   `rbd_qos_*` settings), no snapshots or clones, no image cache across volumes.
-- Delegation to cells is off (`--enable-delegation`).
 - The VolumePlugin needs root and the `rbd` module: krbd, unlike the earlier
   qemu-storage-daemon node, cannot run unprivileged.
 - A mapping that meets a dead owner's lock fails until the provider's

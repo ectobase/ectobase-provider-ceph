@@ -26,7 +26,7 @@ const runtimesRounds = 12
 
 func twoRuntimes(t *testing.T) [2]*Runtime {
 	t.Helper()
-	return [2]*Runtime{newRuntimeWith(t, delegating(t)), newRuntimeWith(t, delegating(t))}
+	return [2]*Runtime{newRuntimeWith(t, testConfig(t)), newRuntimeWith(t, testConfig(t))}
 }
 
 // both runs f for each of two runtimes at once.

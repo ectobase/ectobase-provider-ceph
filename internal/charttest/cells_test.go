@@ -45,32 +45,26 @@ func egress(t *testing.T, objs []*unstructured.Unstructured, name string) string
 
 const deployment = charttest.Release + "-volumeprovider-a"
 
-// By default the volumeprovider serves central alone, does not advertise
-// delegation, and no policy limits what it connects to.
-func TestNoCellsByDefault(t *testing.T) {
-	objs := pool(t)
-	for _, a := range charttest.ContainerArgs(t, charttest.Find(t, objs, "Deployment", deployment), "volumeprovider") {
-		if strings.HasPrefix(a, "--cell-certificate-dir") || strings.HasPrefix(a, "--enable-delegation") {
-			t.Errorf("args have %s", a)
-		}
-	}
-	for _, o := range objs {
+// By default no policy limits what the volumeprovider connects to, and another PKI than
+// cert-manager makes its certificate.
+func TestDefaults(t *testing.T) {
+	for _, o := range pool(t) {
 		if o.GetKind() == "NetworkPolicy" || o.GetKind() == "Certificate" {
 			t.Errorf("the render has %s %s", o.GetKind(), o.GetName())
 		}
 	}
 }
 
-// Every volumeprovider has the ConfigMap of the cells it knows, also without delegation, as
-// it needs their CAs. It may read and update that one and no other. With delegation it has
-// the Secret with its pool's certificate, without which it starts too.
+// Every volumeprovider has the ConfigMap of the cells it knows, may read and update that one
+// and no other, and has the Secret with its pool's certificate, without which it starts too,
+// to say so.
 func TestCells(t *testing.T) {
 	const known = charttest.Release + "-known-cells"
 	objs := pool(t)
 	d := charttest.Find(t, objs, "Deployment", deployment)
 	volumes, paths := pod(t, d, "volumeprovider")
 	args := charttest.ContainerArgs(t, d, "volumeprovider")
-	for _, want := range []string{"--known-cells=" + paths["known-cells"], "--known-cells-configmap=" + providerNamespace + "/" + known} {
+	for _, want := range []string{"--known-cells=" + paths["known-cells"], "--known-cells-configmap=" + providerNamespace + "/" + known, "--cell-certificate-dir=" + paths["cell-certificate"]} {
 		if !slices.Contains(args, want) || strings.HasSuffix(want, "=") {
 			t.Errorf("args %q, want %s", args, want)
 		}
@@ -91,19 +85,13 @@ func TestCells(t *testing.T) {
 	}
 
 	const secret = deployment + "-cells"
-	objs = pool(t, "--set", "volumeprovider.enableDelegation=true,certManager.enabled=true")
-	d = charttest.Find(t, objs, "Deployment", deployment)
-	volumes, paths = pod(t, d, "volumeprovider")
-	if args := charttest.ContainerArgs(t, d, "volumeprovider"); !slices.Contains(args, "--cell-certificate-dir="+paths["cell-certificate"]) || paths["cell-certificate"] == "" {
-		t.Errorf("args %q do not name the certificate in %q", args, paths["cell-certificate"])
-	}
 	if name, _, _ := unstructured.NestedString(volumes["cell-certificate"], "secret", "secretName"); name != secret {
 		t.Errorf("the certificate is from Secret %q", name)
 	}
 	if optional, _, _ := unstructured.NestedBool(volumes["cell-certificate"], "secret", "optional"); !optional {
-		t.Error("the pod does not start, for central, without the Secret of its certificate")
+		t.Error("without the Secret of its certificate the pod waits, and the volumeprovider cannot say what is missing")
 	}
-	c := charttest.Find(t, objs, "Certificate", secret)
+	c := charttest.Find(t, pool(t, "--set", "certManager.enabled=true"), "Certificate", secret)
 	spec := c.Object["spec"].(map[string]any)
 	if spec["secretName"] != secret || c.GetNamespace() != providerNamespace || spec["commonName"] != "system:provider:volumepool/p" ||
 		fmt.Sprint(spec["subject"]) != "map[organizations:[ectobase:cell-providers]]" || fmt.Sprint(spec["usages"]) != "[digital signature client auth]" ||
@@ -111,19 +99,39 @@ func TestCells(t *testing.T) {
 		t.Errorf("the Certificate %s/%s: %v", c.GetNamespace(), c.GetName(), spec)
 	}
 	if out := charttest.RenderError(t, chart, "--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"`+strings.Repeat("p", 38)+`"}}]`,
-		"--set", "volumeprovider.enableDelegation=true,certManager.enabled=true"); !strings.Contains(out, "more than 64 characters") {
+		"--set", "certManager.enabled=true"); !strings.Contains(out, "more than 64 characters") {
 		t.Errorf("a pool with a name of 38 characters: %s", out)
 	}
 }
 
-func TestDelegationIsEnabledByABool(t *testing.T) {
-	args := charttest.ContainerArgs(t, charttest.Find(t, pool(t, "--set", "volumeprovider.enableDelegation=true"), "Deployment", deployment), "volumeprovider")
-	if !slices.Contains(args, "--enable-delegation=true") {
-		t.Errorf("args %q", args)
-	}
-	if out := charttest.RenderError(t, chart, "--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p"}}]`,
-		"--set-string", "volumeprovider.enableDelegation=false"); !strings.Contains(out, "volumeprovider.enableDelegation must be true or false") {
-		t.Errorf("the string false: %s", out)
+// In a cluster that lacks what a certificate comes from, the chart fails and names it; a pod
+// that never gets ready would not.
+func TestTheCertificatesAreRequired(t *testing.T) {
+	const secret = deployment + "-cells"
+	issued := []string{"--set", "certManager.enabled=true"}
+	onePool := []string{"--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p"}}]`}
+	hosts := []string{"--set", "volumeplugin.enabled=true", "--set-json", `volumeplugin.hosts=[{"name":"h1","node":"n1"},{"name":"h2","node":"n2"}]`}
+	for name, tc := range map[string]struct {
+		args      []string
+		namespace string
+		has       []string
+		want      string // "": it renders
+	}{
+		"no Secret":            {onePool, providerNamespace, []string{"Issuer/ectobase-provider-ca"}, "the Secret " + secret + " is not in ectobase-providers"},
+		"the Secret":           {onePool, providerNamespace, []string{"Secret/" + secret}, ""},
+		"no Issuer":            {slices.Concat(onePool, issued), providerNamespace, nil, "certManager.enabled needs the Issuer ectobase-provider-ca"},
+		"the Issuer":           {slices.Concat(onePool, issued), providerNamespace, []string{"Issuer/ectobase-provider-ca"}, ""},
+		"certManager a string": {slices.Concat(onePool, []string{"--set-string", "certManager.enabled=false"}), providerNamespace, nil, "certManager.enabled must be true or false"},
+		"one host without":     {hosts, charttest.Namespace, []string{"Secret/ectobase-volumeplugin-h1"}, "the Secret ectobase-volumeplugin-h2 is not in " + charttest.Namespace},
+		"every host with":      {hosts, charttest.Namespace, []string{"Secret/ectobase-volumeplugin-h1", "Secret/ectobase-volumeplugin-h2"}, ""},
+	} {
+		known := charttest.Render(t, chart, slices.Concat(onePool, issued, hosts)...)
+		args := slices.Concat(tc.args, charttest.Cluster(t, known, tc.namespace, tc.has...))
+		if tc.want == "" {
+			charttest.Render(t, chart, args...)
+		} else if out := charttest.RenderError(t, chart, args...); !strings.Contains(out, tc.want) {
+			t.Errorf("%s: %s", name, out)
+		}
 	}
 }
 

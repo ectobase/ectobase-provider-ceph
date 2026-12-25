@@ -414,11 +414,13 @@ spec:
           hostPath:
             path: /var/lib/ectobase/ceph-volumeplugin
             type: DirectoryOrCreate
-        # This host's certificate, and no other host's.
+        # This host's certificate, and no other host's. Optional, so that the plugin
+        # starts without it, says that it is missing and exits.
         - name: cert
           secret:
             secretName: ectobase-volumeplugin-host-1
             defaultMode: 0400
+            optional: true
         - name: dev
           hostPath:
             path: /dev
@@ -561,11 +563,13 @@ spec:
           hostPath:
             path: /var/lib/ectobase/ceph-volumeplugin
             type: DirectoryOrCreate
-        # This host's certificate, and no other host's.
+        # This host's certificate, and no other host's. Optional, so that the plugin
+        # starts without it, says that it is missing and exits.
         - name: cert
           secret:
             secretName: ectobase-volumeplugin-host-2
             defaultMode: 0400
+            optional: true
         - name: dev
           hostPath:
             path: /dev
@@ -630,6 +634,7 @@ spec:
             - "--blocklist-duration=2h30m"
             - "--call-timeout=30s"
             - "--capacity=100Gi"
+            - "--cell-certificate-dir=/etc/ectobase/cell-certificate"
             - "--ceph-conf=/etc/ceph/ceph.conf"
             - "--ceph-keyring=/etc/ceph/keyring"
             - "--ceph-pool=ectobase"
@@ -710,6 +715,9 @@ spec:
             - name: known-cells
               mountPath: /etc/ectobase/known-cells
               readOnly: true
+            - name: cell-certificate
+              mountPath: /etc/ectobase/cell-certificate
+              readOnly: true
       volumes:
         - name: ceph-conf
           secret:
@@ -727,6 +735,11 @@ spec:
         - name: known-cells
           configMap:
             name: ectobase-provider-ceph-known-cells
+        - name: cell-certificate
+          secret:
+            secretName: ectobase-provider-ceph-volumeprovider-ceph-a-cells
+            defaultMode: 0440
+            optional: true
 ---
 # Source: ectobase-provider-ceph/templates/register.yaml
 apiVersion: batch/v1

@@ -20,6 +20,8 @@ import (
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/computelet"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 )
 
 // TestRun: the agent serves a VolumePlugin that passes the computelet's endpoint
@@ -33,11 +35,17 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
-	c, err := parseFlags([]string{"--endpoint=unix://" + filepath.Join(dir, "run", "vn.sock"), "--state-dir=" + filepath.Join(dir, "state")})
+	certFile, keyFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	c, err := parseFlags([]string{"--endpoint=unix://" + filepath.Join(dir, "run", "vn.sock"), "--state-dir=" + filepath.Join(dir, "state"), "--cert-file=" + certFile, "--key-file=" + keyFile})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.node.RunDir = filepath.Join(dir, "boot")
+	// Without its certificate it does not serve, and says which file is missing.
+	if err := run(t.Context(), c, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "--cert-file") || !strings.Contains(err.Error(), certFile) {
+		t.Fatalf("run without a certificate: %v", err)
+	}
+	eritest.NewCell(t).IssuePlugin(t, "host-a", dir)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, c, slog.New(slog.DiscardHandler)) }()

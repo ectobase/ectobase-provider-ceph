@@ -220,28 +220,28 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		"--capacity=10Gi", "--resync-interval=1s",
 		"--known-cells=" + t.TempDir(), "--known-cells-configmap=" + runtimev1alpha1.ProviderNamespace + "/" + charttest.Release + "-known-cells",
 		"--ceph-conf=" + ceph.ConfPath, "--ceph-keyring=" + ceph.KeyringPath, "--ceph-pool=" + ceph.Pool,
-		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock")}
-	alone, err := parseFlags(args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := parseFlags(append(args, "--enable-delegation", "--cell-certificate-dir="+inCell.Provider))
+		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock"),
+		"--cell-certificate-dir=" + inCell.Provider}
+	cfg, err := parseFlags(args)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// The provider never creates its pool: without cells to serve it refuses to
-	// start while the pool is missing, unregistered, or registers another identity.
-	if code := start(ctx, alone); code != 1 {
-		t.Fatalf("start without the VolumePool: exit %d, want 1", code)
-	}
-	unregistered := *alone
-	unregistered.options.Pool = "pool-unregistered"
-	if err := c.Create(ctx, &storagev1alpha1.VolumePool{ObjectMeta: metav1.ObjectMeta{Name: unregistered.options.Pool}}); err != nil {
+	// The provider never creates its pool, and says when the pool is missing,
+	// unregistered, or registers another identity.
+	asProvider, err := restConfig(kubeconfig)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if code := start(ctx, &unregistered); code != 1 {
-		t.Fatalf("start with no identity registered: exit %d, want 1", code)
+	if _, err := registeredPool(ctx, asProvider, pool); err == nil {
+		t.Fatal("a VolumePool that is missing passes for registered")
+	}
+	const unregistered = "pool-unregistered"
+	if err := c.Create(ctx, &storagev1alpha1.VolumePool{ObjectMeta: metav1.ObjectMeta{Name: unregistered}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registeredPool(ctx, asProvider, unregistered); err == nil {
+		t.Fatal("a VolumePool without an identity passes for registered")
 	}
 	// The chart's Job registers the identity: it creates the pool, and
 	// registers a changed identity on the same one. It registers no other
@@ -265,8 +265,8 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	if err := c.Update(ctx, vp); err != nil {
 		t.Fatal(err)
 	}
-	if code := start(ctx, alone); code != 1 {
-		t.Fatalf("start with another identity registered: exit %d, want 1", code)
+	if _, err := registeredPool(ctx, asProvider, pool); err == nil {
+		t.Fatal("a VolumePool with another identity passes for registered")
 	}
 	for range 2 { // an upgrade, and one that changes nothing
 		if err := run(registering, pool); err != nil {

@@ -45,6 +45,9 @@ func TestVolumepluginPerHost(t *testing.T) {
 		if s, _, _ := unstructured.NestedString(volume(t, d, "cert"), "secret", "secretName"); s != "ectobase-volumeplugin-"+host || mount(c, "cert")["mountPath"] != "/etc/ectobase/volumeplugin" {
 			t.Errorf("%s's certificate is of Secret %q, mounted %v", host, s, mount(c, "cert"))
 		}
+		if optional, _, _ := unstructured.NestedBool(volume(t, d, "cert"), "secret", "optional"); !optional {
+			t.Errorf("without the Secret of %s's certificate the pod waits, and the plugin cannot say what is missing", host)
+		}
 		const state = "/var/lib/ectobase/ceph-volumeplugin"
 		if p := hostPath(t, volume(t, d, "state")); p != state || mount(c, "state")["mountPath"] != state {
 			t.Errorf("%s's state is on %q, mounted %v", host, p, mount(c, "state"))

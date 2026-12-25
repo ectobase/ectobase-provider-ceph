@@ -33,7 +33,7 @@ type crossing struct {
 
 func newCrossing(t *testing.T) *crossing {
 	t.Helper()
-	c := &crossing{rt: newRuntimeWith(t, delegating(t))}
+	c := &crossing{rt: newRuntimeWith(t, testConfig(t))}
 	c.vol, c.from = newDelegated(t, c.rt, "cell-"+randHex(4))
 	c.src = cellHolder(t, c.rt, c.vol, c.from, 11, testHostAddr)
 	c.to = newDelegation("cell-" + randHex(4))
@@ -245,7 +245,7 @@ func TestAHalfPromotedTargetOfAnotherCell(t *testing.T) {
 // that never reached the backend. A half promoted target inside the active one, of a
 // migration in the first cell, is not its concern.
 func TestTheEndOfAnUnknownDelegationCutsNobodyOff(t *testing.T) {
-	rt := newRuntimeWith(t, delegating(t))
+	rt := newRuntimeWith(t, testConfig(t))
 	id, d := newDelegated(t, rt, "cell-"+randHex(4))
 	src := cellHolder(t, rt, id, d, 11, testHostAddr)
 	pub := cellPublish(id, d, 12)

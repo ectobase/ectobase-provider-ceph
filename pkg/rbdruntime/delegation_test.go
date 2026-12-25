@@ -92,18 +92,12 @@ func cellUnpublish(id string, d *corev1alpha1.Delegation, held *volumeruntimev1a
 	return &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: held.GetAttachmentId(), VolumeId: id, Epoch: held.GetEpoch(), Delegation: refOf(d)}
 }
 
-func delegating(t testing.TB) Config {
-	cfg := testConfig(t)
-	cfg.EnableDelegation = true
-	return cfg
-}
-
 // TestReleaseOfABaseGrantNeedsTheCellsHosts: central's release of the base grant
 // is refused, and cuts nobody off, while a host holds an attachment of the range.
 // The cell releases it, or central's Fence of the range ends it; the obligations
 // of writers fenced before stay.
 func TestReleaseOfABaseGrantNeedsTheCellsHosts(t *testing.T) {
-	rt := newRuntimeWith(t, delegating(t))
+	rt := newRuntimeWith(t, testConfig(t))
 	id, d := newDelegated(t, rt, "cell-"+randHex(4))
 	first := cellHolder(t, rt, id, d, 11, testHostAddr)
 	img := lockerWriter(t, authorizeAgain(t, rt, first), id)
@@ -155,7 +149,7 @@ func authorizeAgain(t testing.TB, rt *Runtime, req *volumeruntimev1alpha1.Author
 // TestDelegateNeedsNamesTheCellCanUse: a base attachment id whose cell
 // attachments would be no valid cephx users.
 func TestDelegateNeedsNamesTheCellCanUse(t *testing.T) {
-	rt := newRuntimeWith(t, delegating(t))
+	rt := newRuntimeWith(t, testConfig(t))
 	d := newDelegation("cell")
 	d.BaseAttachmentId = strings.Repeat("a", 61)
 	_, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: newReadyVolume(t, rt), Delegation: d})
@@ -166,7 +160,7 @@ func TestDelegateNeedsNamesTheCellCanUse(t *testing.T) {
 // failure of Ceph's, reach a cell as a reason, without their text; central
 // gets it.
 func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
-	rt := newRuntimeWith(t, delegating(t))
+	rt := newRuntimeWith(t, testConfig(t))
 	id, d := newDelegated(t, rt, "cell-"+randHex(4))
 	pub := cellPublish(id, d, 11)
 	if _, err := rt.Publish(t.Context(), pub); err != nil {

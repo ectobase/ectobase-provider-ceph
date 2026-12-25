@@ -4,11 +4,14 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
-# true: cert-manager issues each pool's certificate for the cells
-# (volumeprovider.enableDelegation), with the Issuer ectobase-provider-ca that core's
-# central chart makes. A pool's name then has at most 37 characters. false: another PKI
-# fills the Secrets, tls.crt and tls.key, with the name system:provider:volumepool/<pool>
-# and the group ectobase:cell-providers. A renewed one needs no restart. A bool.
+# Each pool's certificate, with which its volumeprovider reaches the cells, in the Secret
+# <release>-volumeprovider-<name>-cells of ectobase-providers. It is required. true:
+# cert-manager issues it, with the Issuer ectobase-provider-ca that core's central chart
+# makes. A pool's name then has at most 37 characters. false: another PKI fills the
+# Secrets before the install, tls.crt and tls.key, with the name
+# system:provider:volumepool/<pool> and the group ectobase:cell-providers. Without the
+# Issuer or the Secret the install fails and says so. A renewed certificate needs no
+# restart. A bool.
 certManager:
   enabled: false
 
@@ -17,10 +20,9 @@ certManager:
 # each runs as its own ServiceAccount <release>-volumeprovider-<name> there.
 # A Job after every install and upgrade registers that identity on the
 # VolumePool (named flags.pool), which it creates if there is none and never
-# deletes; the provider exits until it has, so do not install with helm's
-# --wait, which holds the Job back. Install the release in another namespace
-# than ectobase-providers: central lets no identity of that one register a
-# provider. Each entry's flags are merged over
+# deletes; central takes nothing from the provider until it has. Install the
+# release in another namespace than ectobase-providers: central lets no
+# identity of that one register a provider. Each entry's flags are merged over
 # volumeprovider.flags; its ceph.conf and keyring come from Secrets of
 # ectobase-providers (keys "ceph.conf" and "keyring").
 #   - name: ceph-a
@@ -33,20 +35,14 @@ certManager:
 #       ceph-pool: ectobase
 #       ceph-user: ectobase
 #
-# Which cells there are the volumeproviders read in central, from the ComputeCells: their
-# addresses, host ranges and CAs, also those of the cells that they do not serve
-# directly, since a cell's hosts sign with its CA that they let go of a volume. They keep
-# them in the ConfigMap <release>-known-cells of ectobase-providers.
+# The volumeproviders serve every cell directly, besides central, so that a cell recovers
+# its Machines on its own (core's docs/deployment.md, "A provider that serves cells
+# directly"). Which cells there are they read in central, from the ComputeCells: their
+# addresses, host ranges and CAs. A cell's hosts sign with its CA that they let go of a
+# volume. They keep the cells in the ConfigMap <release>-known-cells of ectobase-providers.
 volumePools: []
 volumeprovider:
   image: ectobase-ceph-volumeprovider
-  # true: --enable-delegation. The provider then advertises delegation, central lets its
-  # cells recover Machines on their own, and the volumeprovider serves every cell
-  # directly, besides central (core's docs/deployment.md, "A provider that serves cells
-  # directly"). For that each pool needs a certificate, in the Secret
-  # <release>-volumeprovider-<name>-cells of ectobase-providers (certManager). Never turn
-  # it off while delegations exist. A bool.
-  enableDelegation: false
   # Where the volumeprovider may read Secrets: the pull Secret a sourced
   # Volume names (spec.source.image.pullSecretRef), read in the Volume's
   # namespace when its import starts. Nothing else reads Secrets.
@@ -138,7 +134,8 @@ volumeplugin:
   # system:volumeplugin:<name>, O ectobase:volume-plugins, extended key usage
   # code signing; core's docs/deployment.md). It signs what the host says when it
   # lets go of a volume, so whoever has its key can free the host's volumes for
-  # another writer. A renewed certificate needs no restart.
+  # another writer. It is required: without one of the Secrets the install fails
+  # and says so. A renewed certificate needs no restart.
   hosts: []
   # - name: host-1
   #   node: worker-1

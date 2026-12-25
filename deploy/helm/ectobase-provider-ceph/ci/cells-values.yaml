@@ -1,5 +1,5 @@
-# A VolumePool whose volumeprovider serves the cells directly, with a certificate of
-# cert-manager, and connects only to what is named here.
+# A VolumePool whose volumeprovider has a certificate of cert-manager for the cells, and
+# connects only to what is named here.
 certManager:
   enabled: true
 volumePools:
@@ -11,8 +11,6 @@ volumePools:
       provisioner: ceph.ectobase.dev
       capacity: 100Gi
       ceph-pool: ectobase
-volumeprovider:
-  enableDelegation: true
 egressPolicy:
   enabled: true
   others:

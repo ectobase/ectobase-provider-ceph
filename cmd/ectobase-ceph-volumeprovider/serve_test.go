@@ -80,8 +80,19 @@ func TestServeRuntime(t *testing.T) {
 	}
 }
 
-// TestStartWithoutCentral: a provider that serves cells serves while central
-// cannot be reached; one that serves none ends, as it has nothing to do.
+// TestStartNeedsTheCertificate: a provider without its certificate for the cells ends at
+// its start.
+func TestStartNeedsTheCertificate(t *testing.T) {
+	c, err := parseFlags(append(slices.Clone(required), "--cell-certificate-dir="+t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := start(t.Context(), c); code != 1 {
+		t.Fatalf("exit %d, want 1", code)
+	}
+}
+
+// TestStartWithoutCentral: the provider serves while central cannot be reached.
 func TestStartWithoutCentral(t *testing.T) {
 	c := cephtest.Shared(t)
 	dir, err := os.MkdirTemp("/tmp", "vpl-")
@@ -107,15 +118,8 @@ func TestStartWithoutCentral(t *testing.T) {
 	args := []string{"--kubeconfig=" + kubeconfig, "--pool=vpool-a", "--provisioner=p", "--capacity=1Ti", "--ceph-conf=" + c.ConfPath, "--ceph-keyring=" + c.KeyringPath,
 		"--ceph-pool=" + c.Pool, "--state-dir=" + t.TempDir(), "--runtime-endpoint=" + endpoint}
 
-	alone, err := parseFlags(args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if code := start(t.Context(), alone); code != 1 {
-		t.Fatalf("without cells: exit %d, want 1", code)
-	}
-
-	with, err := parseFlags(append(args, "--cell-certificate-dir="+dir, "--known-cells="+dir, "--known-cells-configmap=ns/known", "--enable-delegation"))
+	eritest.NewCell(t).IssuePlugin(t, "any", dir) // no cell answers that would ask whose it is
+	with, err := parseFlags(append(args, "--cell-certificate-dir="+dir, "--known-cells="+dir, "--known-cells-configmap=ns/known"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +130,7 @@ func TestStartWithoutCentral(t *testing.T) {
 	for run([]string{"probe", "--endpoint=" + endpoint}) != 0 {
 		select {
 		case code := <-ended:
-			t.Fatalf("with cells: exit %d while central is unreachable", code)
+			t.Fatalf("exit %d while central is unreachable", code)
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
@@ -136,11 +140,11 @@ func TestStartWithoutCentral(t *testing.T) {
 	}
 	select {
 	case code := <-ended:
-		t.Fatalf("with cells: exit %d while central is unreachable", code)
+		t.Fatalf("exit %d while central is unreachable", code)
 	default:
 	}
 	stop()
 	if code := <-ended; code != 0 {
-		t.Fatalf("with cells: exit %d at its end, want 0", code)
+		t.Fatalf("exit %d at its end, want 0", code)
 	}
 }

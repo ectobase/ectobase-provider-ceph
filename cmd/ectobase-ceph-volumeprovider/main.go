@@ -8,12 +8,14 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -52,7 +54,7 @@ func run(args []string) int {
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false] [--known-cells=DIR --known-cells-configmap=NS/NAME [--cell-certificate-dir=DIR --enable-delegation]]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH --cell-certificate-dir=DIR --known-cells=DIR --known-cells-configmap=NS/NAME [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider register --pool=POOL --service-account=NAME [--kubeconfig=PATH]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)")
@@ -74,9 +76,15 @@ const registrationRetry = 30 * time.Second
 // status.
 func start(ctx context.Context, c *config) int {
 	log := ctrl.Log.WithName("setup")
+	// Every new connection to a cell reads it again. One that is missing at the start
+	// was forgotten, or is not issued yet: say so, instead of serving no cell.
+	_, err := tls.LoadX509KeyPair(filepath.Join(c.cells.CertificateDir, "tls.crt"), filepath.Join(c.cells.CertificateDir, "tls.key"))
+	if err != nil {
+		log.Error(err, "the certificate with which the provider reaches the cells (--cell-certificate-dir)")
+		return 1
+	}
 	c.findCells()
 	opts := c.options
-	var err error
 	if opts.Config, err = restConfig(c.kubeconfig); err != nil {
 		log.Error(err, "loading central's kubeconfig")
 		return 1
@@ -85,22 +93,17 @@ func start(ctx context.Context, c *config) int {
 		_, err := registeredPool(ctx, opts.Config, opts.Pool)
 		return err
 	}
-	if c.cells.CertificateDir != "" {
-		// The cells are served whatever central says, or while it says nothing:
-		// it refuses what a provider without a registration writes there.
-		go func() {
-			for err := registered(); err != nil && ctx.Err() == nil; err = registered() {
-				log.Error(err, "checking the pool's registration in central; the cells are served all the same", "retryAfter", registrationRetry)
-				select {
-				case <-ctx.Done():
-				case <-time.After(registrationRetry):
-				}
+	// The cells are served whatever central says, or while it says nothing:
+	// it refuses what a provider without a registration writes there.
+	go func() {
+		for err := registered(); err != nil && ctx.Err() == nil; err = registered() {
+			log.Error(err, "checking the pool's registration in central; the cells are served all the same", "retryAfter", registrationRetry)
+			select {
+			case <-ctx.Done():
+			case <-time.After(registrationRetry):
 			}
-		}()
-	} else if err := registered(); err != nil {
-		log.Error(err, "checking the pool's registration")
-		return 1
-	}
+		}
+	}()
 	fenceObligationLimit.Set(float64(c.ceph.FenceObligationLimit))
 	c.ceph.Log = slog.New(logr.ToSlogHandler(ctrl.Log.WithName("rbdruntime")))
 	if c.ceph.FenceIncident, c.ceph.FenceIntegrity, err = incidentReporter(ctx, opts.Config, c.options.Pool); err != nil {
@@ -134,8 +137,8 @@ func start(ctx context.Context, c *config) int {
 	return 0
 }
 
-// findCells sets up what finds the cells through central. Also without a certificate for
-// them: the CAs that their hosts' release statements are checked with are theirs.
+// findCells sets up what finds the cells through central. The CAs that their hosts'
+// release statements are checked with are theirs too.
 func (c *config) findCells() {
 	cells := providercell.New(c.cells)
 	c.options.Cells = cells
