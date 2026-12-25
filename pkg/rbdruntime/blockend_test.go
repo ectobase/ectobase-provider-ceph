@@ -20,8 +20,8 @@ import (
 
 // The tests of a block's own end (blockend.go) name the steps as it does. The record,
 // the users and the blocklist are the test cluster's. The secrets turn over, and the
-// OSDs answer, as the test says. No test here shows that a real client writes nothing
-// after the end of its block: that takes a VM, whose kernel has the volume mapped.
+// OSDs answer, as the test says. That a client which was cut off writes nothing, also
+// after the end of its block, is the VM test's (nix/vmtest/block-ends.py, make test-vm-block-ends).
 
 // scriptedCeph is ticketCeph as a test wants it.
 type scriptedCeph struct {
