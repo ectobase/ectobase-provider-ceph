@@ -165,8 +165,7 @@ type Config struct {
 	AttachmentKeyType string
 	// CellCA returns the CA of the ComputeCell with that UID: a certificate of
 	// it speaks for the cell's hosts when they let go of a volume
-	// (statement.go). It is the operator's configuration, asked at every
-	// release. Nil, or an error: no statement of the cell's hosts counts, and
+	// (statement.go). It is asked at every release. Nil, or an error: no statement of the cell's hosts counts, and
 	// their attachments end only by a Fence.
 	CellCA func(cellUID string) (*x509.CertPool, error)
 	// ExperimentalWriterHandoff advertises live migration

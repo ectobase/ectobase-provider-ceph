@@ -1,5 +1,7 @@
-# A VolumePool whose volumeprovider serves two cells directly, and connects
-# only to them and to what it names.
+# A VolumePool whose volumeprovider serves the cells directly, with a certificate of
+# cert-manager, and connects only to what is named here.
+certManager:
+  enabled: true
 volumePools:
   - name: ceph-a
     cephConfSecret: ceph-conf
@@ -9,21 +11,11 @@ volumePools:
       provisioner: ceph.ectobase.dev
       capacity: 100Gi
       ceph-pool: ectobase
-    cells:
-      - name: cell-a
-        uid: 6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01
-        hostRanges: [10.1.0.0/24, "fd00:1::/64"]
-        kubeconfigSecret: ceph-a-cell-a
-        api: {cidr: 172.18.0.2/32, port: 30443}
-      - name: cell-b
-        uid: 6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a02
-        hostRanges: [10.2.0.0/24]
-        kubeconfigSecret: ceph-a-cell-b
-        api: {cidr: 172.18.0.3/32, port: 30443}
 volumeprovider:
   enableDelegation: true
 egressPolicy:
   enabled: true
   others:
+    # Central, Ceph and the cells.
     - to:
         - ipBlock: {cidr: 172.18.0.0/16}

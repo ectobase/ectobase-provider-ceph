@@ -4,7 +4,6 @@
 package main
 
 import (
-	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
@@ -28,11 +26,12 @@ import (
 const defaultRuntimeEndpoint = "unix:///run/ectobase/ceph-volume-runtime.sock"
 
 // config is the parsed command line. The volumeprovider options lack
-// central's config and the VolumeRuntime connection, which main builds.
+// central's config, the cells and the VolumeRuntime connection, which main builds.
 type config struct {
 	kubeconfig      string
 	runtimeEndpoint string
 	options         volumeprovider.Options
+	cells           providercell.Config
 	ceph            rbdruntime.Config
 	zap             zap.Options
 }
@@ -51,9 +50,8 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs := flag.NewFlagSet("ectobase-ceph-volumeprovider", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
-	var capacity, poolLabels, reachableFrom, cells string
+	var capacity, poolLabels, reachableFrom string
 	var leaderElect bool
-	var cellCAs providercell.CAs
 
 	// Core's volumeprovider flags, as cmd/ectobase-volumeprovider names them.
 	fs.StringVar(&c.kubeconfig, "kubeconfig", "", "Kubeconfig of central; empty uses the in-cluster config or $KUBECONFIG.")
@@ -69,8 +67,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs.StringVar(&c.options.LeaderElectionNamespace, "leader-election-namespace", runtimev1alpha1.ProviderNamespace, "Namespace of the leader-election Lease in central: the providers' namespace, which the provider runs in.")
 	fs.StringVar(&c.options.ProviderLeaseNamespace, "provider-lease-namespace", runtimev1alpha1.DefaultProviderLeaseNamespace, "Namespace of the provider Lease in central (volume-pool.<pool>), which the provider renews while it assesses the hosts.")
 	fs.StringVar(&c.options.MetricsBindAddress, "metrics-bind-address", "0", "Address the metrics endpoint binds to; 0 disables it.")
-	fs.Var(&cellCAs, "cell-ca", "The CA of a cell, <ComputeCell UID>=<PEM file>; repeatable, once per cell. A certificate of it speaks for the cell's hosts when they let go of a volume; without it their attachments end only by a Fence. The file is read again at every release.")
-	fs.StringVar(&cells, "cells-config", "", "File with the cells this volumeprovider serves directly (YAML: cells: [{name, uid, kubeconfig, hostRanges}]); empty serves central alone. With cells the provider also starts, and goes on, while central is unreachable.")
+	c.cells.BindFlags(fs)
 
 	// The Ceph backend.
 	fs.StringVar(&c.ceph.ConfPath, "ceph-conf", "/etc/ceph/ceph.conf", "ceph.conf of the cluster.")
@@ -142,17 +139,8 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 			return nil, fmt.Errorf("--fence-obligation-limit %d: must be at least 1", c.ceph.FenceObligationLimit)
 		}
 		c.ceph.KeepFenceBlocks = !*endBlocks
-		if err := cellCAs.Check(); err != nil {
-			return nil, fmt.Errorf("--cell-ca: %w", err)
-		}
-		if cellCAs.String() != "" {
-			c.ceph.CellCA = func(uid string) (*x509.CertPool, error) { return cellCAs.Roots(types.UID(uid)) }
-		}
-		if cells != "" {
-			var err error
-			if c.options.Cells, err = providercell.Load(cells); err != nil {
-				return nil, fmt.Errorf("--cells-config: %w", err)
-			}
+		if err := c.cells.Check(); err != nil {
+			return nil, err
 		}
 		q, err := resource.ParseQuantity(capacity)
 		if err != nil {

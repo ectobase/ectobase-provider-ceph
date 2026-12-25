@@ -36,6 +36,21 @@ metadata:
     ectobase.dev/volume-pool: ceph-a
 
 ---
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
+# The cells that the release's volumeproviders know, one record for all its pools.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ectobase-provider-ceph-known-cells
+  namespace: ectobase-providers
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumeprovider
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+
+---
 # Source: ectobase-provider-ceph/templates/register.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -168,6 +183,25 @@ rules:
     verbs: ["create"]
 
 ---
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ectobase-provider-ceph-known-cells
+  namespace: ectobase-providers
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumeprovider
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["ectobase-provider-ceph-known-cells"]
+    verbs: ["get", "update"]
+
+---
 # Source: ectobase-provider-ceph/templates/register.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -228,6 +262,28 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: ectobase-provider-ceph-volumeprovider-ceph-a-leader-election
+subjects:
+  - kind: ServiceAccount
+    name: ectobase-provider-ceph-volumeprovider-ceph-a
+    namespace: ectobase-providers
+
+---
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ectobase-provider-ceph-known-cells
+  namespace: ectobase-providers
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumeprovider
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: ectobase-provider-ceph-known-cells
 subjects:
   - kind: ServiceAccount
     name: ectobase-provider-ceph-volumeprovider-ceph-a
@@ -574,11 +630,11 @@ spec:
             - "--blocklist-duration=2h30m"
             - "--call-timeout=30s"
             - "--capacity=100Gi"
-            - "--cell-ca=6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01=/etc/ectobase/cell-ca/6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01/ca.crt"
             - "--ceph-conf=/etc/ceph/ceph.conf"
             - "--ceph-keyring=/etc/ceph/keyring"
             - "--ceph-pool=ectobase"
             - "--ceph-user=ectobase"
+            - "--end-fence-blocks=true"
             - "--experimental-volume-writer-handoff=false"
             - "--fence-session-grace=10s"
             - "--handover-deadline=5s"
@@ -587,6 +643,8 @@ spec:
             - "--import-throughput-grace=1m"
             - "--import-throughput-window=1m"
             - "--import-timeout=6h"
+            - "--known-cells=/etc/ectobase/known-cells"
+            - "--known-cells-configmap=ectobase-providers/ectobase-provider-ceph-known-cells"
             - "--leader-elect=true"
             - "--leader-election-namespace=ectobase-providers"
             - "--lock-timeout=30s"
@@ -649,8 +707,8 @@ spec:
               mountPath: /run/ectobase
             - name: tmp
               mountPath: /tmp
-            - name: cell-ca-0
-              mountPath: /etc/ectobase/cell-ca/6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01
+            - name: known-cells
+              mountPath: /etc/ectobase/known-cells
               readOnly: true
       volumes:
         - name: ceph-conf
@@ -666,11 +724,9 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
-        - name: cell-ca-0
-          secret:
-            secretName: ceph-a-cell-a-ca
-            items: [{key: ca.crt, path: ca.crt}]
-            defaultMode: 0440
+        - name: known-cells
+          configMap:
+            name: ectobase-provider-ceph-known-cells
 ---
 # Source: ectobase-provider-ceph/templates/register.yaml
 apiVersion: batch/v1

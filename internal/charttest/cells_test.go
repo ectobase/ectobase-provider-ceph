@@ -5,29 +5,18 @@ package charttest_test
 
 import (
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"sigs.k8s.io/yaml"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/charttest"
 )
 
-// uidA and uidB are the ComputeCells' UIDs in the cells below.
-const uidA, uidB = "6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01", "6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a02"
-
-// twoCells is a list of two cells, as JSON.
-const twoCells = `[{"name":"cell-a","uid":"` + uidA + `","hostRanges":["10.1.0.0/24","fd00:1::/64"],"kubeconfigSecret":"s-a","api":{"cidr":"172.18.0.2/32","port":30443}},` +
-	`{"name":"cell-b","uid":"` + uidB + `","hostRanges":["10.2.0.0/24"],"kubeconfigSecret":"s-b","api":{"cidr":"172.18.0.3/32","port":30443}}]`
-
-// pod returns a Deployment's pod annotations, its volumes by name and the
-// container's mount paths by volume.
-func pod(t *testing.T, d *unstructured.Unstructured, container string) (annotations map[string]string, volumes map[string]map[string]any, paths map[string]string) {
+// pod returns a Deployment's volumes by name, and the container's mount paths by volume.
+func pod(t *testing.T, d *unstructured.Unstructured, container string) (volumes map[string]map[string]any, paths map[string]string) {
 	t.Helper()
-	annotations, _, _ = unstructured.NestedStringMap(d.Object, "spec", "template", "metadata", "annotations")
 	volumes, paths = map[string]map[string]any{}, map[string]string{}
 	vs, _, _ := unstructured.NestedSlice(d.Object, "spec", "template", "spec", "volumes")
 	for _, v := range vs {
@@ -40,72 +29,7 @@ func pod(t *testing.T, d *unstructured.Unstructured, container string) (annotati
 			paths[m["name"].(string)] = m["mountPath"].(string)
 		}
 	}
-	return annotations, volumes, paths
-}
-
-// requireCells requires that the Deployment reads the ConfigMap's cells, and
-// that every cell's kubeconfig is in the mounted directory of its own Secret.
-func requireCells(t *testing.T, objs []*unstructured.Unstructured, d *unstructured.Unstructured, container, configMap string, secrets map[string]string) {
-	t.Helper()
-	_, volumes, paths := pod(t, d, container)
-	if !slices.Contains(charttest.ContainerArgs(t, d, container), "--cells-config="+paths["cells-config"]+"/cells.yaml") {
-		t.Errorf("args %q do not name the cells' file in %q", charttest.ContainerArgs(t, d, container), paths["cells-config"])
-	}
-	if name, _, _ := unstructured.NestedString(volumes["cells-config"], "configMap", "name"); name != configMap {
-		t.Errorf("the cells' file is from ConfigMap %q, want %s", name, configMap)
-	}
-	cm := charttest.Find(t, objs, "ConfigMap", configMap)
-	if cm.GetNamespace() != d.GetNamespace() {
-		t.Errorf("the ConfigMap is in %s, the pod in %s", cm.GetNamespace(), d.GetNamespace())
-	}
-	data, _, _ := unstructured.NestedString(cm.Object, "data", "cells.yaml")
-	// What core's providercell.Load reads, strictly.
-	var file struct {
-		Cells []struct {
-			Name       string   `json:"name"`
-			UID        string   `json:"uid"`
-			Kubeconfig string   `json:"kubeconfig"`
-			HostRanges []string `json:"hostRanges"`
-		} `json:"cells"`
-	}
-	if err := yaml.UnmarshalStrict([]byte(data), &file); err != nil {
-		t.Fatalf("%v:\n%s", err, data)
-	}
-	if len(file.Cells) != len(secrets) {
-		t.Fatalf("%d cells, want %d", len(file.Cells), len(secrets))
-	}
-	uids := map[string]string{"cell-a": uidA, "cell-b": uidB}
-	ranges := map[string][]string{"cell-a": {"10.1.0.0/24", "fd00:1::/64"}, "cell-b": {"10.2.0.0/24"}}
-	for _, c := range file.Cells {
-		if c.UID != uids[c.Name] || !slices.Equal(c.HostRanges, ranges[c.Name]) {
-			t.Errorf("cell %+v", c)
-		}
-		v := "cell-" + c.Name
-		if secret, _, _ := unstructured.NestedString(volumes[v], "secret", "secretName"); secret != secrets[c.Name] || c.Kubeconfig != paths[v]+"/kubeconfig" {
-			t.Errorf("cell %s: kubeconfig %s, Secret %q mounted at %q", c.Name, c.Kubeconfig, secret, paths[v])
-		}
-		// Another cell, and central, are served without it.
-		if optional, _, _ := unstructured.NestedBool(volumes[v], "secret", "optional"); !optional {
-			t.Errorf("the pod does not start without the Secret of cell %s", c.Name)
-		}
-	}
-}
-
-// refusals are lists of cells that core's providercell.Validate refuses, or
-// that lack their Secret, and what the render says.
-var refusals = map[string]struct{ cells, want string }{
-	"no name":        {`[{"uid":"u","hostRanges":["10.1.0.0/24"],"kubeconfigSecret":"s"}]`, "[0].name is required"},
-	"a bad name":     {`[{"name":"../a","uid":"u","hostRanges":["10.1.0.0/24"],"kubeconfigSecret":"s"}]`, "is no ComputeCell's name"},
-	"no UID":         {`[{"name":"a","hostRanges":["10.1.0.0/24"],"kubeconfigSecret":"s"}]`, "[0] (a): uid is required"},
-	"no ranges":      {`[{"name":"a","uid":"u","kubeconfigSecret":"s"}]`, "[0] (a): hostRanges is required"},
-	"empty ranges":   {`[{"name":"a","uid":"u","hostRanges":[],"kubeconfigSecret":"s"}]`, "[0] (a): hostRanges is required"},
-	"ranges as text": {`[{"name":"a","uid":"u","hostRanges":"10.1.0.0/24","kubeconfigSecret":"s"}]`, "hostRanges must be a list"},
-	"an address":     {`[{"name":"a","uid":"u","hostRanges":["10.1.0.1"],"kubeconfigSecret":"s"}]`, `"10.1.0.1" is no prefix`},
-	"no Secret":      {`[{"name":"a","uid":"u","hostRanges":["10.1.0.0/24"]}]`, "[0] (a): kubeconfigSecret is required"},
-	"one name twice": {`[{"name":"a","uid":"u","hostRanges":["10.1.0.0/24"],"kubeconfigSecret":"s"},{"name":"a","uid":"v","hostRanges":["10.2.0.0/24"],"kubeconfigSecret":"s"}]`, "[0] (a) and "},
-	"one UID twice":  {`[{"name":"a","uid":"u","hostRanges":["10.1.0.0/24"],"kubeconfigSecret":"s"},{"name":"b","uid":"u","hostRanges":["10.2.0.0/24"],"kubeconfigSecret":"s"}]`, "have the same uid u"},
-	"one range twice": {`[{"name":"a","uid":"u","hostRanges":["10.1.0.0/24"],"kubeconfigSecret":"s"},{"name":"b","uid":"v","hostRanges":["10.1.0.0/24"],"kubeconfigSecret":"s"}]`,
-		"have the same host range 10.1.0.0/24"},
+	return volumes, paths
 }
 
 // egress returns the egress rules of the one NetworkPolicy, as text.
@@ -119,11 +43,6 @@ func egress(t *testing.T, objs []*unstructured.Unstructured, name string) string
 	return fmt.Sprint(rules)
 }
 
-// rule is an egress rule to one API, as egress prints it.
-func rule(cidr string, port int) string {
-	return fmt.Sprint(map[string]any{"to": []any{map[string]any{"ipBlock": map[string]any{"cidr": cidr}}}, "ports": []any{map[string]any{"port": port}}})
-}
-
 const deployment = charttest.Release + "-volumeprovider-a"
 
 // By default the volumeprovider serves central alone, does not advertise
@@ -131,34 +50,69 @@ const deployment = charttest.Release + "-volumeprovider-a"
 func TestNoCellsByDefault(t *testing.T) {
 	objs := pool(t)
 	for _, a := range charttest.ContainerArgs(t, charttest.Find(t, objs, "Deployment", deployment), "volumeprovider") {
-		if strings.HasPrefix(a, "--cells-config") || strings.HasPrefix(a, "--enable-delegation") {
+		if strings.HasPrefix(a, "--cell-certificate-dir") || strings.HasPrefix(a, "--enable-delegation") {
 			t.Errorf("args have %s", a)
 		}
 	}
 	for _, o := range objs {
-		if o.GetKind() == "NetworkPolicy" || o.GetKind() == "ConfigMap" && strings.HasSuffix(o.GetName(), "-cells") {
+		if o.GetKind() == "NetworkPolicy" || o.GetKind() == "Certificate" {
 			t.Errorf("the render has %s %s", o.GetKind(), o.GetName())
 		}
 	}
 }
 
-// The cells' file and its Secrets reach the volumeprovider, and a change of
-// the file restarts it.
+// Every volumeprovider has the ConfigMap of the cells it knows, also without delegation, as
+// it needs their CAs. It may read and update that one and no other. With delegation it has
+// the Secret with its pool's certificate, without which it starts too.
 func TestCells(t *testing.T) {
-	objs := pool(t, "--set-json", "volumePools[0].cells="+twoCells)
+	const known = charttest.Release + "-known-cells"
+	objs := pool(t)
 	d := charttest.Find(t, objs, "Deployment", deployment)
-	requireCells(t, objs, d, "volumeprovider", deployment+"-cells", map[string]string{"cell-a": "s-a", "cell-b": "s-b"})
+	volumes, paths := pod(t, d, "volumeprovider")
+	args := charttest.ContainerArgs(t, d, "volumeprovider")
+	for _, want := range []string{"--known-cells=" + paths["known-cells"], "--known-cells-configmap=" + providerNamespace + "/" + known} {
+		if !slices.Contains(args, want) || strings.HasSuffix(want, "=") {
+			t.Errorf("args %q, want %s", args, want)
+		}
+	}
+	if name, _, _ := unstructured.NestedString(volumes["known-cells"], "configMap", "name"); name != known {
+		t.Errorf("the known cells are mounted from ConfigMap %q", name)
+	}
+	cm := charttest.Find(t, objs, "ConfigMap", known)
+	if _, ok := cm.Object["data"]; ok || cm.GetNamespace() != d.GetNamespace() {
+		t.Errorf("the chart fills the ConfigMap, or puts it into %s: %v", cm.GetNamespace(), cm.Object["data"])
+	}
+	may := []any{map[string]any{"apiGroups": []any{""}, "resources": []any{"configmaps"}, "resourceNames": []any{known}, "verbs": []any{"get", "update"}}}
+	if rules := charttest.Find(t, objs, "Role", known).Object["rules"]; fmt.Sprint(rules) != fmt.Sprint(may) {
+		t.Errorf("rules %v, want %v", rules, may)
+	}
+	if s := fmt.Sprint(charttest.Find(t, objs, "RoleBinding", known).Object["subjects"]); s != fmt.Sprint([]any{map[string]any{"kind": "ServiceAccount", "name": serviceAccount, "namespace": providerNamespace}}) {
+		t.Errorf("the Role is bound to %s", s)
+	}
 
-	sum := func(cells string) string {
-		a, _, _ := pod(t, charttest.Find(t, pool(t, "--set-json", "volumePools[0].cells="+cells), "Deployment", deployment), "volumeprovider")
-		return a["checksum/cells-config"]
+	const secret = deployment + "-cells"
+	objs = pool(t, "--set", "volumeprovider.enableDelegation=true,certManager.enabled=true")
+	d = charttest.Find(t, objs, "Deployment", deployment)
+	volumes, paths = pod(t, d, "volumeprovider")
+	if args := charttest.ContainerArgs(t, d, "volumeprovider"); !slices.Contains(args, "--cell-certificate-dir="+paths["cell-certificate"]) || paths["cell-certificate"] == "" {
+		t.Errorf("args %q do not name the certificate in %q", args, paths["cell-certificate"])
 	}
-	before := sum(twoCells)
-	if before == "" || before != sum(twoCells) {
-		t.Errorf("checksum %q, then %q, of the same cells", before, sum(twoCells))
+	if name, _, _ := unstructured.NestedString(volumes["cell-certificate"], "secret", "secretName"); name != secret {
+		t.Errorf("the certificate is from Secret %q", name)
 	}
-	if before == sum(strings.Replace(twoCells, "10.2.0.0", "10.3.0.0", 1)) {
-		t.Error("another host range does not restart the volumeprovider")
+	if optional, _, _ := unstructured.NestedBool(volumes["cell-certificate"], "secret", "optional"); !optional {
+		t.Error("the pod does not start, for central, without the Secret of its certificate")
+	}
+	c := charttest.Find(t, objs, "Certificate", secret)
+	spec := c.Object["spec"].(map[string]any)
+	if spec["secretName"] != secret || c.GetNamespace() != providerNamespace || spec["commonName"] != "system:provider:volumepool/p" ||
+		fmt.Sprint(spec["subject"]) != "map[organizations:[ectobase:cell-providers]]" || fmt.Sprint(spec["usages"]) != "[digital signature client auth]" ||
+		fmt.Sprint(spec["issuerRef"]) != "map[kind:Issuer name:ectobase-provider-ca]" {
+		t.Errorf("the Certificate %s/%s: %v", c.GetNamespace(), c.GetName(), spec)
+	}
+	if out := charttest.RenderError(t, chart, "--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"`+strings.Repeat("p", 38)+`"}}]`,
+		"--set", "volumeprovider.enableDelegation=true,certManager.enabled=true"); !strings.Contains(out, "more than 64 characters") {
+		t.Errorf("a pool with a name of 38 characters: %s", out)
 	}
 }
 
@@ -191,24 +145,13 @@ func TestFenceObligationLimit(t *testing.T) {
 	}
 }
 
-func TestIncompleteCellsAreRefused(t *testing.T) {
-	for name, tc := range refusals {
-		t.Run(name, func(t *testing.T) {
-			out := charttest.RenderError(t, chart, "--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p"},"cells":`+tc.cells+`}]`)
-			if !strings.Contains(out, tc.want) || !strings.Contains(out, "volumePools (a).cells") {
-				t.Errorf("the render says %s, want %q", out, tc.want)
-			}
-		})
-	}
-}
-
-// The egress policy lists each cell's API and the operator's own rules, and
-// is refused without either: it would cut the volumeprovider off.
+// The egress policy has the operator's own rules, and is refused without: it would cut the
+// volumeprovider off.
 func TestEgressPolicy(t *testing.T) {
-	cells, on := []string{"--set-json", "volumePools[0].cells=" + twoCells}, []string{"--set", "egressPolicy.enabled=true"}
+	on := []string{"--set", "egressPolicy.enabled=true"}
 	others := []string{"--set-json", `egressPolicy.others=[{"to":[{"ipBlock":{"cidr":"172.20.0.0/16"}}]}]`}
-	objs := pool(t, slices.Concat(cells, on, others)...)
-	want := "[" + rule("172.18.0.2/32", 30443) + " " + rule("172.18.0.3/32", 30443) + " map[to:[map[ipBlock:map[cidr:172.20.0.0/16]]]]]"
+	objs := pool(t, slices.Concat(on, others)...)
+	want := "[map[to:[map[ipBlock:map[cidr:172.20.0.0/16]]]]]"
 	if got := egress(t, objs, deployment); got != want {
 		t.Errorf("egress\n%s, want\n%s", got, want)
 	}
@@ -218,52 +161,7 @@ func TestEgressPolicy(t *testing.T) {
 		t.Errorf("the policy selects %v, the Deployment %v", selector, labels)
 	}
 	base := []string{"--set-json", `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p"}}]`}
-	if out := charttest.RenderError(t, chart, slices.Concat(base, cells, on)...); !strings.Contains(out, "egressPolicy.others is required") {
+	if out := charttest.RenderError(t, chart, slices.Concat(base, on)...); !strings.Contains(out, "egressPolicy.others is required") {
 		t.Errorf("without others: %s", out)
-	}
-	if out := charttest.RenderError(t, chart, slices.Concat(base, cells, on, others, []string{"--set-json", "volumePools[0].cells[1].api=null"})...); !strings.Contains(out, "[1]: api.cidr and api.port are required") {
-		t.Errorf("a cell without api: %s", out)
-	}
-}
-
-// A release for a pool that another one registered runs as that release's
-// ServiceAccount, and has no identity, rights or registration of its own: a
-// second registration would take the pool from the first. It shares no object
-// with the first.
-func TestAReleaseForAnotherReleasesPool(t *testing.T) {
-	values := `volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"p","provisioner":"x","capacity":"1Gi","ceph-pool":"rbd"}%s}]`
-	first := charttest.Render(t, chart, "--set-json", fmt.Sprintf(values, `,"cells":`+twoCells))
-	out, err := exec.Command("helm", "template", "cell-b", chart, "--namespace", charttest.Namespace, "--set", "volumeplugin.enabled=false",
-		"--set", "volumeprovider.secretAccess=cluster", "--set-json", fmt.Sprintf(values, `,"serviceAccount":"`+serviceAccount+`","cells":`+twoCells)).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var second []*unstructured.Unstructured
-	for _, doc := range strings.Split(string(out), "\n---\n") {
-		o := &unstructured.Unstructured{}
-		if err := yaml.Unmarshal([]byte(doc), &o.Object); err != nil {
-			t.Fatal(err)
-		}
-		if o.Object != nil {
-			second = append(second, o)
-		}
-	}
-	names := map[string]bool{}
-	for _, o := range first {
-		names[o.GetKind()+"/"+o.GetNamespace()+"/"+o.GetName()] = true
-	}
-	var kinds []string
-	for _, o := range second {
-		kinds = append(kinds, o.GetKind())
-		if n := o.GetKind() + "/" + o.GetNamespace() + "/" + o.GetName(); names[n] {
-			t.Errorf("both releases have %s", n)
-		}
-	}
-	if !slices.Equal(kinds, []string{"ConfigMap", "Deployment"}) {
-		t.Errorf("the release renders %v, want its ConfigMap and Deployment alone", kinds)
-	}
-	d := charttest.Find(t, second, "Deployment", "cell-b-volumeprovider-a")
-	if sa, _, _ := unstructured.NestedString(d.Object, "spec", "template", "spec", "serviceAccountName"); sa != serviceAccount {
-		t.Errorf("it runs as %q, want %s", sa, serviceAccount)
 	}
 }

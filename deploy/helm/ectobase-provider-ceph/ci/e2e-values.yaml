@@ -13,8 +13,6 @@ volumePools:
       ceph-pool: ectobase
       ceph-user: ectobase
       plain-http-registry: [registry.e2e:5000]
-    cellCAs:
-      - {uid: 6e6a4a1c-3f0d-4a7e-9d0c-0d6f3a3b1a01, secret: ceph-a-cell-a-ca}
 volumeplugin:
   enabled: true
   hosts:

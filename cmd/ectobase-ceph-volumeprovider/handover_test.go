@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
@@ -78,14 +79,24 @@ func TestAHandoverRepeatsAFenceThatFailed(t *testing.T) {
 	}
 
 	ceph, cell := cephtest.Shared(t), eritest.NewCell(t)
-	cellRef := &runtimev1alpha1.CellObjectReference{Name: "cell-a", UID: "cell-a-uid"}
+	cc := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{Name: "cell-a"}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{"192.0.2.0/24"}}}
+	if err := c.Create(ctx, cc); err != nil {
+		t.Fatal(err)
+	}
+	// What the cell's broker publishes. The volumeprovider has no certificate for the cells
+	// and connects to none.
+	cc.Status.Endpoint = &computev1alpha1.CellEndpoint{Server: "https://192.0.2.250:6443", CABundle: cell.CA()}
+	if err := c.Status().Update(ctx, cc); err != nil {
+		t.Fatal(err)
+	}
+	cellRef := &runtimev1alpha1.CellObjectReference{Name: cc.Name, UID: cc.UID}
 	dir, err := os.MkdirTemp("/tmp", "vpl-") // unix socket paths are short
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	cfg, err := parseFlags([]string{"--kubeconfig=" + impersonating(t, cen, provider), "--pool=" + pool, "--provisioner=" + provisioner,
-		"--capacity=10Gi", "--resync-interval=1s", "--handover-deadline=1h", "--cell-ca=" + string(cellRef.UID) + "=" + cell.WriteCA(t, t.TempDir()),
+		"--capacity=10Gi", "--resync-interval=1s", "--handover-deadline=1h",
 		"--ceph-conf=" + ceph.ConfPath, "--ceph-keyring=" + ceph.KeyringPath, "--ceph-pool=" + ceph.Pool, "--client-range=127.64.0.0/10",
 		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock")})
 	if err != nil {
@@ -96,6 +107,7 @@ func TestAHandoverRepeatsAFenceThatFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.ceph.Log = slog.New(forbidden)
+	cfg.findCells()
 	rt, err := rbdruntime.New(cfg.ceph)
 	if err != nil {
 		t.Fatal(err)

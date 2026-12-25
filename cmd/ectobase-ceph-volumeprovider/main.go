@@ -8,6 +8,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,11 +17,13 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	"github.com/ectobase/ectobase/pkg/providercell"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/probe"
@@ -49,7 +52,7 @@ func run(args []string) int {
 	}
 	c, err := parseFlags(args)
 	if errors.Is(err, flag.ErrHelp) {
-		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false] [--cells-config=FILE [--enable-delegation]]")
+		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false] [--known-cells=DIR --known-cells-configmap=NS/NAME [--cell-certificate-dir=DIR --enable-delegation]]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider register --pool=POOL --service-account=NAME [--kubeconfig=PATH]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)")
@@ -71,6 +74,7 @@ const registrationRetry = 30 * time.Second
 // status.
 func start(ctx context.Context, c *config) int {
 	log := ctrl.Log.WithName("setup")
+	c.findCells()
 	opts := c.options
 	var err error
 	if opts.Config, err = restConfig(c.kubeconfig); err != nil {
@@ -81,7 +85,7 @@ func start(ctx context.Context, c *config) int {
 		_, err := registeredPool(ctx, opts.Config, opts.Pool)
 		return err
 	}
-	if len(opts.Cells) > 0 {
+	if c.cells.CertificateDir != "" {
 		// The cells are served whatever central says, or while it says nothing:
 		// it refuses what a provider without a registration writes there.
 		go func() {
@@ -128,6 +132,14 @@ func start(ctx context.Context, c *config) int {
 		return 1
 	}
 	return 0
+}
+
+// findCells sets up what finds the cells through central. Also without a certificate for
+// them: the CAs that their hosts' release statements are checked with are theirs.
+func (c *config) findCells() {
+	cells := providercell.New(c.cells)
+	c.options.Cells = cells
+	c.ceph.CellCA = func(uid string) (*x509.CertPool, error) { return cells.Roots(types.UID(uid)) }
 }
 
 // restConfig loads kubeconfig, or controller-runtime's default chain when

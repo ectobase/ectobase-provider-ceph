@@ -4,6 +4,14 @@ image:
   tag: ""
   pullPolicy: IfNotPresent
 
+# true: cert-manager issues each pool's certificate for the cells
+# (volumeprovider.enableDelegation), with the Issuer ectobase-provider-ca that core's
+# central chart makes. A pool's name then has at most 37 characters. false: another PKI
+# fills the Secrets, tls.crt and tls.key, with the name system:provider:volumepool/<pool>
+# and the group ectobase:cell-providers. A renewed one needs no restart. A bool.
+certManager:
+  enabled: false
+
 # One volumeprovider Deployment per VolumePool, in central, in the namespace
 # ectobase-providers (which must exist), whatever the release's namespace:
 # each runs as its own ServiceAccount <release>-volumeprovider-<name> there.
@@ -24,46 +32,20 @@ image:
 #       capacity: 1Ti
 #       ceph-pool: ectobase
 #       ceph-user: ectobase
-#     # The CAs of the cells whose hosts use the pool, served directly or not:
-#     # without a cell's, a volume leaves its hosts only by a Fence. secret, of
-#     # ectobase-providers, has the cell's CA as ca.crt; no two cells may share
-#     # one. A replaced CA needs no restart, a new entry does.
-#     cellCAs:
-#       - uid: 6e6a4a1c-...       # the ComputeCell's metadata.uid in central
-#         secret: ceph-a-cell-a-ca
-#     # The cells the volumeprovider serves directly, besides central (core's
-#     # docs/deployment.md, "A provider that serves cells directly"). A change
-#     # restarts it; a renewed certificate does not.
-#     cells:
-#       - name: cell-a            # its ComputeCell
-#         uid: 6e6a4a1c-...       # the ComputeCell's metadata.uid in central
-#         # The ranges of its hosts' storage addresses. They are written here
-#         # and in the ComputeCell's spec.hostRanges, both by an operator, and
-#         # must agree: the volumeprovider fences no other address for the cell.
-#         hostRanges: [10.1.0.0/24]
-#         # A Secret of ectobase-providers with the key "kubeconfig" and the
-#         # files it names, relative to it: ca.crt, tls.crt, tls.key (the
-#         # client certificate system:provider:volumepool/<flags.pool>).
-#         kubeconfigSecret: ceph-a-cell-a
-#         # Where its API is; read only with egressPolicy.enabled.
-#         api: {cidr: 172.18.0.2/32, port: 30443}
 #
-# serviceAccount makes the entry a further process for a pool that another
-# release registered, one for each cell for example: it runs as that release's
-# ServiceAccount (<release>-volumeprovider-<name>), and this release makes no
-# identity, no rights and no registration for it. The flags must equal the
-# other release's: all processes of a pool stand in one election in central,
-# and any of them may lead there. In a cell only those that list it elect. Set
-# volumeplugin.enabled: false in such a release. Supported only once the
-# provider's tests have shown that several processes on one Ceph pool keep
-# every rule of delegation (docs/deployment.md).
-#     serviceAccount: ceph-volumeprovider-ceph-a
+# Which cells there are the volumeproviders read in central, from the ComputeCells: their
+# addresses, host ranges and CAs, also those of the cells that they do not serve
+# directly, since a cell's hosts sign with its CA that they let go of a volume. They keep
+# them in the ConfigMap <release>-known-cells of ectobase-providers.
 volumePools: []
 volumeprovider:
   image: ectobase-ceph-volumeprovider
-  # true: --enable-delegation. The provider then advertises delegation, and
-  # central lets its cells recover Machines on their own. Without it a cell's
-  # own executions get no volume, whatever cells lists. A bool.
+  # true: --enable-delegation. The provider then advertises delegation, central lets its
+  # cells recover Machines on their own, and the volumeprovider serves every cell
+  # directly, besides central (core's docs/deployment.md, "A provider that serves cells
+  # directly"). For that each pool needs a certificate, in the Secret
+  # <release>-volumeprovider-<name>-cells of ectobase-providers (certManager). Never turn
+  # it off while delegations exist. A bool.
   enableDelegation: false
   # Where the volumeprovider may read Secrets: the pull Secret a sourced
   # Volume names (spec.source.image.pullSecretRef), read in the Volume's
@@ -137,10 +119,10 @@ volumeprovider:
     storage-cidr: []
   extraArgs: []
 
-# A NetworkPolicy per volumeprovider that lets it connect to each cell's API
-# (cells[].api) and to others, a list of egress rules, and to nothing else. So
-# others must name the rest it needs: DNS, central's kube-apiserver, Ceph's
-# monitors and OSDs, the registries of image imports.
+# A NetworkPolicy per volumeprovider that lets it connect to others, a list of egress
+# rules, and to nothing else. So others must name all that it needs: DNS, central's
+# kube-apiserver, the networks of the cells' APIs, Ceph's monitors and OSDs, the
+# registries of image imports.
 egressPolicy:
   enabled: false
   others: []

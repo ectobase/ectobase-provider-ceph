@@ -71,7 +71,7 @@ func TestParseFlagsRejects(t *testing.T) {
 		"bad reachable-from": "--reachable-from=zone in a",
 		"unknown flag":       "--bogus",
 		"no obligations":     "--fence-obligation-limit=0",
-		"no cells file":      "--cells-config=/does/not/exist",
+		"no known cells":     "--cell-certificate-dir=/certs",
 	}
 	for name, arg := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -98,7 +98,7 @@ func TestParseFlagsCoreDefaults(t *testing.T) {
 		t.Fatalf("defaults %+v", o)
 	}
 	if c.ceph.User != "admin" || c.ceph.LockTimeout != rbdruntime.DefaultLockTimeout || c.ceph.EnableDelegation || c.ceph.KeepFenceBlocks ||
-		c.ceph.FenceObligationLimit != rbdruntime.DefaultFenceObligationLimit || len(o.Cells) != 0 {
+		c.ceph.FenceObligationLimit != rbdruntime.DefaultFenceObligationLimit || c.cells.CertificateDir != "" {
 		t.Fatalf("ceph defaults %+v", c.ceph)
 	}
 }

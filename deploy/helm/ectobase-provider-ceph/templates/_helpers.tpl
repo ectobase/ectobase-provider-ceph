@@ -66,18 +66,9 @@ ectobase-providers
 {{ (index . 0).Release.Name }}-volumeprovider-{{ index . 1 }}
 {{- end -}}
 
-{{/* {"pools": [...]}: the entries of volumePools whose identity is this
-release's: it makes the ServiceAccount, its rights and the registration. An
-entry with a serviceAccount runs as another release's. */}}
-{{- define "ectobase-ceph.ownPools" -}}
-{{- $own := list -}}
-{{- range .Values.volumePools }}{{ if not .serviceAccount }}{{ $own = append $own . }}{{ end }}{{ end -}}
-{{- toJson (dict "pools" $own) -}}
-{{- end -}}
-
 {{/* Every volumeprovider ServiceAccount of the release, as RBAC subjects: $. */}}
 {{- define "ectobase-ceph.serviceAccountSubjects" -}}
-{{- range (include "ectobase-ceph.ownPools" . | fromJson).pools }}
+{{- range .Values.volumePools }}
 - kind: ServiceAccount
   name: {{ include "ectobase-ceph.serviceAccount" (list $ .name) }}
   namespace: {{ include "ectobase-ceph.providerNamespace" $ }}

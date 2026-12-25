@@ -1,11 +1,10 @@
-{{- $own := (include "ectobase-ceph.ownPools" . | fromJson).pools }}
-{{- if $own }}
+{{- if .Values.volumePools }}
 {{- $name := printf "%s-register" .Release.Name }}
 {{- $providers := include "ectobase-ceph.providerNamespace" . }}
 {{- if eq .Release.Namespace $providers }}{{ fail "install the release in another namespace than ectobase-providers: central lets no identity of that one register a provider" }}{{ end }}
 {{- $pools := list }}
 {{- $accounts := list }}
-{{- range $own }}
+{{- range $.Values.volumePools }}
 {{- $flags := mergeOverwrite (deepCopy $.Values.volumeprovider.flags) (deepCopy (.flags | default dict)) }}
 {{- $pools = append $pools (required "volumePools[].flags.pool is required" (get $flags "pool")) }}
 {{- $accounts = append $accounts (include "ectobase-ceph.serviceAccount" (list $ .name)) }}
@@ -81,7 +80,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ .Release.Namespace }}
-{{- range $i, $entry := $own }}
+{{- range $i, $entry := $.Values.volumePools }}
 ---
 apiVersion: batch/v1
 kind: Job

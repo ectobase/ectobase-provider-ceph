@@ -1,85 +1,125 @@
 {{- /*
-The cells a provider serves directly, which the Ceph and the evpn chart have
-alike, kept the same by hand: the file of --cells-config, each cell's Secret as
-files, and what the provider may connect to. The binary reads the file with
-core's pkg/providercell; the refusals here are the mistakes a template can see.
-Overlapping ranges are not among them: the binary refuses those at its start.
+How a provider finds and reaches the cells it serves, which the Ceph and the evpn
+chart have alike, kept the same by hand. Which cells there are it reads in central;
+the flags are those of core's pkg/providercell.
 */ -}}
 
-{{/* The file of --cells-config, checked: (list <cells> "<their value>").
-Each cell's kubeconfig is its Secret's, mounted by ectobase.cellMounts. */}}
-{{- define "ectobase.cellsConfig" -}}
-{{- $value := index . 1 -}}
-{{- $cells := list -}}
-{{- $seen := dict -}}
-{{- range $i, $c := index . 0 -}}
-{{- $at := printf "%s[%d]" $value $i -}}
-{{- $name := toString ($c.name | default "") -}}
-{{- if not $name }}{{ fail (printf "%s.name is required: the name of its ComputeCell" $at) }}{{ end -}}
-{{- if or (gt (len $name) 58) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $name)) }}{{ fail (printf "%s.name %q is no ComputeCell's name" $at $name) }}{{ end -}}
-{{- $at = printf "%s (%s)" $at $name -}}
-{{- $uid := toString ($c.uid | default "") -}}
-{{- if not $uid }}{{ fail (printf "%s: uid is required: the UID of its ComputeCell in central (kubectl get computecell %s -o jsonpath={.metadata.uid})" $at $name) }}{{ end -}}
-{{- if not $c.hostRanges }}{{ fail (printf "%s: hostRanges is required: the ranges of its hosts' storage addresses, as in the ComputeCell's spec.hostRanges" $at) }}{{ end -}}
-{{- if not (kindIs "slice" $c.hostRanges) }}{{ fail (printf "%s: hostRanges must be a list" $at) }}{{ end -}}
-{{- if not $c.kubeconfigSecret }}{{ fail (printf "%s: kubeconfigSecret is required: the Secret with the kubeconfig of the cell's API" $at) }}{{ end -}}
-{{- $unique := list (printf "name %s" $name) (printf "uid %s" $uid) -}}
-{{- range $c.hostRanges -}}
-{{- if not (regexMatch "^[0-9a-fA-F.:]+/[0-9]+$" (toString .)) }}{{ fail (printf "%s: host range %q is no prefix, such as 10.1.0.0/24" $at (toString .)) }}{{ end -}}
-{{- $unique = append $unique (printf "host range %s" .) -}}
-{{- end -}}
-{{- range $unique -}}
-{{- if hasKey $seen . }}{{ fail (printf "%s and %s have the same %s" (get $seen .) $at .) }}{{ end -}}
-{{- $_ := set $seen . $at -}}
-{{- end -}}
-{{- $cells = append $cells (dict "name" $name "uid" $uid "hostRanges" $c.hostRanges "kubeconfig" (printf "/etc/ectobase/cells/%s/kubeconfig" $name)) -}}
-{{- end -}}
-{{- toYaml (dict "cells" $cells) -}}
+{{/* The ConfigMap in which the provider keeps the cells it knows, and the right
+to read and update that one: (list $ "<component>" <its ServiceAccounts' names>).
+The chart gives it no data, so an upgrade leaves what is in it. */}}
+{{- define "ectobase.knownCells" -}}
+{{- $root := index . 0 -}}
+{{- $labels := include "ectobase.labels" (list $root (index . 1)) -}}
+{{- $name := printf "%s-known-cells" $root.Release.Name -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: ectobase-providers
+  labels:
+    {{- $labels | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: ectobase-providers
+  labels:
+    {{- $labels | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $name | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: ectobase-providers
+  labels:
+    {{- $labels | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+{{- range index . 2 }}
+  - kind: ServiceAccount
+    name: {{ . }}
+    namespace: ectobase-providers
+{{- end }}
 {{- end -}}
 
-{{/* The volumeMounts of --cells-config and the cells' Secrets: <cells>. */}}
+{{/* The provider's certificate for every cell, of the Issuer that core's central
+chart makes for the providers: (list $ "<component>" "<the Secret>" "<enforcer>"). */}}
+{{- define "ectobase.cellCertificate" -}}
+{{- $root := index . 0 -}}
+{{- $cn := printf "system:provider:%s" (index . 3) -}}
+{{- if gt (len $cn) 64 }}{{ fail (printf "the name %q of the certificate for the cells has more than 64 characters; a pool's name may have 37" $cn) }}{{ end -}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ index . 2 }}
+  namespace: ectobase-providers
+  labels:
+    {{- include "ectobase.labels" (list $root (index . 1)) | nindent 4 }}
+spec:
+  secretName: {{ index . 2 }}
+  commonName: {{ $cn | quote }}
+  subject:
+    organizations: ["ectobase:cell-providers"]
+  duration: 2160h
+  usages: [digital signature, client auth]
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  revisionHistoryLimit: 2
+  issuerRef:
+    kind: Issuer
+    name: ectobase-provider-ca
+{{- end -}}
+
+{{/* Sets the flags: (list $ $flags <whether it connects to the cells>). */}}
+{{- define "ectobase.cellFlags" -}}
+{{- $flags := index . 1 -}}
+{{- $_ := set $flags "known-cells" "/etc/ectobase/known-cells" -}}
+{{- $_ := set $flags "known-cells-configmap" (printf "ectobase-providers/%s-known-cells" (index . 0).Release.Name) -}}
+{{- if index . 2 }}{{ $_ := set $flags "cell-certificate-dir" "/etc/ectobase/cell-certificate" }}{{ end -}}
+{{- end -}}
+
+{{/* Their volumeMounts: <whether it connects to the cells>. */}}
 {{- define "ectobase.cellMounts" -}}
-- name: cells-config
-  mountPath: /etc/ectobase/cells-config
+- name: known-cells
+  mountPath: /etc/ectobase/known-cells
   readOnly: true
-{{- range . }}
-- name: cell-{{ .name }}
-  mountPath: /etc/ectobase/cells/{{ .name }}
+{{- if . }}
+- name: cell-certificate
+  mountPath: /etc/ectobase/cell-certificate
   readOnly: true
 {{- end }}
 {{- end -}}
 
-{{/* Their volumes: (list <cells> "<the ConfigMap>"). A Secret is optional, so
-that a cell whose Secret is missing stops that cell alone: the pod starts, and
-finds the kubeconfig once it is there. */}}
+{{/* Their volumes: (list $ "<the Secret, or empty>"). The Secret is optional: without
+it the provider serves central, and the cells once it is there. */}}
 {{- define "ectobase.cellVolumes" -}}
-- name: cells-config
+- name: known-cells
   configMap:
-    name: {{ index . 1 }}
-{{- range index . 0 }}
-- name: cell-{{ .name }}
+    name: {{ (index . 0).Release.Name }}-known-cells
+{{- with index . 1 }}
+- name: cell-certificate
   secret:
-    secretName: {{ .kubeconfigSecret }}
+    secretName: {{ . }}
     defaultMode: 0440
     optional: true
 {{- end }}
 {{- end -}}
 
-{{/* A NetworkPolicy's egress rules: each cell's API, and egressPolicy.others:
-(list <cells> "<their value>" <others>). */}}
-{{- define "ectobase.cellEgress" -}}
-{{- $value := index . 1 -}}
-{{- range $i, $c := index . 0 }}
-{{- $api := $c.api | default dict }}
-{{- if not (and $api.cidr $api.port) }}{{ fail (printf "%s[%d]: api.cidr and api.port are required with egressPolicy.enabled: where the cell's API is" $value $i) }}{{ end }}
-- to:
-    - ipBlock:
-        cidr: {{ $api.cidr }}
-  ports:
-    - port: {{ $api.port }}
-{{- end }}
-{{- if not (index . 2) }}{{ fail "egressPolicy.others is required with egressPolicy.enabled: the policy cuts the provider off from everything it does not list, central and the backend included" }}{{ end }}
-{{ toYaml (index . 2) }}
+{{/* A NetworkPolicy's egress rules: egressPolicy.others. */}}
+{{- define "ectobase.egress" -}}
+{{- if not . }}{{ fail "egressPolicy.others is required with egressPolicy.enabled: the policy cuts the provider off from everything it does not list, central, the cells and the backend included" }}{{ end }}
+{{- toYaml . }}
 {{- end -}}
 
 {{/* "true" when <value> is true, else "": (list <value> "<its name>"). It

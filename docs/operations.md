@@ -39,9 +39,10 @@ Both are supported, for each part.
     it, logging the `forbidden` error, until its namespace is listed.
     Listing only the tenant namespaces that import from private registries
     keeps a compromised volumeprovider from reading every Secret of central.
-    `volumePools[].cellCAs[]` names the CA of each cell whose hosts use the pool
-    (*How a holder ends*): the cell's UID, and a Secret of
-    `ectobase-providers` with the CA as `ca.crt`.
+  - The cells: the volumeproviders keep those they know in the ConfigMap
+    `<release>-known-cells` of `ectobase-providers`, which the chart makes empty. They
+    may read and update that one and no other. With `volumeprovider.enableDelegation`
+    each pool also needs a certificate (*Cells and delegation*).
   - `volumeplugin` (off by default): on a cell's hosts, next to core's
     computelets, one Deployment per entry of `volumeplugin.hosts`, pinned to its
     node (`{name: <host>, node: <node name>}`, as in core's `cell.hosts`). Each
@@ -400,10 +401,11 @@ instance).
 | `--attachment-key-type` | none (the monitors' `auth_preferred_cipher`) | the key type of the attachments' users, `aes` or `aes256k`: `aes` for hosts whose kernel cannot use `aes256k` keys (*Key types and the hosts' kernel*) |
 | `--experimental-volume-writer-handoff` | off | let core migrate the pool's volumes live (advertises `eri.ectobase.dev/volume-writer-handoff`) on Ceph 20.2: experimental (*Live migration*) |
 | `--handover-deadline` | `5s` | how long a live migration's target waits, with its guest paused, for the source's host to let go of a volume; then the source is fenced. It bounds the pause only: the target never writes before the source let go or is fenced (*Live migration*) |
-| `--cell-ca` | none | the CA of a cell whose hosts use the pool, `<ComputeCell UID>=<PEM file>` (repeatable, once per cell; no two cells may share a CA). Without it no release statement of the cell's hosts counts, and their volumes leave them only by a Fence (*How a holder ends*). The file is read at every use |
 | `--runtime-endpoint` | `unix:///run/ectobase/ceph-volume-runtime.sock` | the in-process VolumeRuntime's socket, mode 0600 |
 | `--lock-timeout` | `30s` | how long a call waits for a volume's record lock |
-| `--cells-config` | none | file with the cells the provider serves directly (*Cells and delegation*) |
+| `--known-cells-configmap` | none | ConfigMap in central's Kubernetes, `<namespace>/<name>`, in which the provider keeps the cells it knows. It has to exist (*Cells and delegation*) |
+| `--known-cells` | none | directory in which that ConfigMap is mounted: the cells the provider knows when it starts |
+| `--cell-certificate-dir` | none | directory with the client certificate for the cells (`tls.crt`, `tls.key`). With it the provider serves every cell directly, besides central. It is read again while the provider runs |
 | `--enable-delegation` | off | advertise delegation (`eri.ectobase.dev/delegation`): central may give a cell a range of a volume's epochs (*Cells and delegation*) |
 | `--end-fence-blocks` | on | end the block of a cut-off client once every OSD shows that it can write no more. It needs a powerful cephx user for each pass (*The switch for it*) |
 | `--fence-obligation-limit` | `1000` | how many fence obligations may be outstanding for one cell before it gets no new authority (*A cell's limit*) |
@@ -420,11 +422,23 @@ served; class parameters are ignored.
 
 ### Cells and delegation
 
-With `--cells-config` the provider serves the grants and Fences of the listed
-cells from each cell's own API, besides central's. It then starts, and goes on,
-while central is unreachable; it checks its registration there again every 30 s
-and logs what is wrong. Without cells it still ends when that check fails. Ceph
-must be reachable at the start in both cases.
+The provider reads in central, from the ComputeCells, which cells there are: their
+address, their CAs and their `hostRanges`. A new cell, another address or another CA
+needs no change here and no restart. It keeps them in a ConfigMap of central's
+Kubernetes, which is also mounted, so that a start while central is away goes on with
+them. It needs the CAs also without delegation: they are what the release statements of
+the cells' hosts are checked with (*How a holder ends*). Of a cell that publishes no CA,
+or that of another cell, no statement counts, and its hosts' volumes leave them only by
+a Fence. The log says so.
+
+With `--cell-certificate-dir` the provider also serves the grants and Fences of every
+cell from the cell's own API, besides central's. One certificate counts for all cells:
+`system:provider:volumepool/<pool>` in the group `ectobase:cell-providers`, of the
+providers' CA. The provider then starts, and goes on, while central is unreachable; it
+checks its registration there again every 30 s and logs what is wrong. Without the
+certificate it still ends when that check fails. Ceph must be reachable at the start in
+both cases. Core's `docs/deployment.md`, *A provider that serves cells directly*, says
+when a cell is served and when no more.
 
 `--enable-delegation` is the one switch for delegation. Off, `Delegate` is
 `Unimplemented` and core delegates no volume of the pool. The rules of a
@@ -432,8 +446,10 @@ delegation, whose call it is and up to which epoch, are judged on the volume's
 record in Ceph, under its lock, before the call has any effect.
 
 In the chart the switch is `volumeprovider.enableDelegation`, which counts for all
-pools of the release. The cells are `volumePools[].cells`, per pool. Both are
-needed: in a cell that is not listed a delegated Machine gets no volume. Core's
+pools of the release and also has them serve the cells. Each pool's certificate is in the
+Secret `<release>-volumeprovider-<name>-cells` of `ectobase-providers`: with
+`certManager.enabled` cert-manager issues it, and the pool's name has at most 37
+characters; otherwise you fill it. The pod starts without it too, for central. Core's
 `docs/deployment.md`, *Turning on delegation*, has every step in order, what a
 forgotten one looks like, and how to turn delegation off again.
 
@@ -450,15 +466,13 @@ that version does not read. Never roll back while a delegation exists.
 text of a Ceph error or of an incident, which may name other cells' volumes and
 clients. That text is in the provider's log (`a cell's call failed`).
 
-**Several providers for one pool,** one per cell for instance, may run at once:
-they share the volumes' records and the cluster's fence record, and every
-decision is a conditional write there. All of them run as the pool's one
-registered identity (*Provider identity*; the chart's `serviceAccount` of a
-`volumePools` entry), as central accepts no other. Which process a call comes
-from therefore decides nothing: a cell's rights are its delegation, on the
-volume's record. Give each its own `--state-dir` (a start
-removes what it finds of interrupted imports in it), the same
-`--fence-record-pool`, `--client-range`, `--storage-cidr` and `--fence-obligation-limit`.
+**One provider serves all cells of a pool.** The chart has none per cell. Two processes
+may still run at once, as when a pod is replaced: they share the volumes' records and the
+cluster's fence record, and every decision is a conditional write there. Which process a
+call comes from decides nothing: a cell's rights are its delegation, on the volume's
+record. Each needs its own `--state-dir` (a start removes what it finds of interrupted
+imports in it) and the same `--fence-record-pool`, `--client-range`, `--storage-cidr` and
+`--fence-obligation-limit`.
 
 Requirements:
 - **qemu-img with rbd**, and util-linux **`prlimit`**: every `qemu-img` runs
@@ -668,7 +682,7 @@ record, the target counts as a writer (*Live migration*). A newer binding of a
 target needs the statement as any other does.
 
 **What a statement has to be.** Signed with a certificate of the CA of the
-holder's cell (`--cell-ca`; core's `docs/deployment.md`, *Release statements*),
+holder's cell (*Cells and delegation*; core's `docs/deployment.md`, *Release statements*),
 about exactly this attachment, epoch, host and binding, and it names every client
 that the provider has on record: those with a monitor session at a repeated
 `AuthorizeHost`, or right now. One that leaves out a client does not count. It

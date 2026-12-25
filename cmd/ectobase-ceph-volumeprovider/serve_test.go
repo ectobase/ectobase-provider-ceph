@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,9 +19,11 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
+	"github.com/ectobase/ectobase/pkg/providercell"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
+	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
@@ -77,8 +80,8 @@ func TestServeRuntime(t *testing.T) {
 	}
 }
 
-// TestStartWithoutCentral: a provider with cells serves while central cannot be
-// reached; one without cells ends, as it has nothing to do.
+// TestStartWithoutCentral: a provider that serves cells serves while central
+// cannot be reached; one that serves none ends, as it has nothing to do.
 func TestStartWithoutCentral(t *testing.T) {
 	c := cephtest.Shared(t)
 	dir, err := os.MkdirTemp("/tmp", "vpl-")
@@ -95,7 +98,11 @@ func TestStartWithoutCentral(t *testing.T) {
 	}
 	// Nothing listens on port 1.
 	kubeconfig := file("kubeconfig", `{apiVersion: v1, kind: Config, current-context: a, clusters: [{name: a, cluster: {server: "https://127.0.0.1:1"}}], contexts: [{name: a, context: {cluster: a, user: a}}], users: [{name: a, user: {}}]}`)
-	cells := file("cells.yaml", `cells: [{name: cell-a, uid: cell-a-uid, kubeconfig: "`+kubeconfig+`", hostRanges: ["198.18.0.0/24"]}]`)
+	content, err := providercell.Encode([]providercell.Cell{{Name: "cell-a", UID: "cell-a-uid", Server: "https://127.0.0.1:1", CABundle: eritest.NewCell(t).CA(), HostRanges: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/24")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file(providercell.KnownCellsKey, content)
 	endpoint := "unix://" + filepath.Join(dir, "rt.sock")
 	args := []string{"--kubeconfig=" + kubeconfig, "--pool=vpool-a", "--provisioner=p", "--capacity=1Ti", "--ceph-conf=" + c.ConfPath, "--ceph-keyring=" + c.KeyringPath,
 		"--ceph-pool=" + c.Pool, "--state-dir=" + t.TempDir(), "--runtime-endpoint=" + endpoint}
@@ -108,7 +115,7 @@ func TestStartWithoutCentral(t *testing.T) {
 		t.Fatalf("without cells: exit %d, want 1", code)
 	}
 
-	with, err := parseFlags(append(args, "--cells-config="+cells, "--enable-delegation"))
+	with, err := parseFlags(append(args, "--cell-certificate-dir="+dir, "--known-cells="+dir, "--known-cells-configmap=ns/known", "--enable-delegation"))
 	if err != nil {
 		t.Fatal(err)
 	}

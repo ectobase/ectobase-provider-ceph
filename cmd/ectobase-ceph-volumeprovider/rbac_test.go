@@ -32,6 +32,7 @@ import (
 	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 	storageac "github.com/ectobase/ectobase/client-go/applyconfigurations/storage/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+	"github.com/ectobase/ectobase/pkg/providercell"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/centraltest"
@@ -109,7 +110,7 @@ func applyChartRBAC(t *testing.T, c client.Client) (provider, register *corev1.S
 		charttest.Find(t, charttest.Render(t, coreChart, "--set", "mode=central"), "ClusterRole", "ectobase-volume-provider"))
 	for _, o := range objs {
 		switch o.GetKind() {
-		case "ServiceAccount", "ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding":
+		case "ServiceAccount", "ClusterRole", "ClusterRoleBinding", "Role", "RoleBinding", "ConfigMap":
 		default:
 			continue
 		}
@@ -210,6 +211,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	const pool, provisioner = rbacPool, "ceph-rbac"
 	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig, "--pool=" + pool, "--provisioner=" + provisioner,
 		"--capacity=10Gi", "--resync-interval=1s",
+		"--known-cells=" + t.TempDir(), "--known-cells-configmap=" + runtimev1alpha1.ProviderNamespace + "/" + charttest.Release + "-known-cells",
 		"--ceph-conf=" + ceph.ConfPath, "--ceph-keyring=" + ceph.KeyringPath, "--ceph-pool=" + ceph.Pool,
 		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock")})
 	if err != nil {
@@ -296,6 +298,11 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		}
 	}
 
+	eventually(t, "the record of the cells it knows", func() bool {
+		running()
+		known := &corev1.ConfigMap{}
+		return c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.ProviderNamespace, Name: charttest.Release + "-known-cells"}, known) == nil && known.Data[providercell.KnownCellsKey] == "cells: []\n"
+	})
 	eventually(t, "the VolumePool's status", func() bool {
 		running()
 		p := &storagev1alpha1.VolumePool{}
