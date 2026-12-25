@@ -879,7 +879,7 @@ grant, so only while there is one:
 |---|---|
 | A live migration whose source was fenced because it let go too late (`--handover-deadline`) | counts: the source's grant waits for its host |
 | A lost host, a Machine that central runs | **reaches nobody** once the Machine is recovered. Its old grant is gone by then, whatever the host says when it is back. The entry and the user stay until an operator releases the entry; the user goes with the volume too |
-| A lost host, a Machine that is delegated to its cell | should count if the same host comes back and was not deleted, as the cell keeps the old grant for it. Not tested yet |
+| A lost host, a Machine that is delegated to its cell | **reaches nobody** once the cell has cut the host off and recovers the Machine: from then on core does not wait for that host. The entry and the user stay, as in the row above |
 
 So the list grows by one entry for each disk whose attachment did not end cleanly: a
 crashed or lost host leaves one for each disk that was attached there. A
@@ -1294,7 +1294,8 @@ An obligation is released only on evidence that its fenced client can no longer
 write. For the clients of an attachment that its host names in a settled release
 statement the provider does it by itself, if the statement still comes (*When an entry
 goes*; the release history has it as `host-statement`). All others are an
-operator's: those of a lost host whose Machine central has recovered, a host that rebooted, whose statement cannot be settled, and an entry that a
+operator's: those of a lost host whose Machine has been recovered, by central or by its cell, a
+host that rebooted, whose statement cannot be settled, and an entry that a
 re-established record adopted.
 
 | Evidence | Releases? |
