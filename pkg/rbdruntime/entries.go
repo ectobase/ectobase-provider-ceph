@@ -323,8 +323,8 @@ func (r *Runtime) reconcile(ctx context.Context, owed []*owing, keys []string) (
 					// New, or released: not installed until seen listed.
 					e.Installed = false
 				}
-				o.added = tx.owe(e, o.ref) != ""
-				changed = changed || o.added
+				added, noted := tx.owe(e, o.ref)
+				o.added, changed = added, changed || noted
 			}
 			// Read under the record's lock: what was listed before may have
 			// been removed since.

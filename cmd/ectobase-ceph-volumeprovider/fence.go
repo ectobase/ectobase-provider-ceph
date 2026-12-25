@@ -30,7 +30,12 @@ A fence obligation keeps a fenced client's OSD blocklist entry until 2106
 writes again once its entry is gone. The record is the Ceph cluster's, shared
 by every VolumePool's provider on it.
 
-list shows every obligation, by id, and the record's seq ("as of"). audit
+The provider ends an obligation by itself once every OSD shows that it takes no
+ticket of the client any more and has no connection of it: about 3 to 4 h after
+the fence with Ceph's default ticket lifetime. It needs Ceph 20.2.4 or later.
+
+list shows every obligation, by id, the record's seq ("as of"), and what each
+waits for (ENDS). audit
 checks every entry and adds a missing one. release removes the named
 obligations on the evidence you verified, and every entry no other
 obligation needs; it is refused when an entry of one of them gained an
@@ -316,14 +321,14 @@ func runAdmin(c *fenceCommand, err error, usage string, out, errOut io.Writer) i
 func printObligations(out io.Writer, obs []rbdruntime.FenceObligation, seq uint64) {
 	_, _ = fmt.Fprintf(out, "as of %d\n", seq)
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "ID\tPOOL\tVOLUME\tCELL\tHOLDER\tREASON\tUPTO\tSINCE\tENTRY\tLISTED UNTIL\tINSTALLED\tSHARED WITH\tOPEN INCIDENTS")
+	_, _ = fmt.Fprintln(w, "ID\tPOOL\tVOLUME\tCELL\tHOLDER\tREASON\tUPTO\tSINCE\tENTRY\tLISTED UNTIL\tINSTALLED\tSHARED WITH\tOPEN INCIDENTS\tENDS")
 	for _, o := range obs {
 		until := "not listed"
 		if o.Until != nil {
 			until = o.Until.Format(time.RFC3339)
 		}
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%v\t%s\t%s\n", o.ID, o.Pool, o.Volume, cmp.Or(o.Cell, "unknown"), o.Holder, o.Reason, o.UpTo,
-			o.Since.Format(time.RFC3339), o.Entry, until, o.Installed, orNone(o.SharedWith), orNone(o.OpenIncidents))
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%v\t%s\t%s\t%s\n", o.ID, o.Pool, o.Volume, cmp.Or(o.Cell, "unknown"), o.Holder, o.Reason, o.UpTo,
+			o.Since.Format(time.RFC3339), o.Entry, until, o.Installed, orNone(o.SharedWith), orNone(o.OpenIncidents), o.Ends)
 	}
 	_ = w.Flush()
 }

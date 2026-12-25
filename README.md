@@ -134,7 +134,9 @@ until 2106-02-07T06:28:15Z (the latest expiry Ceph represents) and checked
 listed so before Fence answers; a Fence that cannot do so fails. The
 provider never removes an entry an obligation needs, not even to lengthen
 a shorter one (that would unfence its client for an OSD map epoch). An entry
-goes when the client's host says, signed, that the client is gone and Ceph has
+goes by itself once every OSD shows that it takes no ticket of the client any more and has no
+connection of it, about 3 to 4 h later with Ceph's defaults (Ceph 20.2.4 or later). It goes
+earlier when the client's host says, signed, that the client is gone and Ceph has
 answered all it had sent, or when an
 operator releases it by id on evidence that
 the client can no longer write (the device unmapped, or the host down and no

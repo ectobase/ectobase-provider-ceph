@@ -29,6 +29,7 @@ type Runtime struct {
 	imports   *imports
 	reaper    *reaper
 	auditor   *auditor
+	ender     *blockEnder
 	log       *slog.Logger
 	calls     calls
 	closeOnce sync.Once
@@ -124,6 +125,7 @@ func New(cfg Config) (*Runtime, error) {
 		}
 	}
 	r.reaper = r.startReaper()
+	r.ender = newBlockEnder(r)
 	r.auditor = r.startAuditor()
 	return r, nil
 }

@@ -56,8 +56,13 @@ var (
 	// clientBlocks is no part of fenceObligations, and no limit holds for it.
 	clientBlocks = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ectobase_ceph_client_blocks",
-		Help: "Blocklist entries that cut off a former client of a disk, in the whole Ceph cluster, after every audit. Every disk of a lost or crashed host leaves one, until an operator releases it (fence release). Every provider of the cluster reports the same: take the max, not the sum, over providers.",
+		Help: "Blocklist entries that cut off a former client of a disk, in the whole Ceph cluster, after every audit. Every disk of a lost or crashed host leaves one. It ends by itself about 3 to 4 ticket lifetimes later, unless something holds it (ectobase_ceph_fence_removal_held). Every provider of the cluster reports the same: take the max, not the sum, over providers.",
 	})
+	// removalHeld is 0 for a block that only waits for the secrets to turn over.
+	removalHeld = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "ectobase_ceph_fence_removal_held",
+		Help: "Blocklist entries of the pool's former clients that cannot end by themselves, by reason, after every pass: osd (an OSD does not answer or refuses a new ticket; one that is down for good holds every entry of the cluster until it is purged), connection (an OSD has a connection of the client), option (osd_discard_disconnected_ops is off), ceph (older than 20.2.4, or the pass failed), user (the client's user can still write), operator (only fence release ends it). The provider's log says which OSD or client.",
+	}, []string{"reason"})
 	fenceObligationLimit = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "ectobase_ceph_fence_obligation_limit",
 		Help: "Outstanding fence obligations of one cell at which it gets no new authority, and its hosts are not Ready (--fence-obligation-limit).",
@@ -65,7 +70,7 @@ var (
 )
 
 func init() {
-	ctrlmetrics.Registry.MustRegister(fenceIncidents, fenceIntegrityHealthy, fenceOpenIncidents, volumeIntegrityUnresolved, fenceObligations, fenceObligationLimit, clientBlocks)
+	ctrlmetrics.Registry.MustRegister(fenceIncidents, fenceIntegrityHealthy, fenceOpenIncidents, volumeIntegrityUnresolved, fenceObligations, fenceObligationLimit, clientBlocks, removalHeld)
 	fenceIntegrityHealthy.Set(1)
 }
 
@@ -121,6 +126,12 @@ func setIntegrity(fi rbdruntime.FenceIntegrity) {
 	fenceObligations.Reset()
 	for cell, n := range fi.Obligations {
 		fenceObligations.WithLabelValues(cell).Set(float64(n))
+	}
+}
+
+func setHeld(held map[string]int) {
+	for reason, n := range held {
+		removalHeld.WithLabelValues(reason).Set(float64(n))
 	}
 }
 

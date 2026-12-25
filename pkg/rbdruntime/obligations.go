@@ -31,9 +31,9 @@ import (
 // writes again, even after its user was deleted and while another client
 // holds the image's exclusive lock. So every entry that cuts off an
 // attachment's client, or a lost host, is added with the latest expiry
-// Ceph represents (2106-02-07T06:28:15Z, cephLatest), and stays until an
-// operator releases it on evidence that the client can no longer write
-// (ReleaseFence). Each entry is owed by one or more fence obligations,
+// Ceph represents (2106-02-07T06:28:15Z, cephLatest), and stays until the client can
+// no longer write: Ceph shows it (blockend.go), its host says it (releaseClients), or
+// an operator releases it on evidence (ReleaseFence). Each entry is owed by one or more fence obligations,
 // recorded durably before the entry is added, in the cluster's one fence
 // record (home.go): every VolumePool's provider on the cluster shares it,
 // as they share the blocklist. Each obligation has an immutable id; the
@@ -132,6 +132,13 @@ type fenceRef struct {
 	Reason string    `json:"reason,omitempty"`
 	UpTo   int64     `json:"upTo,omitempty"`
 	Since  time.Time `json:"since"`
+	// Serial is the attachment's when it was cut off (attachment.Serial): the clients
+	// that the entry is for were of the users 1 to Serial. 0: nobody recorded it, and
+	// only an operator releases the obligation.
+	Serial int64 `json:"serial,omitempty"`
+	// Secret is N of blockend.go: the highest number of the secrets for the OSDs'
+	// tickets once these users could write no more. 0: not noted yet.
+	Secret uint64 `json:"secret,omitempty"`
 }
 
 // same reports whether f and o are the same fence of the same holder: a
@@ -457,15 +464,24 @@ type exclusion struct {
 
 // ref is the obligation of holder for b's fence.
 func (b *fenceBatch) ref(holder string) *fenceRef {
-	return &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Cell: b.rec.cellOf(holder), Holder: holder, Reason: b.reason, UpTo: b.upTo}
+	ref := &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Cell: b.rec.cellOf(holder), Holder: holder, Reason: b.reason, UpTo: b.upTo}
+	if att, ok := strings.CutPrefix(holder, attachmentHolder("")); ok && b.rec != nil && b.rec.Attachments[att] != nil {
+		ref.Serial = b.rec.Attachments[att].Serial
+	}
+	return ref
 }
 
-// owe records ref on e, once for the same fence of the same holder, and returns
-// its new id, or "" if e has it. The caller saves the record.
-func (tx *obligationTx) owe(e *fenceEntry, ref *fenceRef) string {
+// owe records ref on e, once for the same fence of the same holder. It returns
+// whether that is a new obligation, and whether anything changed: the caller then
+// saves the record.
+func (tx *obligationTx) owe(e *fenceEntry, ref *fenceRef) (added, changed bool) {
 	for _, have := range e.Refs {
 		if have.same(ref) {
-			return ""
+			if ref.Serial > have.Serial {
+				// Another user since the call that died.
+				have.Serial, have.Secret, changed = ref.Serial, 0, true
+			}
+			return false, changed
 		}
 	}
 	if e.Refs == nil {
@@ -474,7 +490,7 @@ func (tx *obligationTx) owe(e *fenceEntry, ref *fenceRef) string {
 	tx.o.Seq++
 	ref.Seq, ref.ID, ref.Since = tx.o.Seq, newRecordID("", tx.o.Seq), time.Now().UTC()
 	e.Refs[ref.ID] = ref
-	return ref.ID
+	return true, true
 }
 
 // add records the obligation of holder on the entry, then adds the entry
@@ -737,8 +753,7 @@ type FenceIntegrity struct {
 	// has those of no known cell. Nil while the record is lost.
 	Obligations map[string]int
 	// ClientBlocks counts the entries in effect that cut off an attachment's clients.
-	// They are in no cell's Obligations, and stay until an operator releases them, or
-	// a host says that no client is left.
+	// They are in no cell's Obligations.
 	ClientBlocks int
 }
 
@@ -869,6 +884,7 @@ func (r *Runtime) startAuditor() *auditor {
 	if r.cfg.FenceAuditInterval < 0 {
 		return a
 	}
+	a.wg.Go(func() { r.endBlocksUntil(ctx) })
 	a.wg.Go(func() {
 		for first := true; ; first = false {
 			wait := r.cfg.FenceAuditInterval

@@ -103,6 +103,7 @@ func start(ctx context.Context, c *config) int {
 		log.Error(err, "recording events in central")
 		return 1
 	}
+	c.ceph.BlocksHeld = setHeld
 	rt, err := rbdruntime.New(c.ceph)
 	if err != nil {
 		log.Error(err, "connecting to Ceph", "conf", c.ceph.ConfPath, "pool", c.ceph.Pool)

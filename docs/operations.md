@@ -185,7 +185,7 @@ ceph auth get-or-create client.ectobase \
 ```
 
 `mon 'allow *'` is required: `auth get-or-create` with arbitrary caps,
-`auth rm`, `osd blocklist add`, `osd blocklist range add`, `mon dump` and the `sessions` tell command are all
+`auth rm`, `auth dump-keys`, `osd blocklist add`, `osd blocklist range add`, `mon dump` and the `sessions` tell command are all
 monitor operations. `osd 'profile rbd pool=<pool>'` covers every namespace
 of the pool, the records' `_ectobase-system` too. (A test runs the provider
 as such a user: `TestTheDocumentedProviderCapsSuffice`.) With several VolumePools on
@@ -200,6 +200,20 @@ The keys it hands out:
 |---|---|
 | `client.ecto-<attachment>.<serial>` | `mon 'allow r network <the client's address>'`; OSD: its image's objects only, from the authorized host's addresses only (README, *Security*); `r class-read` for a read-only publish, and for a migration target until its Promote |
 | `client.ectoimport.<volume>.<attempt>` | `mon 'allow r'`; OSD: its image's objects only, read-write, from any address; for one qcow2 import's `qemu-img`; revoked when the import attempt ends |
+
+And one that it hands to nobody:
+
+| User | Caps |
+|---|---|
+| `client.ectobase-fence-ask.<pool id>.<random>` | `mon 'allow r'`, **`osd 'allow *'`** |
+
+With it the provider asks every OSD for its connections, to end the blocks of former clients
+(*When an entry goes*). Ceph has no smaller right for that question, and **whoever has this key can read
+and write every pool of the cluster**. So the user exists for one pass only, seconds as a rule. Its key is
+in the provider's memory only, never in a file, a Secret or a log. The provider could make such a user before
+too: `mon 'allow *'` allows it. Deleting the user does not end the tickets that it has, so the provider closes the
+connection too. The next pass deletes a user that a dead provider left. Do it yourself only if the provider was
+removed for good: `ceph auth ls` shows it, `ceph auth rm` removes it.
 
 ### Key types and the hosts' kernel
 
@@ -849,10 +863,9 @@ things from the host's address: read the monitors' maps, as before,
 and ask for the size of its image (`get_size` on `rbd_header.<id>`). It
 reads and writes no data, and cannot map, lock or watch the image. The caps never
 exclude anybody: the entries do. The user is deleted
-- before the entry of its attachment is removed;
+- before the entry of its attachment is removed, also when that ends by itself (*When an entry goes*);
 - once the host says that it restarted or knows that it is cut off, if its word still
-  reaches the provider (*When an entry goes*). After the loss of a host it mostly does
-  not, and the user stays;
+  reaches the provider. After the loss of a host it mostly does not;
 - with the volume.
 
 It is deleted at once by an integrity incident, and by a
@@ -862,15 +875,46 @@ command for a user that exists.
 
 ### When an entry goes
 
-An entry goes in two cases only:
+An entry goes in three cases only:
+- **by itself**, once Ceph shows that the client can write no more: no OSD takes a ticket
+  of it, and none has a connection of it. No host is asked, and nobody has to do anything. It takes
+  about 3 to 4 h with Ceph's default ticket lifetime (`auth_service_ticket_ttl`, 1 h; computed), and needs
+  Ceph 20.2.4 or later;
 - the attachment's host says, signed, that no client of it is left **and** that Ceph
   answered every request they had sent (`no_client_left` and `settled`). A fenced host
-  that never went down can say that, and its word has to reach the provider (below);
+  that never went down can say that, and its word has to reach the provider (below). Then it goes at once;
 - an operator releases it on evidence (*Releasing a fence*).
 
-Otherwise it stays until 2106: after a host restarted, as nobody can say how its last
-requests ended, and after an attachment ended because it was cut off. No Unfence,
-Unpublish, DeleteVolume, restart of the provider or passing of time removes one.
+No Unfence, Unpublish, DeleteVolume, restart of the provider or passing of time removes one.
+
+**How an entry ends by itself.** An OSD takes a client's ticket only while it has the secret that sealed it. The monitors
+make a new secret about every ticket lifetime, and number them. The provider
+1. notes the highest number once the client's user can write no more;
+2. waits until the lowest number is two higher: no old ticket is sealed with one of these;
+3. makes a user for this one pass, logs in, and asks every OSD of the map for its connections. An OSD that takes this new
+   ticket has none of the old secrets left;
+4. if every OSD has answered and none has a connection of the client's user, deletes the user that the Fence kept, and then
+   removes the entry.
+
+One pass does this for all entries of the pool that are due. The next one comes after a random time of up to 15 minutes. It
+goes on where the last one stopped, also after a restart of the provider.
+
+**What holds an entry.** It never goes on a guess. **One OSD that is down for good holds every entry of the cluster until it is
+purged.** The gauge `ectobase_ceph_fence_removal_held{reason}` says how many entries of the pool are held, after every
+pass. It is 0 while they only wait for the secrets, so alert on more than 0 for a day. The provider's log names the OSD or
+the client (`blocks cannot end by themselves`).
+
+| `reason` | What it is | What ends it |
+|---|---|---|
+| `osd` | an OSD does not answer, or refuses the new ticket as it reaches no monitor. Also one that is marked down: its process may live on | the OSD comes back, or `ceph osd purge` once it is gone for good |
+| `connection` | an OSD has a connection of the client | its host lets go of the disk, restarts or goes down. An OSD closes the connection of a host that is gone after `ms_connection_idle_timeout` (15 minutes) |
+| `option` | `osd_discard_disconnected_ops` is off at an OSD, so it may still do what a client asked for that is gone | turn it on (Ceph's default) |
+| `ceph` | Ceph is older than 20.2.4, or the pass failed | an upgrade; else the log says why. Until then only the host's word or an operator ends an entry |
+| `user` | the client's user can still write: its Fence has not ended yet | core repeats the Fence |
+| `operator` | a range, an entry that a re-established record adopted, or an obligation of a provider before this rule | *Releasing a fence* |
+
+**A host that comes back after its entry is gone** can write nothing with its old connection to the disk, and hears nothing either. The old
+device on it hangs until the host reboots.
 
 **When the host's word still reaches the provider.** Core carries it on the attachment's
 grant, so only while there is one:
@@ -878,10 +922,10 @@ grant, so only while there is one:
 | Case | The host's word after the Fence |
 |---|---|
 | A live migration whose source was fenced because it let go too late (`--handover-deadline`) | counts: the source's grant waits for its host |
-| A lost host, a Machine that central runs | **reaches nobody** once the Machine is recovered. Its old grant is gone by then, whatever the host says when it is back. The entry and the user stay until an operator releases the entry; the user goes with the volume too |
+| A lost host, a Machine that central runs | **reaches nobody** once the Machine is recovered. Its old grant is gone by then, whatever the host says when it is back. The entry and the user stay until the entry ends by itself |
 | A lost host, a Machine that is delegated to its cell | **reaches nobody** once the cell has cut the host off and recovers the Machine: from then on core does not wait for that host. The entry and the user stay, as in the row above |
 
-So the list grows by one entry for each disk whose attachment did not end cleanly: a
+So each disk whose attachment did not end cleanly leaves an entry for some hours: a
 crashed or lost host leaves one for each disk that was attached there. A
 planned move, stop or deletion leaves none. Entries in effect owe nothing and count
 towards no limit; a returned host takes new disks at once. Their number is the metric
@@ -1291,12 +1335,10 @@ both the claim and the record hides the loss).
 ### Releasing a fence
 
 An obligation is released only on evidence that its fenced client can no longer
-write. For the clients of an attachment that its host names in a settled release
-statement the provider does it by itself, if the statement still comes (*When an entry
-goes*; the release history has it as `host-statement`). All others are an
-operator's: those of a lost host whose Machine has been recovered, by central or by its cell, a
-host that rebooted, whose statement cannot be settled, and an entry that a
-re-established record adopted.
+write. The provider finds it by itself in two cases (*When an entry goes*). The release history has them as
+`no-ticket-no-connection` (every OSD showed it) and `host-statement` (the client's host said it in a settled
+release statement). So you have to act only on an entry that is held
+(`ectobase_ceph_fence_removal_held`), or to be quicker.
 
 | Evidence | Releases? |
 |---|---|
@@ -1342,7 +1384,8 @@ ectobase-ceph-volumeprovider fence reestablish-record --ceph-keyring=... --ceph-
 `fence list` prints the record's seq (`as of N`), then every obligation of
 the cluster: id, pool, volume, the UID of the cell it counts for, holder, reason, `up_to`, since, its entry,
 the entry's expiry as Ceph lists it, whether it is installed, the other
-obligations on the same entry, and its open incidents. `fence release`
+obligations on the same entry, its open incidents, and what it waits for to end (`ENDS`):
+`by itself: secrets from 17, needs 19`, for example, or `only by fence release`. `fence release`
 names obligations by id, and the seq it listed them at. **It is
 conditional**: it is refused when a named id is not standing, and when an
 entry of a named obligation gained an obligation after `--as-of` that it
@@ -1399,8 +1442,8 @@ In the Ceph cluster:
 
 | State | Removed when, and by whom | If it stays |
 |---|---|---|
-| Block of a cut-off attachment, on Ceph's blocklist and in the fence record | **after the loss of a host, by an operator who releases it**, at the latest in 2106. By the provider only if the attachment's host says that its client is gone and that Ceph answered all its requests, while core still has the attachment's grant: *When an entry goes* has the cases | *Releasing a fence*. That such an entry goes by itself, without the host's word, is planned |
-| cephx user of an attachment | by the provider, as the attachment is released. A Fence keeps it, without access to data. **After the loss of a host it stays until an operator releases the block**, or the volume is deleted. The host's word ends it only while core still has the attachment's grant | `ceph auth ls` shows it as `client.ecto-<attachment>.<n>` |
+| Block of a cut-off attachment, on Ceph's blocklist and in the fence record | by the provider, about 3 to 4 h later with Ceph's default ticket lifetime, once every OSD shows that the client can write no more. Earlier if the attachment's host says that its client is gone: *When an entry goes* | `ectobase_ceph_fence_removal_held` says what holds it. **An OSD that is down for good holds all of them** until it is purged. An operator can release one: *Releasing a fence* |
+| cephx user of an attachment | by the provider, as the attachment is released. A Fence keeps it, without access to data, until just before the block goes, or until the volume is deleted | `ceph auth ls` shows it as `client.ecto-<attachment>.<n>` |
 | Record of a volume (`volume.<id>` in the namespace `_ectobase-system`) | with the volume, by `DeleteVolume` | never edit it |
 | Entry of an ended attachment in that record, about 420 bytes | by the provider, at a later Publish or Unpublish, once its epoch is over, its user is gone and no block stands for it. The last two writers stay | an entry whose block stands goes after the block: *Releasing a fence*. **One that ended with its host's `UNSURE`** (the host restarted, or the client was cut off) stays with the volume, as a repeated `Unpublish` has to answer the same |
 | In that record: the id of an attachment that was unpublished before its Publish, and each host that registered anew while an attachment was bound to it, some 40 to 80 bytes each | with the volume | – |
@@ -1408,6 +1451,7 @@ In the Ceph cluster:
 | Snapshots that a holder made | by the provider, at each change of a holder and every `--snapshot-reap-interval` | *Snapshots* |
 | cephx user of an import, and the block of its client | the user when the import ends, or with the next attempt or `DeleteVolume` after a crash. The block ends by time, as `qemu-img` cannot write again after it | – |
 | History in the fence record | the last 100 releases, 100 closed incidents and 100 deletions are kept | – |
+| cephx user that asks the OSDs (`client.ectobase-fence-ask.<pool id>.<random>`) | by the provider, at the end of the pass that made it. After a crash by the next pass | **if the provider was removed for good right after a crash**, an operator removes it with `ceph auth rm` (*The provider's cephx user*) |
 | Open incident in the fence record | **stays until an operator** acknowledged it and resolved each of its volumes, or deleted them | *Fence obligations* |
 | **Copy of a fence record that was lost** (`fence-obligations.<fsid>.lost-<time>`) | never. `fence reestablish-record` makes one each time | an operator may delete it, with `rados rm`, once the incident is closed |
 | `client.ectobase-fence-record` and the fence record itself | never: one of each for the cluster | never delete them |

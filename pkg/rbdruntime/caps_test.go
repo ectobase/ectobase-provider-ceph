@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ceph/go-ceph/rbd"
 
@@ -84,10 +85,29 @@ func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 	releaseLater(t, rt, id)
 	fence(t, rt, id, "HostLost")
 	_ = img.Close()
+
+	// The block ends by itself: all but the numbers of the secrets is Ceph's own answer.
+	key := obligationOf(t, rt, id, attachmentHolder(att)).Entry
+	endBlocks(t, rt)
+	if noted(t, rt, key) == 0 {
+		t.Fatal("a pass noted no secret")
+	}
+	rt.ender.ceph = turnedOver{clusterTickets{rt.cluster}}
+	conn.Shutdown()
+	for end := time.Now().Add(time.Minute); isListed(t, rt, key); time.Sleep(100 * time.Millisecond) {
+		// An OSD may list the closed connection for a few passes more.
+		if held := endBlocks(t, rt); time.Now().After(end) {
+			t.Fatalf("the block is still there: %v", held)
+		}
+	}
+	expectNoAskers(t, rt, "with the documented caps")
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatalf("Unpublish: %v", err)
 	}
-	// The Fence kept the user, and the deletion finds it.
+	// Another Fence keeps its user, and the deletion finds it.
+	att, _ = publishKey(t, rt, id, 2)
+	fenceUpTo(t, rt, id, 2)
+	unpublishOK(t, rt, att, id)
 	if len(usersOf(t, att)) != 1 {
 		t.Fatal("no user is left for the deletion to find")
 	}

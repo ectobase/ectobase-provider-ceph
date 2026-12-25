@@ -198,6 +198,9 @@ type Config struct {
 	// condition after every audit: False while an incident that touches
 	// one of the pool's obligations is open (not acknowledged).
 	FenceIntegrity func(FenceIntegrity)
+	// BlocksHeld, when set, receives how many blocks of the pool cannot end by
+	// themselves, for each of HeldReasons, after every pass (blockend.go).
+	BlocksHeld func(map[string]int)
 	// FenceRecordPool is the RADOS pool of the cluster's one fence record,
 	// shared by every VolumePool's provider of the cluster (home.go): the
 	// first provider claims it, and a provider configured with another

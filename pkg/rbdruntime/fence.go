@@ -100,18 +100,19 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 //     (block). From here on none of their clients writes, whether it ever had a
 //     session or not;
 //  2. their users are revoked. With keep, the one whose key a host has stays, without
-//     access to any data, until its host says that it let go, or an operator releases
-//     the entry: a host that comes back needs it to learn that it is excluded
+//     access to any data, until the entry goes, or its host says that it let go: a
+//     host that comes back needs it to learn that it is excluded
 //     (rbdconn.ExcludedCaps). The entries exclude it, never the caps;
 //  3. their exclusive locks of the image are broken: the next holder's client may not
 //     blocklist their owner, which it would want to first.
 //
 // A krbd client has no blocklist latch, and writes again once its entry is gone. So
-// the entries stay, whatever Unfence, DeleteVolume or a restart do, until an operator
-// releases them on evidence (ReleaseFence), or the host says that no client is left
-// (releaseClients). Nobody has to: an entry in effect owes nothing (limit.go).
+// the entries stay, whatever Unfence, DeleteVolume or a restart do, until Ceph shows
+// that no client can write any more (endBlocks), the host says that none is left
+// (releaseClients), or an operator releases them on evidence (ReleaseFence). Nobody
+// waits for that: an entry in effect owes nothing (limit.go).
 //
-// Those marked before are left alone: an operator may have released their entries.
+// Those marked before are left alone: their entries may have gone since.
 func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, atts []string, reason string, upTo int64, keep bool) error {
 	atts = slices.DeleteFunc(slices.Clone(atts), func(att string) bool {
 		a := rec.Attachments[att]
@@ -299,8 +300,8 @@ func imageLockers(ioctx *rados.IOContext) (string, []imageClient, error) {
 	return header, out, nil
 }
 
-// Unfence ends nothing here: a fence obligation stands until an operator
-// releases it on evidence (ReleaseFence), and the watermark is never lowered.
+// Unfence ends nothing here: a fence obligation stands until its client can write no
+// more (endBlocks), and the watermark is never lowered.
 // The volume's record still judges whose call it is.
 func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)

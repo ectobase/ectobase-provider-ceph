@@ -67,6 +67,9 @@ type FenceObligation struct {
 	Installed bool
 	// OpenIncidents are the ids of the entry's open incidents.
 	OpenIncidents []string
+	// Ends says what it waits for to end by itself (blockend.go), or that only an
+	// operator can release it.
+	Ends string
 }
 
 // FenceObligations returns every standing fence obligation of the
@@ -79,6 +82,7 @@ func (r *Runtime) FenceObligations(ctx context.Context) ([]FenceObligation, uint
 	if err != nil {
 		return nil, 0, err
 	}
+	secrets, serr := clusterTickets{r.cluster}.ticketState()
 	err = r.store.withObligations(ctx, func(tx *obligationTx) error {
 		seq = tx.o.Seq
 		for key, e := range tx.o.Entries {
@@ -95,7 +99,7 @@ func (r *Runtime) FenceObligations(ctx context.Context) ([]FenceObligation, uint
 			}
 			for id, ref := range e.Refs {
 				o := FenceObligation{ID: id, Seq: ref.Seq, Pool: ref.Pool, Volume: ref.Volume, Cell: ref.Cell, Holder: ref.Holder, Reason: ref.Reason,
-					UpTo: ref.UpTo, Since: ref.Since, Entry: key, Until: until, Installed: e.Installed, OpenIncidents: open}
+					UpTo: ref.UpTo, Since: ref.Since, Entry: key, Until: until, Installed: e.Installed, OpenIncidents: open, Ends: ref.ends(e, secrets, serr)}
 				for other := range e.Refs {
 					if other != id {
 						o.SharedWith = append(o.SharedWith, other)
@@ -147,9 +151,9 @@ var errRelease = errors.New("refusing the release")
 // an obligation after AsOf that the release does not name, for the
 // evidence predates that later fence. It also refuses without a known
 // Evidence, without a note, and an evidence that does not fit an obligation
-// (unmapped is an attachment's). Nothing else releases an
-// obligation, not Unfence, a DeleteVolume, nor time, but the word of the
-// client's host (releaseClients).
+// (unmapped is an attachment's). Besides it, only the word of the client's host
+// (releaseClients) and Ceph's own answers (endBlocks) release an obligation: not
+// Unfence, a DeleteVolume, nor time.
 //
 // Before it releases an attachment's obligation it deletes the attachment's user
 // (Fence keeps it), so that no entry goes while the user can log in; a release that
