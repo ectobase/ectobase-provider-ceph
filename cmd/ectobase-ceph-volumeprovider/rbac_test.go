@@ -27,6 +27,7 @@ import (
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
@@ -177,7 +178,8 @@ func gone(err error) bool {
 // central and the Ceph test cluster. It refuses to start until its
 // VolumePool exists and registers that identity, as the chart's Job does,
 // keeping the pool's UID; then it reports its pool, renews its provider
-// Lease, reports a host's readiness, creates a Volume, publishes a grant
+// Lease, reports a host's readiness, serves a cell with its certificate of
+// the providers' CA, creates a Volume, publishes a grant
 // and authorizes its bound host, unpublishes and deletes them, and no
 // request of it is refused.
 // The finalizer apply its reconciles make to an object deleted since the
@@ -209,21 +211,31 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	const pool, provisioner = rbacPool, "ceph-rbac"
-	cfg, err := parseFlags([]string{"--kubeconfig=" + kubeconfig, "--pool=" + pool, "--provisioner=" + provisioner,
+	direct := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{Name: "cell-direct"}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{"203.0.113.0/24"}}}
+	if err := c.Create(ctx, direct); err != nil {
+		t.Fatal(err)
+	}
+	inCell := centraltest.StartCell(t, runtimev1alpha1.CellObjectReference{Name: direct.Name, UID: direct.UID}, runtimev1alpha1.VolumePoolEnforcer(pool))
+	args := []string{"--kubeconfig=" + kubeconfig, "--pool=" + pool, "--provisioner=" + provisioner,
 		"--capacity=10Gi", "--resync-interval=1s",
 		"--known-cells=" + t.TempDir(), "--known-cells-configmap=" + runtimev1alpha1.ProviderNamespace + "/" + charttest.Release + "-known-cells",
 		"--ceph-conf=" + ceph.ConfPath, "--ceph-keyring=" + ceph.KeyringPath, "--ceph-pool=" + ceph.Pool,
-		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock")})
+		"--state-dir=" + filepath.Join(dir, "state"), "--runtime-endpoint=unix://" + filepath.Join(dir, "rt.sock")}
+	alone, err := parseFlags(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parseFlags(append(args, "--enable-delegation", "--cell-certificate-dir="+inCell.Provider))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// The provider never creates its pool: it refuses to start while the
-	// pool is missing, unregistered, or registers another identity.
-	if code := start(ctx, cfg); code != 1 {
+	// The provider never creates its pool: without cells to serve it refuses to
+	// start while the pool is missing, unregistered, or registers another identity.
+	if code := start(ctx, alone); code != 1 {
 		t.Fatalf("start without the VolumePool: exit %d, want 1", code)
 	}
-	unregistered := *cfg
+	unregistered := *alone
 	unregistered.options.Pool = "pool-unregistered"
 	if err := c.Create(ctx, &storagev1alpha1.VolumePool{ObjectMeta: metav1.ObjectMeta{Name: unregistered.options.Pool}}); err != nil {
 		t.Fatal(err)
@@ -253,7 +265,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	if err := c.Update(ctx, vp); err != nil {
 		t.Fatal(err)
 	}
-	if code := start(ctx, cfg); code != 1 {
+	if code := start(ctx, alone); code != 1 {
 		t.Fatalf("start with another identity registered: exit %d, want 1", code)
 	}
 	for range 2 { // an upgrade, and one that changes nothing
@@ -302,6 +314,19 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		running()
 		known := &corev1.ConfigMap{}
 		return c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.ProviderNamespace, Name: charttest.Release + "-known-cells"}, known) == nil && known.Data[providercell.KnownCellsKey] == "cells: []\n"
+	})
+	// A cell comes, and its API takes the provider by its certificate of the providers' CA.
+	direct.Status.Endpoint = &computev1alpha1.CellEndpoint{Server: inCell.Server, CABundle: inCell.CA}
+	if err := c.Status().Update(ctx, direct); err != nil {
+		t.Fatal(err)
+	}
+	there, err := inCell.Report(ctx, direct.UID, runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderVolumePool, Name: pool, UID: installation}, "203.0.113.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the host of the cell ready", func() bool {
+		running()
+		return inCell.Broker.Get(ctx, client.ObjectKeyFromObject(there), there) == nil && meta.IsStatusConditionTrue(there.Status.Conditions, runtimev1alpha1.ConditionProviderReady)
 	})
 	eventually(t, "the VolumePool's status", func() bool {
 		running()
