@@ -660,7 +660,8 @@ nobody knows; a mapping somebody took; a lost state of the plugin) is
 That stays so, whatever the host says later. The provider stores the outcome with the
 attachment and answers it to core.
 
-**A statement that comes after the Fence** can end the entry (*When an entry goes*).
+**A statement that comes after the Fence** can end the entry, if it still reaches the
+provider (*When an entry goes*).
 
 **A client the plugin cannot name.** The provider sees a client as soon as it has a
 monitor session, the plugin once its mapping exists. A mapping that fails in between
@@ -838,9 +839,14 @@ it hears nothing, and keeps the device until it reboots. The user may do two
 things from the host's address: read the monitors' maps, as before,
 and ask for the size of its image (`get_size` on `rbd_header.<id>`). It
 reads and writes no data, and cannot map, lock or watch the image. The caps never
-exclude anybody: the entries do. The user is deleted before the entry of its
-attachment is removed, once the host says that it restarted or knows that it is cut
-off, and with the volume. It is deleted at once by an integrity incident, and by a
+exclude anybody: the entries do. The user is deleted
+- before the entry of its attachment is removed;
+- once the host says that it restarted or knows that it is cut off, if its word still
+  reaches the provider (*When an entry goes*). After the loss of a host it mostly does
+  not, and the user stays;
+- with the volume.
+
+It is deleted at once by an integrity incident, and by a
 Fence that comes while another call may still be giving the user more caps (a
 `Promote` that never finished, for example): the monitors would take that call's late
 command for a user that exists.
@@ -850,12 +856,21 @@ command for a user that exists.
 An entry goes in two cases only:
 - the attachment's host says, signed, that no client of it is left **and** that Ceph
   answered every request they had sent (`no_client_left` and `settled`). A fenced host
-  that never went down can say that;
+  that never went down can say that, and its word has to reach the provider (below);
 - an operator releases it on evidence (*Releasing a fence*).
 
 Otherwise it stays until 2106: after a host restarted, as nobody can say how its last
 requests ended, and after an attachment ended because it was cut off. No Unfence,
 Unpublish, DeleteVolume, restart of the provider or passing of time removes one.
+
+**When the host's word still reaches the provider.** Core carries it on the attachment's
+grant, so only while there is one:
+
+| Case | The host's word after the Fence |
+|---|---|
+| A live migration whose source was fenced because it let go too late (`--handover-deadline`) | counts: the source's grant waits for its host |
+| A lost host, a Machine that central runs | **reaches nobody** once the Machine is recovered. Its old grant is gone by then, whatever the host says when it is back. The entry and the user stay until an operator releases the entry; the user goes with the volume too |
+| A lost host, a Machine that is delegated to its cell | counts if the same host comes back and was not deleted: the cell keeps the old grant for it |
 
 So the list grows by one entry for each disk whose attachment did not end cleanly: a
 crashed or lost host leaves one for each disk that was attached there. A
@@ -1268,9 +1283,9 @@ both the claim and the record hides the loss).
 
 An obligation is released only on evidence that its fenced client can no longer
 write. For the clients of an attachment that its host names in a settled release
-statement the provider does it by itself, as soon as the statement comes (*How a
-holder ends*; the release history has it as `host-statement`). All others are an
-operator's: a host that rebooted, whose statement cannot be settled, and an entry that a
+statement the provider does it by itself, if the statement still comes (*When an entry
+goes*; the release history has it as `host-statement`). All others are an
+operator's: those of a lost host whose Machine central has recovered, a host that rebooted, whose statement cannot be settled, and an entry that a
 re-established record adopted.
 
 | Evidence | Releases? |
@@ -1374,8 +1389,8 @@ In the Ceph cluster:
 
 | State | Removed when, and by whom | If it stays |
 |---|---|---|
-| Block of a cut-off attachment, on Ceph's blocklist and in the fence record | by the provider, once the attachment's host says that its client is gone and that Ceph answered all its requests. **Else it stays until an operator releases it**, at the latest until 2106 | *When an entry goes*, *Releasing a fence*. That such an entry goes by itself, without the host's word, is planned |
-| cephx user of an attachment | by the provider, as the attachment is released. A Fence keeps it, without access to data, until the host has let go, an operator releases the block, or the volume is deleted | `ceph auth ls` shows it as `client.ecto-<attachment>.<n>` |
+| Block of a cut-off attachment, on Ceph's blocklist and in the fence record | **after the loss of a host, by an operator who releases it**, at the latest in 2106. By the provider only if the attachment's host says that its client is gone and that Ceph answered all its requests, while core still has the attachment's grant: *When an entry goes* has the cases | *Releasing a fence*. That such an entry goes by itself, without the host's word, is planned |
+| cephx user of an attachment | by the provider, as the attachment is released. A Fence keeps it, without access to data. **After the loss of a host it stays until an operator releases the block**, or the volume is deleted. The host's word ends it only while core still has the attachment's grant | `ceph auth ls` shows it as `client.ecto-<attachment>.<n>` |
 | **Record of a volume** (`volume.<id>` in the namespace `_ectobase-system`): one entry for each attachment the volume ever had, one for each host that registered anew meanwhile | with the volume, by `DeleteVolume`. It does not get shorter before | nothing to do; never edit it |
 | Data of a deleted volume | by `DeleteVolume`, over several calls if it is large. Core repeats the call | the Volume's `Ready` condition; *Deleting a volume* |
 | Snapshots that a holder made | by the provider, at each change of a holder and every `--snapshot-reap-interval` | *Snapshots* |
