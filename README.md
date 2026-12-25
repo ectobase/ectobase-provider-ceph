@@ -220,6 +220,7 @@ make image       # build the Ceph test image with Nix and load it into Docker
 make test        # loads the image, then runs every test against real Ceph
 make test-vm     # the krbd tests, as root in NixOS VMs (needs /dev/kvm only)
 make test-vm-6.12  # krbd on Linux 6.12, with aes attachment keys (no aes256k)
+make test-vm-block-ends  # a cut off client, before and after its block ends (8 min)
 ```
 
 Or from outside the shell: `nix develop -c make test`.
@@ -272,6 +273,12 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   the cause, and, the monitors allowing `aes` too, `test/endtoend` maps
   with the keys of `--attachment-key-type=aes`
   (`ECTOBASE_ATTACHMENT_KEY_TYPE`).
+- `make test-vm-block-ends` (`vm-block-ends`, `nix/vmtest/block-ends.py`) runs a
+  kernel client that goes on writing after its Fence, against real tickets that live a
+  minute. The block ends by the provider's own passes, once the tickets are worthless
+  and no OSD has a connection of the client. Nothing of the client is written before
+  that, nor after it. Two controls tell a pass what is not so, once about the tickets
+  and once about the connections; then the client's writes do land.
 - `internal/blockio` reads and writes a staged device with `O_DIRECT`, as a
   hypervisor does, past the page cache.
 - `pkg/rbdruntime` and `pkg/krbdplugin` run core's conformance suites

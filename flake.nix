@@ -45,6 +45,14 @@
           hosts = [ "hostA" "hostB" ];
           testScript = builtins.readFile ./nix/vmtest/krbd-facts.py;
         };
+        # Tickets that live a minute instead of an hour (make test-vm-block-ends).
+        checks.vm-block-ends = vmtest.mkTest {
+          name = "block-ends";
+          hosts = [ "hostA" "hostB" ];
+          osds = 2;
+          extraConf = "auth_service_ticket_ttl = 60";
+          testScript = builtins.readFile ./nix/vmtest/block-ends.py;
+        };
         # hack/test-chart.sh, offline (make test-chart runs it in the dev shell).
         checks.chart = pkgs.callPackage ./nix/chart-check.nix {
           inherit k8sSchemas;

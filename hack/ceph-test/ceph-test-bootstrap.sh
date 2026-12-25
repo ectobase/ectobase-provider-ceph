@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # ceph-test-bootstrap: a single-node Ceph cluster for tests. One mon (or one
-# per port in $MON_PORTS: a, b, c, ...), one mgr and one OSD on a file-backed BlueStore device, and one replicated pool of
-# size 1 with the rbd application. It writes ceph.conf and the admin keyring
+# per port in $MON_PORTS: a, b, c, ...), one mgr, $OSDS OSDs on file-backed
+# BlueStore devices, and one replicated pool of size 1 with the rbd application. It writes ceph.conf and the admin keyring
 # to $CEPH_OUT, then $CEPH_OUT/ready, and runs until a daemon exits.
 # Wrapped by writeShellApplication (flake.nix): bash, errexit, nounset,
 # pipefail.
@@ -14,7 +14,9 @@
 : "${MON_PORT:=3300}"              # msgr2 only
 : "${MON_PORTS:=$MON_PORT}"         # one mon per port; a quorum needs most
 : "${CEPH_POOL:=rbd}"
-: "${OSD_SIZE_BYTES:=8589934592}"  # 8 GiB, a sparse file
+: "${OSDS:=1}"
+: "${OSD_SIZE_BYTES:=8589934592}"  # 8 GiB, a sparse file, for each OSD
+: "${EXTRA_CONF:=}"                # more lines for the daemons' [global]
 
 CONF="$CEPH_DATA/ceph.conf"
 FSID="$(cat /proc/sys/kernel/random/uuid)"
@@ -61,6 +63,7 @@ mon_warn_on_pool_no_redundancy = false
 mon_data_avail_warn = 1
 mon_data_avail_crit = 0
 mon_max_pg_per_osd = 1000
+$EXTRA_CONF
 
 [mon]
 mon_data = $CEPH_DATA/mon/ceph-\$id
@@ -128,20 +131,23 @@ done
 ceph-mgr -c "$CONF" -i x -f &
 pids+=($!)
 
-# osd.0 on a file-backed BlueStore device ($osd_data/block, created by --mkfs).
-OSD_UUID="$(cat /proc/sys/kernel/random/uuid)"
-OSD_SECRET="$(ceph-authtool --gen-print-key)"
-OSD_ID="$(echo "{\"cephx_secret\": \"$OSD_SECRET\"}" | "${ceph[@]}" osd new "$OSD_UUID" -i -)"
-OSD_DIR="$CEPH_DATA/osd/ceph-$OSD_ID"
-mkdir -p "$OSD_DIR"
-ceph-authtool --create-keyring "$OSD_DIR/keyring" --name "osd.$OSD_ID" --add-key "$OSD_SECRET" >/dev/null
-ceph-osd -c "$CONF" -i "$OSD_ID" --mkfs --osd-uuid "$OSD_UUID"
-ceph-osd -c "$CONF" -i "$OSD_ID" -f &
-pids+=($!)
+# osd.0, osd.1, ..., each on a file-backed BlueStore device ($osd_data/block, created
+# by --mkfs).
+for _ in $(seq "$OSDS"); do
+  OSD_UUID="$(cat /proc/sys/kernel/random/uuid)"
+  OSD_SECRET="$(ceph-authtool --gen-print-key)"
+  OSD_ID="$(echo "{\"cephx_secret\": \"$OSD_SECRET\"}" | "${ceph[@]}" osd new "$OSD_UUID" -i -)"
+  OSD_DIR="$CEPH_DATA/osd/ceph-$OSD_ID"
+  mkdir -p "$OSD_DIR"
+  ceph-authtool --create-keyring "$OSD_DIR/keyring" --name "osd.$OSD_ID" --add-key "$OSD_SECRET" >/dev/null
+  ceph-osd -c "$CONF" -i "$OSD_ID" --mkfs --osd-uuid "$OSD_UUID"
+  ceph-osd -c "$CONF" -i "$OSD_ID" -f &
+  pids+=($!)
+done
 
-# Wait for the OSD to be up and in.
+# Wait for the OSDs to be up and in.
 for _ in $(seq 120); do
-  [ "$("${ceph[@]}" osd stat -f json | grep -o '"num_up_osds":[0-9]*' | cut -d: -f2)" = 1 ] && break
+  [ "$("${ceph[@]}" osd stat -f json | grep -o '"num_up_osds":[0-9]*' | cut -d: -f2)" = "$OSDS" ] && break
   sleep 1
 done
 

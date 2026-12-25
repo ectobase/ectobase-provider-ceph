@@ -100,6 +100,12 @@ test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --a
 	echo 'TestImportPublishStageRead|TestHandoverRing' > $(VMTEST_BIN)/endtoend.test.run
 	$(call vmtest-driver,vm-krbd-6-12)
 
+.PHONY: test-vm-block-ends
+test-vm-block-ends: ## Show in NixOS VMs that a cut off client writes nothing, also after its block has ended by itself (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/rbdruntime.test ./pkg/rbdruntime
+	$(call vmtest-driver,vm-block-ends)
+
 # The package whose vendor directory nix/vendor-hash pins.
 VENDOR_PACKAGE := ectobase-ceph-volumeplugin
 # The images (flake outputs image-<name>): ghcr.io/ectobase/<name>:<revision>.
