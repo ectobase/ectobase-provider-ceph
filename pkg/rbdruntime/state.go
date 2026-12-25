@@ -519,6 +519,11 @@ func readRecord(ioctx *rados.IOContext, oid string) (*record, uint64, error) {
 	if rec.Version != recordVersion {
 		return nil, 0, fmt.Errorf("volume record version %d, want %d", rec.Version, recordVersion)
 	}
+	// Not every call that saves the record judges its subject first (ExpandVolume,
+	// tidy): one of an older provider would drop what it does not know.
+	if t := rec.Tracker; t != nil && t.Version > subject.SubjectStateVersion {
+		return nil, 0, fmt.Errorf("the volume's subject state has version %d, newer than %d, the newest this provider reads", t.Version, subject.SubjectStateVersion)
+	}
 	return &rec, ver, nil
 }
 
