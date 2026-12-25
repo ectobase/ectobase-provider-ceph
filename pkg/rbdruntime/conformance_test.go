@@ -21,7 +21,7 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
 // TestConformance runs core's ERI VolumeRuntime suite against the real
@@ -77,7 +77,7 @@ func (c *suiteClients) excluded(t *testing.T, rt *Runtime, id string) []string {
 }
 
 func conform(t *testing.T, delegation bool) {
-	raw := ocitest.Pattern(1<<20, 41)
+	raw := ocidisktest.Pattern(1<<20, 41)
 	src, err := registry.PushDisk(t.Context(), "disks/conformance", raw, "raw", "")
 	if err != nil {
 		t.Fatal(err)
@@ -86,22 +86,22 @@ func conform(t *testing.T, delegation bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oversized, err := registry.Push(t.Context(), ocitest.Artifact{
+	oversized, err := registry.Push(t.Context(), ocidisktest.Artifact{
 		Repository: "disks/conformance", Tag: "oversized",
-		LayerMediaType: ocitest.ArtifactType + ".raw", Layer: ocitest.Pattern(4096, 42),
+		LayerMediaType: ocidisktest.ArtifactType + ".raw", Layer: ocidisktest.Pattern(4096, 42),
 		VirtualSize: 2 * conformance.DefaultVolumeSize,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	// A qcow2 whose backing file is a host path: no acceptable disk.
-	backed, err := ocitest.QCOW2Backed(t.Context(), "/etc/hostname", 1<<20)
+	backed, err := ocidisktest.QCOW2Backed(t.Context(), "/etc/hostname", 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	invalid, err := registry.Push(t.Context(), ocitest.Artifact{
+	invalid, err := registry.Push(t.Context(), ocidisktest.Artifact{
 		Repository: "disks/conformance", Tag: "backed",
-		LayerMediaType: ocitest.ArtifactType + ".qcow2", Layer: backed, VirtualSize: 1 << 20,
+		LayerMediaType: ocidisktest.ArtifactType + ".qcow2", Layer: backed, VirtualSize: 1 << 20,
 	})
 	if err != nil {
 		t.Fatal(err)

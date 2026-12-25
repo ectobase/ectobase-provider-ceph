@@ -21,18 +21,19 @@ import (
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
+	"github.com/ectobase/ectobase/pkg/ocidisk"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
 // pushLayer pushes layer, as is, as a disk of format ("raw" or "qcow2")
 // with compression ("", "gzip" or "zstd") and the annotated virtual size.
 func pushLayer(t testing.TB, tag, format, compression string, layer []byte, virtualSize int64) string {
 	t.Helper()
-	mediaType := ocitest.ArtifactType + "." + format
+	mediaType := ocidisktest.ArtifactType + "." + format
 	if compression != "" {
 		mediaType += "+" + compression
 	}
-	p, err := registry.Push(t.Context(), ocitest.Artifact{
+	p, err := registry.Push(t.Context(), ocidisktest.Artifact{
 		Repository: "disks/import", Tag: tag, LayerMediaType: mediaType, Layer: layer, VirtualSize: virtualSize,
 	})
 	if err != nil {
@@ -74,7 +75,7 @@ func expectNoScratch(t testing.TB, rt *Runtime) {
 // and the volume never holds the file's bytes.
 func TestQCOW2ImportRefusesExternalFiles(t *testing.T) {
 	const disk = 1 << 20
-	secret := ocitest.Pattern(disk, 51)
+	secret := ocidisktest.Pattern(disk, 51)
 	host := filepath.Join(t.TempDir(), "secret")
 	if err := os.WriteFile(host, secret, 0o600); err != nil {
 		t.Fatal(err)
@@ -110,22 +111,22 @@ func TestQCOW2ImportRefusesExternalFiles(t *testing.T) {
 		layer func(ctx context.Context) ([]byte, error)
 	}{
 		{"a host file as the backing file", func(ctx context.Context) ([]byte, error) {
-			return ocitest.QCOW2Backed(ctx, host, disk)
+			return ocidisktest.QCOW2Backed(ctx, host, disk)
 		}},
 		{"the provider's keyring as the backing file", func(ctx context.Context) ([]byte, error) {
-			return ocitest.QCOW2Backed(ctx, cfg.KeyringPath, disk)
+			return ocidisktest.QCOW2Backed(ctx, cfg.KeyringPath, disk)
 		}},
 		{"a json: backing file", func(ctx context.Context) ([]byte, error) {
-			return ocitest.QCOW2Backed(ctx, `json:{"driver":"raw","file":{"driver":"file","filename":"`+host+`"}}`, disk)
+			return ocidisktest.QCOW2Backed(ctx, `json:{"driver":"raw","file":{"driver":"file","filename":"`+host+`"}}`, disk)
 		}},
 		{"an nbd backing file", func(ctx context.Context) ([]byte, error) {
-			return ocitest.QCOW2Backed(ctx, "nbd://"+ln.Addr().String()+"/disk", disk)
+			return ocidisktest.QCOW2Backed(ctx, "nbd://"+ln.Addr().String()+"/disk", disk)
 		}},
 		{"a raw external data file", func(ctx context.Context) ([]byte, error) {
-			return ocitest.QCOW2DataFile(ctx, host, disk, true)
+			return ocidisktest.QCOW2DataFile(ctx, host, disk, true)
 		}},
 		{"an external data file", func(ctx context.Context) ([]byte, error) {
-			return ocitest.QCOW2DataFile(ctx, host, disk, false)
+			return ocidisktest.QCOW2DataFile(ctx, host, disk, false)
 		}},
 	}
 	rt := newRuntimeWith(t, cfg)
@@ -177,7 +178,7 @@ func TestQemuImgRunsUnderLimits(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.QemuImg = qemuImgWrapper(t, `{ ulimit -t; ulimit -v; ulimit -c; } > "`+out+`/limits-$1"`)
 	rt := newRuntimeWith(t, cfg)
-	raw := ocitest.Pattern(1<<20, 52)
+	raw := ocidisktest.Pattern(1<<20, 52)
 	f, err := registry.PushDisk(t.Context(), "disks/limits", raw, "qcow2", "")
 	if err != nil {
 		t.Fatal(err)
@@ -234,19 +235,19 @@ func expectRetrying(t testing.TB, rt *Runtime, id, want string) {
 // volume; what the provider's side is to blame for keeps it PROVISIONING,
 // and the next CreateVolume retries it.
 func TestImportFailureStages(t *testing.T) {
-	raw := ocitest.Pattern(1<<20, 53)
+	raw := ocidisktest.Pattern(1<<20, 53)
 	good, err := registry.PushDisk(t.Context(), "disks/stages", raw, "qcow2", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	qcow2, err := ocitest.QCOW2(t.Context(), raw)
+	qcow2, err := ocidisktest.QCOW2(t.Context(), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	t.Run("a malformed qcow2 fails", func(t *testing.T) {
 		rt := newRuntime(t)
-		ref := pushLayer(t, "malformed", "qcow2", "", ocitest.Pattern(1<<20, 54), 1<<20)
+		ref := pushLayer(t, "malformed", "qcow2", "", ocidisktest.Pattern(1<<20, 54), 1<<20)
 		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "qemu-img info")
 		expectNoScratch(t, rt)
 	})
@@ -266,7 +267,7 @@ func TestImportFailureStages(t *testing.T) {
 	})
 	t.Run("an encrypted qcow2 fails", func(t *testing.T) {
 		rt := newRuntime(t)
-		enc, err := ocitest.QCOW2Encrypted(t.Context(), 1<<20)
+		enc, err := ocidisktest.QCOW2Encrypted(t.Context(), 1<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +277,7 @@ func TestImportFailureStages(t *testing.T) {
 	})
 	t.Run("a qcow2 marked corrupt fails", func(t *testing.T) {
 		rt := newRuntime(t)
-		ref := pushLayer(t, "corrupt", "qcow2", "", ocitest.MarkCorrupt(qcow2), 1<<20)
+		ref := pushLayer(t, "corrupt", "qcow2", "", ocidisktest.MarkCorrupt(qcow2), 1<<20)
 		expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, ref), eristatus.ReasonSourceInvalid, "marked corrupt")
 		expectNoScratch(t, rt)
 	})
@@ -319,7 +320,7 @@ func TestQemuImgEnvironment(t *testing.T) {
 	cfg := testConfig(t)
 	cfg.QemuImg = qemuImgWrapper(t, `tr '\0' '\n' < /proc/$$/environ > "`+out+`/env-$1"`)
 	rt := newRuntimeWith(t, cfg)
-	f, err := registry.PushDisk(t.Context(), "disks/env", ocitest.Pattern(1<<20, 55), "qcow2", "")
+	f, err := registry.PushDisk(t.Context(), "disks/env", ocidisktest.Pattern(1<<20, 55), "qcow2", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,13 +342,13 @@ func TestQemuImgEnvironment(t *testing.T) {
 // can need (zeros compress to nothing) FAILS as too large instead of
 // filling the state dir.
 func TestQCOW2ScratchIsBounded(t *testing.T) {
-	qcow2, err := ocitest.QCOW2(t.Context(), ocitest.Pattern(1<<20, 56))
+	qcow2, err := ocidisktest.QCOW2(t.Context(), ocidisktest.Pattern(1<<20, 56))
 	if err != nil {
 		t.Fatal(err)
 	}
 	const size = 16 << 20
-	padded := append(qcow2, make([]byte, maxQCOW2Layer(size)+1-int64(len(qcow2)))...)
-	layer, err := ocitest.Compress(padded, "zstd")
+	padded := append(qcow2, make([]byte, ocidisk.MaxQCOW2(size)+1-int64(len(qcow2)))...)
+	layer, err := ocidisktest.Compress(padded, "zstd")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +366,7 @@ func TestQCOW2ScratchIsBounded(t *testing.T) {
 
 func mustCompress(t testing.TB, b []byte) []byte {
 	t.Helper()
-	out, err := ocitest.Compress(b, "zstd")
+	out, err := ocidisktest.Compress(b, "zstd")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +385,7 @@ func TestDeleteVolumeDuringAQCOW2Convert(t *testing.T) {
 	// A slow convert: 64 KiB/s.
 	cfg.QemuImg = qemuImgWrapper(t, `[ "$1" = convert ] && { shift; exec `+real+` convert -r 65536 "$@"; }`)
 	rt := newRuntimeWith(t, cfg)
-	f, err := registry.PushDisk(t.Context(), "disks/slow", ocitest.Pattern(4<<20, 57), "qcow2", "")
+	f, err := registry.PushDisk(t.Context(), "disks/slow", ocidisktest.Pattern(4<<20, 57), "qcow2", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,10 +429,10 @@ func TestDeleteVolumeDuringAQCOW2Convert(t *testing.T) {
 // the digest the tag resolved to, so an attempt restarted after the tag
 // moved still imports the disk the volume started with.
 func TestRestartedImportKeepsTheResolvedManifest(t *testing.T) {
-	first, second := ocitest.Pattern(1<<20, 58), ocitest.Pattern(1<<20, 59)
-	push := func(disk []byte) ocitest.Pushed {
-		p, err := registry.Push(t.Context(), ocitest.Artifact{
-			Repository: "disks/retag", Tag: "v1", LayerMediaType: ocitest.ArtifactType + ".raw", Layer: disk, VirtualSize: 1 << 20,
+	first, second := ocidisktest.Pattern(1<<20, 58), ocidisktest.Pattern(1<<20, 59)
+	push := func(disk []byte) ocidisktest.Pushed {
+		p, err := registry.Push(t.Context(), ocidisktest.Artifact{
+			Repository: "disks/retag", Tag: "v1", LayerMediaType: ocidisktest.ArtifactType + ".raw", Layer: disk, VirtualSize: 1 << 20,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -468,7 +469,7 @@ func TestRestartedImportKeepsTheResolvedManifest(t *testing.T) {
 // attempt fail after the idle timeout, transiently, instead of leaving the
 // volume PROVISIONING forever without progress.
 func TestStalledDownloadIsRetried(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/stall", ocitest.Pattern(1<<20, 60), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/stall", ocidisktest.Pattern(1<<20, 60), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,7 +507,7 @@ func TestQemuImgActsAsItsOwnUser(t *testing.T) {
 	stat -c %a "$(dirname "$keyring")" > "`+out+`/dir-mode"
 esac; done`)
 	rt := newRuntimeWith(t, cfg)
-	f, err := registry.PushDisk(t.Context(), "disks/own-user", ocitest.Pattern(1<<20, 64), "qcow2", "")
+	f, err := registry.PushDisk(t.Context(), "disks/own-user", ocidisktest.Pattern(1<<20, 64), "qcow2", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,12 +560,12 @@ func keyOf(keyring []byte) string {
 // must not blocklist the other's connection (its own entity, but not its
 // own import): it answers IN_USE, and the other keeps working.
 func TestDeleteVolumeSparesAnotherProvider(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/two-providers", ocitest.Pattern(6<<20, 65), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/two-providers", ocidisktest.Pattern(6<<20, 65), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	stalled, release := make(chan struct{}, 1), make(chan struct{})
-	registry.Intercept(ocitest.StallBlobsAfter(5<<20, stalled, release))
+	registry.Intercept(ocidisktest.StallBlobsAfter(5<<20, stalled, release))
 	t.Cleanup(func() { registry.Intercept(nil) })
 	t.Cleanup(func() { close(release) })
 
@@ -633,11 +634,11 @@ func retryConfig(t testing.TB, attempts int) Config {
 // resolution is bounded by RegistryIdleTimeout, the attempt fails, and the
 // volume FAILS once MaxImportAttempts attempts did.
 func TestImportOfARegistryThatNeverAnswers(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/hang", ocitest.Pattern(1<<20, 66), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/hang", ocidisktest.Pattern(1<<20, 66), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry.Intercept(ocitest.HangManifests)
+	registry.Intercept(ocidisktest.HangManifests)
 	t.Cleanup(func() { registry.Intercept(nil) })
 	cfg := retryConfig(t, 2)
 	cfg.RegistryIdleTimeout = 500 * time.Millisecond
@@ -655,7 +656,7 @@ func TestImportOfARegistryThatNeverAnswers(t *testing.T) {
 // provider's failure and retried, but its attempts count: after
 // MaxImportAttempts the volume FAILS.
 func TestImportAttemptsAreBounded(t *testing.T) {
-	layer, err := ocitest.QCOW2BadCompressedData(t.Context(), 1<<20)
+	layer, err := ocidisktest.QCOW2BadCompressedData(t.Context(), 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -673,11 +674,11 @@ func TestImportAttemptsAreBounded(t *testing.T) {
 // TestImportAttemptDeadline: a download that never idles (a byte at a
 // time) cannot hold an attempt beyond ImportTimeout.
 func TestImportAttemptDeadline(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/trickle", ocitest.Pattern(1<<20, 67), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/trickle", ocidisktest.Pattern(1<<20, 67), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry.Intercept(ocitest.ThrottleBlobs(1, 10*time.Millisecond))
+	registry.Intercept(ocidisktest.ThrottleBlobs(1, 10*time.Millisecond))
 	t.Cleanup(func() { registry.Intercept(nil) })
 	cfg := retryConfig(t, 1)
 	cfg.ImportTimeout = time.Second
@@ -692,7 +693,7 @@ func TestImportRetryBacksOff(t *testing.T) {
 	cfg.QemuImg = qemuImgWrapper(t, `[ "$1" = convert ] && { echo convert broke >&2; exit 1; }`)
 	cfg.ImportRetryBackoff = time.Hour
 	rt := newRuntimeWith(t, cfg)
-	f, err := registry.PushDisk(t.Context(), "disks/backoff", ocitest.Pattern(1<<20, 68), "qcow2", "")
+	f, err := registry.PushDisk(t.Context(), "disks/backoff", ocidisktest.Pattern(1<<20, 68), "qcow2", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,7 +718,7 @@ func TestImportRetryBacksOff(t *testing.T) {
 // TestImportsRunAtMostMaxConcurrent: imports beyond MaxConcurrentImports
 // wait, their volumes PROVISIONING, without an attempt, until one ends.
 func TestImportsRunAtMostMaxConcurrent(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/concurrent", ocitest.Pattern(1<<20, 70), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/concurrent", ocidisktest.Pattern(1<<20, 70), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -758,7 +759,7 @@ func TestImportsRunAtMostMaxConcurrent(t *testing.T) {
 // SOURCE_TOO_LARGE before it is downloaded.
 func TestImportRefusesAnOversizedLayer(t *testing.T) {
 	const size = 16 << 20
-	ref := pushLayer(t, "skippable", "raw", "zstd", ocitest.ZstdSkippable(int(maxLayerSize(size))+1), 1<<20)
+	ref := pushLayer(t, "skippable", "raw", "zstd", ocidisktest.ZstdSkippable(int(ocidisk.MaxLayer(size))+1), 1<<20)
 	var blobs atomic.Int32
 	registry.Intercept(func(w http.ResponseWriter, req *http.Request, next http.Handler) {
 		if strings.Contains(req.URL.Path, "/blobs/") {
@@ -779,11 +780,11 @@ func TestImportRefusesAnOversizedLayer(t *testing.T) {
 // attempt. Under ImportMinThroughput the attempt fails transiently, after
 // the grace and a window.
 func TestSlowDripImportIsRetried(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/drip", ocitest.Pattern(1<<20, 68), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/drip", ocidisktest.Pattern(1<<20, 68), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry.Intercept(ocitest.ThrottleBlobs(16, 20*time.Millisecond))
+	registry.Intercept(ocidisktest.ThrottleBlobs(16, 20*time.Millisecond))
 	t.Cleanup(func() { registry.Intercept(nil) })
 	cfg := testConfig(t)
 	cfg.ImportMinThroughput = 64 << 10

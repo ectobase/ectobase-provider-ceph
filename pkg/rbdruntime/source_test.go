@@ -17,7 +17,7 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
 // serveWrong makes the registry answer layer's downloads with body, under
@@ -31,7 +31,7 @@ func serveWrong(t testing.TB, layer, body []byte) {
 // TestImportRefusesWrongBytes: a registry serving other bytes than the
 // manifest's layer digest FAILS the volume, however the bytes end.
 func TestImportRefusesWrongBytes(t *testing.T) {
-	disk, evil := ocitest.Pattern(1<<20, 61), ocitest.Pattern(1<<20, 62)
+	disk, evil := ocidisktest.Pattern(1<<20, 61), ocidisktest.Pattern(1<<20, 62)
 	rt := newRuntime(t)
 
 	t.Run("raw, the same length", func(t *testing.T) {
@@ -74,7 +74,7 @@ func gzipOf(t testing.TB, b []byte) []byte {
 // TestImportChecksTheRawLength: a raw disk shorter or longer than its
 // annotation FAILS.
 func TestImportChecksTheRawLength(t *testing.T) {
-	disk := ocitest.Pattern(1<<20, 63)
+	disk := ocidisktest.Pattern(1<<20, 63)
 	rt := newRuntime(t)
 	short := pushLayer(t, "raw-short", "raw", "", disk, 2<<20)
 	expectFailed(t, importOutcome(t, rt, newVolumeID(t), 16<<20, short), eristatus.ReasonSourceInvalid, "its annotation says 2097152")
@@ -88,13 +88,13 @@ func TestImportChecksTheRawLength(t *testing.T) {
 func TestImportTooLarge(t *testing.T) {
 	rt := newRuntime(t)
 	t.Run("by its annotation, before the download", func(t *testing.T) {
-		ref := pushLayer(t, "large-annotated", "raw", "", ocitest.Pattern(4096, 64), 32<<20)
+		ref := pushLayer(t, "large-annotated", "raw", "", ocidisktest.Pattern(4096, 64), 32<<20)
 		holdBlobs(t) // the check needs no download
 		info := importOutcome(t, rt, newVolumeID(t), 16<<20, ref)
 		expectFailed(t, info, eristatus.ReasonSourceTooLarge, "larger than the volume's 16777216")
 	})
 	t.Run("by its qcow2 header", func(t *testing.T) {
-		qcow2, err := ocitest.QCOW2Sparse(t.Context(), 32<<20)
+		qcow2, err := ocidisktest.QCOW2Sparse(t.Context(), 32<<20)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -108,7 +108,7 @@ func TestImportTooLarge(t *testing.T) {
 // TestSourceIdentityIncludesTheDigest: the same reference with another
 // digest, or without one, is another source: CONFLICT.
 func TestSourceIdentityIncludesTheDigest(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/identity", ocitest.Pattern(4096, 65), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/identity", ocidisktest.Pattern(4096, 65), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestSourceIdentityIncludesTheDigest(t *testing.T) {
 // repeated CreateVolume, and starts no import.
 func TestFailedVolumeIsNotReimported(t *testing.T) {
 	rt := newRuntime(t)
-	ref := pushLayer(t, "fails", "raw", "", ocitest.Pattern(4096, 66), 8192)
+	ref := pushLayer(t, "fails", "raw", "", ocidisktest.Pattern(4096, 66), 8192)
 	id := newVolumeID(t)
 	req := createReq(id, 16<<20, ociSourceOf(ref))
 	expectFailed(t, importOutcome(t, rt, id, 16<<20, ref), eristatus.ReasonSourceInvalid, "annotation")
@@ -184,7 +184,7 @@ func TestFinishImportIgnoresAStaleAttempt(t *testing.T) {
 // is no fault of the source's: the attempt fails transiently, and the next
 // one imports the disk.
 func TestImportRetriesALostDownload(t *testing.T) {
-	disk := ocitest.Pattern(2<<20, 69)
+	disk := ocidisktest.Pattern(2<<20, 69)
 	for _, reset := range []bool{true, false} {
 		name := map[bool]string{true: "reset", false: "cut short"}[reset]
 		t.Run(name, func(t *testing.T) {
@@ -193,7 +193,7 @@ func TestImportRetriesALostDownload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				registry.Intercept(ocitest.CutBlobsAfter(256<<10, 1, reset))
+				registry.Intercept(ocidisktest.CutBlobsAfter(256<<10, 1, reset))
 				rt := newRuntimeWith(t, retryConfig(t, 3))
 				id := newVolumeID(t)
 				info := importOutcome(t, rt, id, 16<<20, f.Reference)
@@ -222,7 +222,7 @@ func TestImportRetriesALostDownload(t *testing.T) {
 // other request) to a host not listed is refused: the tenant names the
 // reference, and must not make the provider reach anything else.
 func TestImportStaysWithinTheAllowedRegistries(t *testing.T) {
-	disk := ocitest.Pattern(1<<20, 71)
+	disk := ocidisktest.Pattern(1<<20, 71)
 	f, err := registry.PushDisk(t.Context(), "disks/egress", disk, "raw", "")
 	if err != nil {
 		t.Fatal(err)

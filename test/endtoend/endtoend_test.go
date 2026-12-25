@@ -26,11 +26,11 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/internal/blockio"
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
-var registry *ocitest.Registry
+var registry *ocidisktest.Registry
 
 func TestMain(m *testing.M) { os.Exit(runTests(m)) }
 
@@ -43,7 +43,7 @@ func runTests(m *testing.M) int {
 		fmt.Println("endtoend: krbd needs root and the rbd module: run in the NixOS VM tests (make test-vm); skipping")
 		return 0
 	}
-	r, err := ocitest.Start(context.Background())
+	r, err := ocidisktest.Start(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -66,7 +66,7 @@ func id(prefix string) string {
 func TestImportPublishStageRead(t *testing.T) {
 	c := cephtest.Shared(t)
 	ctx := t.Context()
-	raw := ocitest.Pattern(4<<20+512, 71)
+	raw := ocidisktest.Pattern(4<<20+512, 71)
 	disk, err := registry.PushDisk(ctx, "disks/e2e", raw, "qcow2", "zstd")
 	if err != nil {
 		t.Fatal(err)

@@ -16,7 +16,7 @@ import (
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
 // providerCaps are the caps the README and docs/operations.md give the
@@ -63,7 +63,7 @@ func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 		t.Fatal("the provider's Probe is not ready")
 	}
 
-	f, err := registry.PushDisk(t.Context(), "disks/caps", ocitest.Pattern(1<<20, 72), "qcow2", "")
+	f, err := registry.PushDisk(t.Context(), "disks/caps", ocidisktest.Pattern(1<<20, 72), "qcow2", "")
 	if err != nil {
 		t.Fatal(err)
 	}

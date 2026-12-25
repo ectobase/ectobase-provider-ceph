@@ -19,8 +19,8 @@ import (
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
 const (
@@ -177,7 +177,7 @@ func TestPublishRefusals(t *testing.T) {
 }
 
 func TestPublishBeforeReady(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/publish", ocitest.Pattern(1<<20, 31), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/publish", ocidisktest.Pattern(1<<20, 31), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}

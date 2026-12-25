@@ -169,7 +169,8 @@ address-space limits, without core dumps, with `PATH` as its only
 environment, as its import's own cephx user (its keyring 0600 in a 0700
 directory of its own; the provider's keyring is never named to it), and
 dies with the provider (its parent-death signal is armed from a thread
-pinned for its lifetime: the signal follows the forking thread). Running it under a separate uid or in a sandbox
+pinned for its lifetime: the signal follows the forking thread). All but the
+user is core's `pkg/ocidisk/qcow2`. Running it under a separate uid or in a sandbox
 (e.g. a systemd unit with `DynamicUser`, or bubblewrap) is a further
 recommendation.
 
@@ -247,7 +248,8 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   `go test` without it fails with the command to run). Override the image
   with `ECTOBASE_CEPH_TEST_IMAGE`. Packages run their clusters side by side;
   each container and its volume is removed when the package ends.
-- The OCI tests run the CNCF distribution registry (`internal/ocitest`) and
+- The OCI tests run the CNCF distribution registry (core's
+  `pkg/ocidisk/ocidisktest`) and
   push raw and qcow2 fixtures, plain, gzip and zstd, and hostile ones
   (backing and data files, encryption, corruption, wrong bytes, zstd
   skippable frames). Its proxy injects faults: stalled, reset and cut-off

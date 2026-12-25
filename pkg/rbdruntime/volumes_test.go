@@ -19,7 +19,7 @@ import (
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
 const (
@@ -204,7 +204,7 @@ func TestCreateVolumeRejects(t *testing.T) {
 }
 
 func TestCreateVolumeImports(t *testing.T) {
-	raw := ocitest.Pattern(3<<20+512, 21)
+	raw := ocidisktest.Pattern(3<<20+512, 21)
 	for _, format := range []string{"raw", "qcow2"} {
 		t.Run(format, func(t *testing.T) {
 			f, err := registry.PushDisk(t.Context(), "disks/create", raw, format, "")
@@ -268,7 +268,7 @@ func TestExpandVolume(t *testing.T) {
 }
 
 func TestExpandVolumeDuringAnImport(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/expand", ocitest.Pattern(1<<20, 22), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/expand", ocidisktest.Pattern(1<<20, 22), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +327,7 @@ func TestDeleteVolume(t *testing.T) {
 }
 
 func TestDeleteVolumeDuringAnImport(t *testing.T) {
-	f, err := registry.PushDisk(t.Context(), "disks/delete", ocitest.Pattern(1<<20, 23), "raw", "")
+	f, err := registry.PushDisk(t.Context(), "disks/delete", ocidisktest.Pattern(1<<20, 23), "raw", "")
 	if err != nil {
 		t.Fatal(err)
 	}

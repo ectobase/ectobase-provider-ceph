@@ -15,14 +15,14 @@ import (
 	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
-	"github.com/ectobase/ectobase-provider-ceph/internal/ocitest"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
+	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
 // matrixDisk is a 5 MiB + 512 B disk with a zero MiB in the middle, so the
 // raw writer's zero skipping and the chunk boundaries are exercised.
 func matrixDisk() []byte {
-	raw := ocitest.Pattern(5<<20+512, 61)
+	raw := ocidisktest.Pattern(5<<20+512, 61)
 	clear(raw[1<<20 : 2<<20])
 	return raw
 }
@@ -59,9 +59,9 @@ func TestImportMatrix(t *testing.T) {
 // without a reason (it is no SOURCE_INVALID: nothing was read), with a
 // message that names the reference and never the registry password.
 func TestImportUnpullable(t *testing.T) {
-	wrongType, err := registry.Push(t.Context(), ocitest.Artifact{
+	wrongType, err := registry.Push(t.Context(), ocidisktest.Artifact{
 		Repository: "disks/unpullable", Tag: "wrong-type", ArtifactType: "application/vnd.example.other",
-		LayerMediaType: ocitest.ArtifactType + ".raw", Layer: ocitest.Pattern(4096, 63), VirtualSize: 4096,
+		LayerMediaType: ocidisktest.ArtifactType + ".raw", Layer: ocidisktest.Pattern(4096, 63), VirtualSize: 4096,
 	})
 	if err != nil {
 		t.Fatal(err)
