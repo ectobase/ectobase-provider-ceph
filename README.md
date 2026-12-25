@@ -24,16 +24,22 @@ Both pass core's ERI conformance suites against a real Ceph cluster.
 - The volume's record (first size, source, import state, attachments, their
   host bindings, ERI epoch tracker) is the RADOS object `volume.<id>` in the provider's own
   namespace `_ectobase-system` of the pool, as JSON, changed only under its
-  `cls_lock`. No attachment's key reaches it; no volume id can name that
+  `cls_lock`. No attachment's key can write it; no volume id can name that
   namespace.
 - One cephx user per attachment that is authorized on a host,
-  `client.ecto-<attachment>.<serial>`, whose caps cover the objects of its
-  volume's image and nothing else, from that host's addresses (below), and,
+  `client.ecto-<attachment>.<serial>`, whose caps name the objects of its
+  volume's image, from that host's addresses (below), and,
   during a qcow2 import, one per import attempt,
   `client.ectoimport.<volume>.<attempt>`, with the same caps, for
   `qemu-img`.
 
 ## Security
+
+Ceph trusts the hosts that use it, and customers have no access to the host under
+their VM. The rights that the provider gives for each volume keep a host from writing
+to volumes that it does not hold; they are no protection against a host that has been
+taken over. A customer who wants to be independent of that encrypts the volume with a
+key of their own, for example with LUKS in the VM.
 
 A tenant's attachment key reaches a host's kernel: the staging's krbd
 client keeps it, so a compromised host has it. So there is no key until the
@@ -44,8 +50,8 @@ another user, and only once the earlier host let go of the volume and said so,
 signed; an incident revokes every credential nobody uses yet
 ([docs/operations.md](docs/operations.md), *Host bindings*). A credential is
 `<user>:<key>:<address>`: its clients state that made-up address as their own, so
-that a Fence can cut off exactly them. The key is scoped to one image, to that
-address at the monitors, and to the host's storage addresses at the OSDs:
+that a Fence can cut off exactly them. Its caps name one image, that
+address at the monitors, and the host's storage addresses at the OSDs:
 
 ```
 mon 'allow r network <the client's address>'
@@ -63,8 +69,8 @@ until its Promote.) An address is no identity: a host made anew at
 the same address passes the check, so what stops it from using the earlier
 host's key is that the key was never given to it and is revoked by the
 binding that names the new incarnation. It opens, reads, writes and
-watches its image; it cannot create images, raw objects of other names,
-reach the record, another volume, or any monitor command that changes the
+watches its image; it cannot create images or raw objects of other names,
+write the record or another volume, or give any monitor command that changes the
 cluster (no `osd blocklist`: `profile rbd` would let it blocklist any
 address, `IP:0/0` too). Every read-write mapping is exclusive: a second
 one fails until the first is unmapped or fenced, and a live migration's target
