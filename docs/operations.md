@@ -414,13 +414,20 @@ must be reachable at the start in both cases.
 delegation, whose call it is and up to which epoch, are judged on the volume's
 record in Ceph, under its lock, before the call has any effect.
 
-**Turning it off, or going back.** End every delegation first: central releases
-each base grant, or fences its whole range. A provider with the switch off
-still keeps the delegations on record, but core sends it no cell's call any
-more, so the cells can neither recover nor release. A version of the provider
-without delegation refuses every call for a volume that was ever delegated: its
-record has a format that version does not read. Never roll back while a
-delegation exists.
+In the chart the switch is `volumeprovider.enableDelegation`, which counts for all
+pools of the release. The cells are `volumePools[].cells`, per pool. Both are
+needed: in a cell that is not listed a delegated Machine gets no volume. Core's
+`docs/deployment.md`, *Turning on delegation*, has every step in order, what a
+forgotten one looks like, and how to turn delegation off again.
+
+**Turning it off, or going back.** End every delegation first, by the steps
+in core's guide: a delegated Machine stays delegated until it is deleted. A
+provider with the switch off still keeps the delegations on record, but core
+sends it no cell's call any more, so the cells can neither recover nor release.
+Central cannot end a delegation either, so none of these Machines can be deleted
+until the switch is on again. A version of the provider without delegation
+refuses every call for a volume that was ever delegated: its record has a format
+that version does not read. Never roll back while a delegation exists.
 
 **What a cell is told.** A cell's call gets the reason of a refusal, but not the
 text of a Ceph error or of an incident, which may name other cells' volumes and
