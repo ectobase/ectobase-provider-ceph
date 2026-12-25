@@ -141,7 +141,7 @@ type blockEnder struct {
 
 	// said is what the log said last, by reason.
 	said map[string]string
-	// swept: a pass looked for askers that a dead process left.
+	// swept: a pass looked for askers that a dead process left, and none stayed since.
 	swept bool
 	// wait is blockEndWait; a test has a shorter one.
 	wait time.Duration
@@ -394,6 +394,7 @@ func (r *Runtime) askOSDs(ctx context.Context) (seen map[string]int, reason, why
 	defer func() {
 		// Also after an error: the user may have been made.
 		if derr := r.ender.ceph.deleteUser(entity); derr != nil {
+			r.ender.swept = false // so there is a next pass, also with nothing due
 			r.log.Warn("deleting the asking user; the next pass does it", "user", entity, "error", derr)
 		}
 	}()

@@ -37,6 +37,8 @@ type scriptedCeph struct {
 	keepsOps bool
 	// asked runs when the OSDs are asked.
 	asked func()
+	// askersStay: no asking user can be deleted.
+	askersStay bool
 	// logins are the entities that logged in; open counts those that did not close.
 	logins []string
 	open   int
@@ -63,6 +65,13 @@ func (c *scriptedCeph) ticketState() (*ticketState, error) {
 }
 
 func (c *scriptedCeph) osds() ([]int, error) { return []int{0, 1, 2}, nil }
+
+func (c *scriptedCeph) deleteUser(entity string) error {
+	if c.askersStay && strings.HasPrefix(entity, askerPrefix) {
+		return errors.New("timed out")
+	}
+	return c.clusterTickets.deleteUser(entity)
+}
 
 func (c *scriptedCeph) makeAsker(entity string) (asker, error) {
 	a, err := c.clusterTickets.makeAsker(entity)
@@ -569,6 +578,27 @@ func TestLeftoverAskers(t *testing.T) {
 	monCmd(t, map[string]any{"prefix": "auth rm", "entity": foreign})
 	if !slices.Equal(left, []string{foreign}) {
 		t.Fatalf("asking users left: %v, want the other pool's", left)
+	}
+}
+
+// TestAnAskerThatStayedIsDeletedLater: a pass ends the last block, and cannot delete its
+// asking user. The next one does, although nothing is due any more.
+func TestAnAskerThatStayedIsDeletedLater(t *testing.T) {
+	rt := newRuntime(t)
+	c := script(rt)
+	_, key := fencedFixture(t, rt)
+	endBlocks(t, rt)
+	c.turn(4)
+	c.askersStay = true
+	endBlocks(t, rt)
+	if left := askersLeft(t, rt); len(left) != 1 || isListed(t, rt, key) {
+		t.Fatalf("asking users left: %v, the block listed: %v; want one, and no block", left, isListed(t, rt, key))
+	}
+	c.askersStay = false
+	endBlocks(t, rt)
+	expectBlocked(t, rt, key, false, "a pass with nothing due")
+	if len(c.logins) != 1 {
+		t.Errorf("the passes logged in as %v, want one login", c.logins)
 	}
 }
 
