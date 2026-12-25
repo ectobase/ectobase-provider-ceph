@@ -11,6 +11,7 @@ import (
 	"github.com/ceph/go-ceph/rados"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
+	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
@@ -254,5 +255,114 @@ func TestWhoNeedsTheHostsWord(t *testing.T) {
 	expectReason(t, err, eristatus.ReasonReleaseRequired, "Unpublish of the source")
 	if err := f.lost(t, f.rt); err != nil {
 		t.Fatalf("Unpublish of the target whose Promote was refused: %v", err)
+	}
+}
+
+// TestASourceBesideALostTarget: the host of a migration's target is lost once the guest
+// has arrived. The Fence for it covers the source too, whose host is alive and says
+// later how it ended. Whichever comes first, and wherever the Fence stopped in between,
+// both are answered for good, and only the next holder writes. Every block on record is
+// in effect once that one has access, and an audit notes it if the Fence had stopped.
+func TestASourceBesideALostTarget(t *testing.T) {
+	const plain, before, during, after = "flushed", "before the Fence", "rbdruntime.entries.added", "after the Fence"
+	words := map[string]func(clients []string) *corev1alpha1.ReleaseStatement{
+		plain: func(clients []string) *corev1alpha1.ReleaseStatement {
+			return &corev1alpha1.ReleaseStatement{Outcome: flushed, Settled: true, Clients: clients}
+		},
+		"flushed and nobody left": func([]string) *corev1alpha1.ReleaseStatement {
+			return &corev1alpha1.ReleaseStatement{Outcome: flushed, Settled: true, NoClientLeft: true}
+		},
+		"unsure and nobody left": func([]string) *corev1alpha1.ReleaseStatement {
+			return &corev1alpha1.ReleaseStatement{Outcome: unsure, Settled: true, NoClientLeft: true}
+		},
+	}
+	for _, when := range []string{before, "rbdruntime.cut.read", "rbdruntime.entries.recorded", during,
+		"rbdruntime.cut.blocked", "rbdruntime.cut.revoked", "rbdruntime.fence.recorded", after} {
+		for word, say := range words {
+			if word != plain && when != during && when != after {
+				continue
+			}
+			t.Run(when+", "+word, func(t *testing.T) {
+				rt := newRuntime(t)
+				id := newReadyVolume(t, rt)
+				releaseLater(t, rt, id)
+				source, sourceKey := onHost(t, rt, publishReq(newAttachmentID(), id, 1, active), testHost())
+				img := lockerWriter(t, sourceKey, id)
+				arrived, arrivedKey := onHost(t, rt, publishReq(newAttachmentID(), id, 2, target), &corev1alpha1.HostIncarnation{Name: "host-b", Uid: "host-b-uid-1", Generation: "gen-b"})
+				connectAs(t, rt, arrivedKey, id)
+				promote := func() error {
+					_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: arrived.GetAttachmentId(), VolumeId: id, Epoch: 2, Host: arrived.GetHost(), BindingRevision: 1})
+					return err
+				}
+				expectReason(t, promote(), eristatus.ReasonReleaseRequired, "Promote beside the source")
+				clients, err := clientsOf(rt, source.GetAttachmentId(), id)
+				if err != nil || len(clients) == 0 {
+					t.Fatalf("the source's clients: %v, %v", clients, err)
+				}
+				unpublishSource := func() error {
+					signed, err := saysOf(rt, source.GetAttachmentId(), id, say(clients))
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: source.GetAttachmentId(), VolumeId: id, Epoch: 1, Statements: signed})
+					return err
+				}
+
+				switch when {
+				case before:
+				case after:
+					fenceOK(t, rt, hostLost(id, 2), "of the lost target")
+				default:
+					reset := faults.Set(when, func() error { return errors.New("crash") })
+					_, err := rt.Fence(t.Context(), hostLost(id, 2))
+					reset()
+					if err == nil {
+						t.Fatal("the Fence passed its fault")
+					}
+				}
+				if when == after && tryWrite(img, 2) == nil {
+					t.Fatal("the source still writes after the Fence")
+				}
+				// Its client is gone when its host says so.
+				_ = img.Close()
+				if err := unpublishSource(); err != nil && (word != "unsure and nobody left" || eristatus.Reason(err) != eristatus.ReasonReleaseUnsure) {
+					t.Fatalf("Unpublish of the source with its host's word: %v", err)
+				}
+				fenceOK(t, rt, hostLost(id, 2), "after the source's word")
+				if err := unpublishSource(); err != nil {
+					t.Fatalf("Unpublish of the source, repeated: %v", err)
+				}
+				fenceOK(t, rt, hostLost(id, 2), "repeated")
+
+				if err := promote(); err == nil {
+					t.Error("the lost target is promoted")
+				}
+				_, nextKey := onHost(t, rt, publishReq(newAttachmentID(), id, 3, active), &corev1alpha1.HostIncarnation{Name: "host-c", Uid: "host-c-uid-1", Generation: "gen-c"})
+				listed := listedUntil(t)
+				lockerWriter(t, nextKey, id)
+				for who, key := range map[string]string{"source": sourceKey, "target": arrivedKey} {
+					if img, err := openAs(t, key, id); err == nil {
+						if err := tryWrite(img, 2); err == nil {
+							t.Errorf("the %s writes beside the next holder", who)
+						}
+						_ = img.Close()
+					}
+				}
+				if _, err := rt.AuditFences(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				o, err := rt.readFenceRecord()
+				if err != nil {
+					t.Fatal(err)
+				}
+				for key, e := range o.Entries {
+					for _, ref := range e.Refs {
+						if ref.Volume == id && (!e.Installed || !untilCephLatest(listed[e.Addr])) {
+							t.Errorf("the block %s of %s: noted %v, listed until %v when the next holder got access", key, ref.Holder, e.Installed, listed[e.Addr])
+						}
+					}
+				}
+			})
+		}
 	}
 }
