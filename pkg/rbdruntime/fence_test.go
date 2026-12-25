@@ -220,10 +220,7 @@ func TestUnfenceBringsNoHolderBack(t *testing.T) {
 	}
 	_, err := publishBound(rt, publishReq(att, id, 1, active))
 	expectReason(t, err, eristatus.ReasonFenced, "the fenced holder's repeated Publish after Unfence")
-	if img, err := openAs(t, old, id); err == nil {
-		_ = img.Close()
-		t.Fatal("the fenced credential opens the image after Unfence")
-	}
+	expectUseless(t, old, id, "after Unfence")
 	resp, err := publish(t, rt, publishReq(newAttachmentID(), id, 2, active))
 	if err != nil {
 		t.Fatalf("the Publish of the next epoch: %v", err)

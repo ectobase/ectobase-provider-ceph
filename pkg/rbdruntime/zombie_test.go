@@ -155,6 +155,8 @@ func zombie(t *testing.T, preload, ip string, seen bool) error {
 		return nil
 	case strings.Contains(out, "wrote 4096/4096"):
 		t.Fatalf("the zombie reports its write, but the image does not hold it")
+	case !strings.Contains(out, "task.ret -108 "): // ESHUTDOWN: it is blocked.
+		t.Fatalf("the zombie's write failed, and not as that of a blocked client: %s", strings.TrimSpace(out))
 	case !bytes.Equal(data, holder):
 		t.Fatalf("the zombie's write failed (%s), but the new holder's data is gone", strings.TrimSpace(out))
 	}

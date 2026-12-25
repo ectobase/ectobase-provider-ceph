@@ -183,6 +183,7 @@ func TestAReleasedSourceHandsOver(t *testing.T) {
 	if caps := osdCaps(t, f.tgt); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow r class-read") {
 		t.Fatalf("the staged target's caps: %s, want read-only", caps)
 	}
+	readerChangesNothing(t, f.rt, f.vol, f.reader(t))
 	img, err := openAs(t, f.tgtKey, f.vol)
 	if err == nil {
 		err = tryWrite(img, 5)

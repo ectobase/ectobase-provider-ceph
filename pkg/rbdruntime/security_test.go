@@ -66,6 +66,14 @@ func TestTenantCannotReachTheRecord(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	_, conn := tenant(t, rt, id)
+	// Its caps hold for this connection: they refuse the record, and not its address.
+	img, err := openImage(t, conn, id)
+	if err != nil {
+		t.Fatalf("the tenant can't open its image: %v", err)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatal(err)
+	}
 	ns, oid := recordRef(id)
 	ioctx := tenantIOContext(t, conn, ns)
 
@@ -323,8 +331,8 @@ func writerOf(t *testing.T, conn *rados.Conn, id string) *writer {
 
 func (w *writer) write() error { return w.ioctx.Write(w.oid, []byte("tenant"), 0) }
 
-// expectCutOff checks that the writer's writes fail, after the moment the
-// OSD needs to learn the blocklist, and keep failing.
+// expectCutOff checks that the writer's writes fail as those of a blocked client,
+// after the moment the OSD needs to learn the blocklist, and keep failing.
 func (w *writer) expectCutOff(t *testing.T, what string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -335,8 +343,8 @@ func (w *writer) expectCutOff(t *testing.T, what string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	for i := range 20 {
-		if err := w.write(); err == nil {
-			t.Fatalf("the tenant's write %d after %s succeeded", i, what)
+		if err := w.write(); errno(err) != int(syscall.ESHUTDOWN) {
+			t.Fatalf("the tenant's write %d after %s: %v, want ESHUTDOWN", i, what, err)
 		}
 	}
 }

@@ -4,8 +4,12 @@
 package rbdruntime
 
 import (
+	"encoding/binary"
 	"errors"
+	"syscall"
 	"testing"
+
+	"github.com/ceph/go-ceph/rados"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
@@ -31,7 +35,9 @@ func expectNoAccess(t *testing.T, att string) {
 }
 
 // expectUseless checks that a new client with credential, which may log in, gets
-// at no data of volume id and disturbs nobody.
+// at no data of volume id and disturbs nobody. Its caps still hold for the image's
+// size, and there it learns that it is blocked: so they refuse the rest, and not its
+// address.
 func expectUseless(t *testing.T, credential, id, when string) {
 	t.Helper()
 	conn, err := cephtest.Shared(t).ConnectWith(credential)
@@ -41,6 +47,9 @@ func expectUseless(t *testing.T, credential, id, when string) {
 	defer conn.Shutdown()
 	ioctx, image := tenantIOContext(t, conn, id), imageIDOf(t, id)
 	header, data := "rbd_header."+image, "rbd_data."+image+".0000000000000000"
+	if err := askSize(ioctx, header); errno(err) != int(syscall.ESHUTDOWN) {
+		t.Errorf("%s: a new client with the fenced credential asks for the image's size: %v, want ESHUTDOWN", when, err)
+	}
 	for what, f := range map[string]func() error{
 		"writes data":     func() error { return ioctx.Write(data, []byte("fenced"), 0) },
 		"deletes data":    func() error { return ioctx.Delete(data) },
@@ -59,6 +68,16 @@ func expectUseless(t *testing.T, credential, id, when string) {
 		_ = img.Close()
 		t.Errorf("%s: the fenced credential opens the image", when)
 	}
+}
+
+// askSize asks the OSD for the image's size, the one thing that rbdconn.ExcludedCaps
+// allow.
+func askSize(ioctx *rados.IOContext, header string) error {
+	const noSnap = ^uint64(0) - 1 // CEPH_NOSNAP
+	op := rados.CreateReadOp()
+	defer op.Release()
+	op.Exec("rbd", "get_size", binary.LittleEndian.AppendUint64(nil, noSnap))
+	return op.Operate(ioctx, header, rados.OperationNoFlag)
 }
 
 // TestAFencedUserIsUseless: with the credential of a fenced attachment nobody gets
