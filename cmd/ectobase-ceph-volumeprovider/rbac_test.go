@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -26,8 +25,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
-	"k8s.io/klog/v2"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
@@ -68,6 +65,22 @@ func (h refusals) WithAttrs(as []slog.Attr) slog.Handler {
 
 func (h refusals) WithGroup(name string) slog.Handler {
 	return refusals{Handler: h.Handler.WithGroup(name), n: h.n}
+}
+
+// forbidden is the log of every volumeprovider that the tests run. TestMain sets it:
+// controller-runtime keeps the first logger it is given, and none if that comes later
+// than 30 seconds.
+var forbidden = refusals{Handler: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), n: new(atomic.Int32)}
+
+// refusesNothing fails the test at its end if RBAC refused a request in between.
+func refusesNothing(t *testing.T) {
+	t.Helper()
+	before := forbidden.n.Load()
+	t.Cleanup(func() {
+		if n := forbidden.n.Load() - before; n > 0 {
+			t.Errorf("the volumeprovider logged %d requests its RBAC forbids", n)
+		}
+	})
 }
 
 // rbacPool is the VolumePool of TestRunWithTheChartsRBAC.
@@ -186,15 +199,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	provider, register := applyChartRBAC(t, c)
 	kubeconfig, registering := impersonating(t, cen, provider), impersonating(t, cen, register)
 
-	forbidden := refusals{Handler: slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}), n: new(atomic.Int32)}
-	log := logr.FromSlogHandler(forbidden)
-	ctrl.SetLogger(log)
-	klog.SetLogger(log)
-	t.Cleanup(func() {
-		if n := forbidden.n.Load(); n > 0 {
-			t.Errorf("the volumeprovider logged %d requests its RBAC forbids", n)
-		}
-	})
+	refusesNothing(t)
 
 	ceph := cephtest.Shared(t)
 	dir, err := os.MkdirTemp("/tmp", "vpl-") // unix socket paths are short

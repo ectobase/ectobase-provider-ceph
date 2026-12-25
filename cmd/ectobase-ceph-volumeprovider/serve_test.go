@@ -13,6 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"k8s.io/klog/v2"
+	ctrl "sigs.k8s.io/controller-runtime"
+
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
@@ -20,7 +24,12 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
-func TestMain(m *testing.M) { os.Exit(cephtest.Run(m)) }
+func TestMain(m *testing.M) {
+	log := logr.FromSlogHandler(forbidden)
+	ctrl.SetLogger(log)
+	klog.SetLogger(log)
+	os.Exit(cephtest.Run(m))
+}
 
 // TestServeRuntime: the in-process runtime passes the volumeprovider's own
 // endpoint check over the socket, advertising ceph-rbd and oci-disk, so the

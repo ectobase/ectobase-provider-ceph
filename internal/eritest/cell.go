@@ -60,6 +60,16 @@ func (c *Cell) issue(t testing.TB, tmpl *x509.Certificate) (*x509.Certificate, *
 	return cert, key
 }
 
+// WriteCA writes the CA into dir, and returns the file.
+func (c *Cell) WriteCA(t testing.TB, dir string) string {
+	t.Helper()
+	file := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(file, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.cert.Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
 // IssuePlugin writes a new certificate of host's volume plugin into dir, as its
 // Secret's files are mounted, and returns them.
 func (c *Cell) IssuePlugin(t testing.TB, host, dir string) (certFile, keyFile string) {
