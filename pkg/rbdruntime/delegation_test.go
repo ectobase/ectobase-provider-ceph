@@ -215,3 +215,67 @@ func TestAStaleHostIsItsCells(t *testing.T) {
 	others.CellUid = "cell-2"
 	authorize(t, rt, others)
 }
+
+// TestAStoredHolderWithoutADelegation: a record may still name a holder of central's,
+// from before only cells published. Nobody publishes or authorizes it again, also
+// after a restart, and it keeps every cell out. Central's Fence, or its Unpublish on
+// the word of the holder's host, ends it.
+func TestAStoredHolderWithoutADelegation(t *testing.T) {
+	for _, way := range []string{"Fence", "Unpublish"} {
+		t.Run(way, func(t *testing.T) {
+			first := newRuntimeWith(t, testConfig(t))
+			id, d := newDelegated(t, first, "cell-"+randHex(4))
+			pub := cellPublish(id, d, 11)
+			held := cellHolder(t, first, id, d, 11, testHostAddr)
+			img := lockerWriter(t, authorize(t, first, held), id)
+			changeRecord(t, first, id, func(rec *record) { rec.Tracker.Delegation = nil })
+
+			next := newDelegation("cell-" + randHex(4))
+			next.BaseEpoch = 20
+			delegateNext := func(rt *Runtime) error {
+				_, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: id, Delegation: next})
+				return err
+			}
+			rt := newRuntimeWith(t, testConfig(t)) // the provider restarted
+			for _, ref := range []*corev1alpha1.DelegationRef{nil, refOf(d)} {
+				pub, held := proto.CloneOf(pub), proto.CloneOf(held)
+				pub.Delegation, held.Delegation = ref, ref
+				_, err := rt.Publish(t.Context(), pub)
+				expectReason(t, err, eristatus.ReasonNotDelegated, fmt.Sprintf("Publish of the holder with delegation %v", ref))
+				_, err = rt.AuthorizeHost(t.Context(), held)
+				expectReason(t, err, eristatus.ReasonNotDelegated, fmt.Sprintf("AuthorizeHost of the holder with delegation %v", ref))
+			}
+			expectReason(t, delegateNext(rt), eristatus.ReasonInUse, "Delegate beside the holder")
+			release := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: held.GetAttachmentId(), VolumeId: id, Epoch: 11}
+			_, err := rt.Unpublish(t.Context(), release)
+			expectReason(t, err, eristatus.ReasonReleaseRequired, "Unpublish without the host's word")
+			expectReason(t, delegateNext(rt), eristatus.ReasonInUse, "Delegate after the refused Unpublish")
+			if err := tryWrite(img, 2); err != nil {
+				t.Fatalf("the holder's write after all of that: %v", err)
+			}
+
+			if way == "Fence" {
+				fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "Manual"}, "of the holder")
+				if tryWrite(img, 3) == nil {
+					t.Fatal("the fenced holder writes")
+				}
+			} else {
+				if release.Statements, err = letsGo(rt, held.GetAttachmentId(), id); err != nil {
+					t.Fatal(err)
+				}
+				_ = img.Close()
+				if _, err := rt.Unpublish(t.Context(), release); err != nil {
+					t.Fatalf("Unpublish on the host's word: %v", err)
+				}
+			}
+			if err := delegateNext(rt); err != nil {
+				t.Fatalf("Delegate once the holder ended: %v", err)
+			}
+			t.Cleanup(func() {
+				_, _ = rt.Fence(context.Background(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, next))
+				_, _ = rt.Unpublish(context.Background(), baseRelease(id, next))
+			})
+			lockerWriter(t, authorize(t, rt, cellHolder(t, rt, id, next, 21, testHostAddr)), id)
+		})
+	}
+}

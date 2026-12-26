@@ -224,9 +224,9 @@ func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.
 		if slices.Contains(rec.StaleHosts, staleHost(want.CellUID, want.HostUID)) {
 			return refuse(eristatus.ReasonStaleHostIncarnation, "host %s (%s) was replaced by a later incarnation", want.HostName, want.HostUID)
 		}
-		if ref := req.GetDelegation(); ref != nil && newer && a.authorized() {
+		if newer && a.authorized() {
 			// It is new authority, on another host.
-			if err := r.checkObligationLimit(ref.GetCellUid()); err != nil {
+			if err := r.checkObligationLimit(req.GetDelegation().GetCellUid()); err != nil {
 				return err
 			}
 		}
