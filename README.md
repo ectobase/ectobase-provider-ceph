@@ -225,6 +225,7 @@ make test        # loads the image, then runs every test against real Ceph
 make test-vm     # the krbd tests, as root in NixOS VMs (needs /dev/kvm only)
 make test-vm-6.12  # krbd on Linux 6.12, with aes attachment keys (no aes256k)
 make test-vm-block-ends  # a cut off client, before and after its block ends (8 min)
+make test-vm-fence-forced  # what a Fence that is ended by force lets through
 ```
 
 Or from outside the shell: `nix develop -c make test`.
@@ -284,6 +285,11 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
   and no OSD has a connection of the client. Nothing of the client is written before
   that, nor after it. Two controls tell a pass what is not so, once about the tickets
   and once about the connections; then the client's writes do land.
+- `make test-vm-fence-forced` (`vm-fence-forced`, `nix/vmtest/fence-forced.py`) ends a
+  Fence by force while the old kernel client still writes, once after the Fence and once
+  before it. The next holder maps the disk on another host and writes, and the old
+  client writes over its data: that is the danger of it. A third Fence is left alone:
+  `Unfence` says `LIFTED` once its block has ended by itself, and nothing of its client is written.
 - `internal/blockio` reads and writes a staged device with `O_DIRECT`, as a
   hypervisor does, past the page cache.
 - `pkg/rbdruntime` and `pkg/krbdplugin` run core's conformance suites

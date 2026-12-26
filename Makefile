@@ -106,6 +106,14 @@ test-vm-block-ends: ## Show in NixOS VMs that a cut off client writes nothing, a
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/rbdruntime.test ./pkg/rbdruntime
 	$(call vmtest-driver,vm-block-ends)
 
+# Binaries of its own, so that it can run beside the one above.
+.PHONY: test-vm-fence-forced
+test-vm-fence-forced: VMTEST_BIN := $(CURDIR)/bin/vmtest-fence-forced
+test-vm-fence-forced: ## Show in NixOS VMs what a Fence that is ended by force lets through, and one that ends by itself does not (needs /dev/kvm, no root)
+	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
+	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/rbdruntime.test ./pkg/rbdruntime
+	$(call vmtest-driver,vm-fence-forced)
+
 # The package whose vendor directory nix/vendor-hash pins.
 VENDOR_PACKAGE := ectobase-ceph-volumeplugin
 # The images (flake outputs image-<name>): ghcr.io/ectobase/<name>:<revision>.

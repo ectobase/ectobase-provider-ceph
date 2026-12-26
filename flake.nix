@@ -51,7 +51,15 @@
           hosts = [ "hostA" "hostB" ];
           osds = 2;
           extraConf = "auth_service_ticket_ttl = 60";
-          testScript = builtins.readFile ./nix/vmtest/block-ends.py;
+          testScript = builtins.readFile ./nix/vmtest/block-clients.py + "\n" + builtins.readFile ./nix/vmtest/block-ends.py;
+        };
+        # The same cluster: a Fence that an operator ends by force (make test-vm-fence-forced).
+        checks.vm-fence-forced = vmtest.mkTest {
+          name = "fence-forced";
+          hosts = [ "hostA" "hostB" ];
+          osds = 2;
+          extraConf = "auth_service_ticket_ttl = 60";
+          testScript = builtins.readFile ./nix/vmtest/block-clients.py + "\n" + builtins.readFile ./nix/vmtest/fence-forced.py;
         };
         # hack/test-chart.sh, offline (make test-chart runs it in the dev shell).
         checks.chart = pkgs.callPackage ./nix/chart-check.nix {
