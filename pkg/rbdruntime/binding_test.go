@@ -424,8 +424,8 @@ func TestReleaseOfAnIncidentsObligation(t *testing.T) {
 // exactly one user is left, and a delayed request of the earlier binding is
 // stale.
 func TestAuthorizeAfterACrash(t *testing.T) {
-	earlier := subject.WriterState{Epoch: 1, BindingRevision: 1, Outcome: flushed}
-	newer := subject.WriterState{Epoch: 1, BindingRevision: 2}
+	earlier := subject.WriterState{Epoch: 11, BindingRevision: 1, Outcome: flushed}
+	newer := subject.WriterState{Epoch: 11, BindingRevision: 2}
 	for point, writer := range map[string]subject.WriterState{
 		"rbdruntime.authorize.recorded": earlier, "rbdruntime.release.deleted": earlier, "rbdruntime.authorize.revoked": earlier,
 		"rbdruntime.authorize.numbered": newer, "rbdruntime.grant.given": newer, "rbdruntime.authorize.created": newer, "rbdruntime.authorize.issued": newer,
@@ -747,15 +747,16 @@ func TestPromoteNamesTheBinding(t *testing.T) {
 		{"another host", eristatus.ReasonHostNotAuthorized, func(r *volumeruntimev1alpha1.PromoteRequest) { r.Host.Name = "host-b" }},
 		{"another incarnation", eristatus.ReasonHostNotAuthorized, func(r *volumeruntimev1alpha1.PromoteRequest) { r.Host.Uid = "host-a-uid-2" }},
 		{"a later revision", eristatus.ReasonHostNotAuthorized, func(r *volumeruntimev1alpha1.PromoteRequest) { r.BindingRevision = 2 }},
-		{"the source's epoch, and another host", eristatus.ReasonStaleEpoch, func(r *volumeruntimev1alpha1.PromoteRequest) {
-			r.AttachmentId, r.Epoch, r.Host.Name = f.src, 11, "host-b"
-		}},
 	} {
 		req := promoteReq(f.vol, 12)
 		c.change(req)
 		_, err := f.rt.Promote(t.Context(), req)
 		expectReason(t, err, c.reason, "Promote on "+c.what)
 	}
+	both := promoteReq(f.vol, 12)
+	both.Epoch, both.Host.Name = 13, "host-b"
+	_, err := f.rt.Promote(t.Context(), both)
+	expectCode(t, err, codes.InvalidArgument, "Promote at another epoch, and on another host")
 	if osdCaps(t, f.src) == "" || strings.Contains(osdCaps(t, f.tgt), "rwx") {
 		t.Fatal("a refused Promote revoked the source or upgraded the target")
 	}

@@ -30,9 +30,9 @@ import (
 // cluster, with librbd clients for the hosts. krbd, and the plugin's part, are
 // the VM tests' (test/endtoend).
 
-// handoverFixture is a volume with a source attachment at epoch 1, its librbd
+// handoverFixture is a volume with a source attachment at epoch 11, its librbd
 // client writing and holding the image's exclusive lock, and a read-write target
-// published at epoch 2.
+// published at epoch 12.
 type handoverFixture struct {
 	rt             *Runtime
 	vol            string
