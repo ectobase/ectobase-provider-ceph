@@ -357,7 +357,7 @@ func TestAHandoverToAnotherCellRepeatsAFenceThatFailed(t *testing.T) {
 	to := m.assign(b, from.Spec.Delegation.UpToEpoch+1, from)
 	source := m.execute(a, from, from.Spec.Epoch+1, runtimev1alpha1.GrantModeActive, "h1")
 	target := m.execute(b, to, to.Spec.Epoch+1, runtimev1alpha1.GrantModeMigrationTarget, "h2")
-	fence := &runtimev1alpha1.Fence{ObjectMeta: metav1.ObjectMeta{Namespace: m.ns, Name: source.Spec.InstanceName},
+	fence := &runtimev1alpha1.Fence{ObjectMeta: metav1.ObjectMeta{Namespace: m.ns, Name: runtimev1alpha1.FenceName(runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, source.Spec.Epoch)},
 		Spec: runtimev1alpha1.FenceSpec{MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: source.Spec.Epoch, Reason: runtimev1alpha1.FenceReasonReleaseUnsure,
 			AssignmentRef: &runtimev1alpha1.AssignmentReference{Name: from.Spec.InstanceName, UID: from.Spec.InstanceUID},
 			Volumes:       []runtimev1alpha1.FenceVolume{{VolumeUID: m.vol.UID, Pool: m.pool.Name, UpToEpoch: source.Spec.Epoch}},
