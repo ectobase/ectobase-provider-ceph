@@ -262,9 +262,10 @@ the tickets the services' `aes256k` secrets seal are opaque to it. Linux
 6.12 maps with an `aes` key against monitors that prefer `aes256k`
 (`make test-vm-6.12`).
 
-Until the monitors allow `aes`, AuthorizeHost is `PROVIDER_NOT_READY` with
-Ceph's answer (`creating key with insecure key type ("aes") not allowed`,
-or `... cannot be used for auth (auth_allowed_ciphers)`); core retries it.
+Until the monitors allow `aes`, AuthorizeHost is `PROVIDER_NOT_READY`, and
+the provider's log has Ceph's answer (`creating key with insecure key type
+("aes") not allowed`, or `... cannot be used for auth
+(auth_allowed_ciphers)`); core retries it.
 Removing `aes` from the allowed ciphers later stops the `aes` keys from
 authenticating. A credential that was issued keeps its key, whatever its
 type: the flag applies to the users made after it is set (a new attachment
@@ -466,7 +467,8 @@ one. The `status.servingProviders` of the ComputeCells say whether the cells are
 
 **What a cell is told.** A cell's call gets the reason of a refusal, but not the
 text of a Ceph error or of an incident, which may name other cells' volumes and
-clients. That text is in the provider's log (`a cell's call failed`).
+clients. The provider's log has the full text of every such refusal: look for
+`a cell's call failed` with the `volume` and the `cell`. The grant shows the reason only.
 
 **One provider serves all cells of a pool.** The chart has none per cell. Two processes
 may still run at once, as when a pod is replaced: they share the volumes' records and the

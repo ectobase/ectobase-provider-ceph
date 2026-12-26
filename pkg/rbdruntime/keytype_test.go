@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
@@ -71,9 +72,9 @@ func setAllowedCiphers(t testing.TB, ciphers string) {
 
 // TestPublishAttachmentKeyType: by default an attachment's user has the
 // monitors' preferred key type (aes256k on the test cluster). With
-// AttachmentKeyType "aes", AuthorizeHost is PROVIDER_NOT_READY, naming
-// auth_allowed_ciphers, while the monitors refuse aes keys; once they allow
-// them, its user has an aes key, which opens the image.
+// AttachmentKeyType "aes", AuthorizeHost is PROVIDER_NOT_READY while the
+// monitors refuse aes keys, and the provider's log names auth_allowed_ciphers;
+// once they allow them, its user has an aes key, which opens the image.
 func TestPublishAttachmentKeyType(t *testing.T) {
 	// Restored last, after the users are gone: cleanups run in reverse.
 	t.Cleanup(func() { setAllowedCiphers(t, "aes256k") })
@@ -92,10 +93,11 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 	rt := newRuntimeWith(t, cfg)
 	id = newReadyVolume(t, rt)
 	_, err = publish(t, rt, publishReq(id, 11, active))
-	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "auth_allowed_ciphers") {
-		t.Fatalf("AuthorizeHost with aes keys the monitors refuse: %v; want FailedPrecondition naming auth_allowed_ciphers", err)
+	expectReason(t, err, eristatus.ReasonProviderNotReady, "AuthorizeHost with aes keys the monitors refuse")
+	if why := whyRefused(); !strings.Contains(why, "ceph mon set auth_allowed_ciphers aes256k,aes") {
+		t.Fatalf("the provider's log says %q; want it to name auth_allowed_ciphers, and what to do", why)
 	}
-	t.Logf("refused: %v", err)
+	t.Logf("refused: %v; the log: %s", err, whyRefused())
 
 	setAllowedCiphers(t, "aes256k,aes")
 	// The monitors allow creating keys of a type they allow (insecure:

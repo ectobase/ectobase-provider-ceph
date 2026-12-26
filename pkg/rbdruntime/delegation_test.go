@@ -184,6 +184,12 @@ func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
 	if _, err := rt.Publish(t.Context(), pub); err != nil {
 		t.Fatal(err)
 	}
+	logged := func(what, text string) {
+		t.Helper()
+		if why := whyRefused(); !strings.Contains(why, text) {
+			t.Errorf("%s: the provider's log says %q, want it to have %q", what, why, text)
+		}
+	}
 
 	end := openIncident(rt)(t, conformance.IncidentScopes[1], "", nil)
 	_, err := rt.Publish(t.Context(), pub)
@@ -191,14 +197,16 @@ func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
 	if strings.Contains(err.Error(), "test-") {
 		t.Errorf("the cell's error names the incident: %v", err)
 	}
+	logged("an incident", "test-")
 	end()
 
-	rt.beforeGrant = func() error { return errors.New("client.secret of 192.0.2.77") }
+	rt.beforeGrant = func() error { return errors.New("client.secret of the grant") }
 	_, err = rt.AuthorizeHost(t.Context(), cellBind(pub, testHostAddr))
 	expectCode(t, err, codes.Unavailable, "the cell's AuthorizeHost when Ceph fails")
 	if strings.Contains(err.Error(), "secret") {
 		t.Errorf("the cell's error has the text of Ceph's: %v", err)
 	}
+	logged("the AuthorizeHost", "client.secret of the grant")
 	rt.beforeGrant = nil
 
 	authorize(t, rt, cellBind(pub, testHostAddr))
@@ -208,6 +216,7 @@ func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
 	if strings.Contains(err.Error(), "secret") {
 		t.Errorf("the cell's error has the text of Ceph's: %v", err)
 	}
+	logged("the Fence", "client.secret of 192.0.2.77")
 	_, err = rt.Fence(t.Context(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, d))
 	expectReason(t, err, eristatus.ReasonUnsupported, "central's Fence when Ceph fails")
 	if !strings.Contains(err.Error(), "secret") {
