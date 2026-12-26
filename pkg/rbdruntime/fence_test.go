@@ -116,8 +116,8 @@ func TestFenceRefusals(t *testing.T) {
 		t.Fatalf("Unfence of an unknown volume: %v", err)
 	}
 	id := newReadyVolume(t, rt)
-	_, err = rt.Fence(t.Context(), fenceReq(id, 0, "Manual"))
-	expectCode(t, err, codes.InvalidArgument, "Fence(0)")
+	_, err = rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"})
+	expectCode(t, err, codes.InvalidArgument, "central's Fence(0)")
 }
 
 func TestIdentity(t *testing.T) {

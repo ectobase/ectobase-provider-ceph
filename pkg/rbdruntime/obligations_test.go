@@ -111,9 +111,9 @@ func TestFenceEntriesAreObligations(t *testing.T) {
 	ids := map[string]bool{}
 	for _, o := range obs {
 		ids[o.ID] = true
-		if o.Entry != want[o.Holder] || !o.Installed || o.Reason != "HostLost" || o.Pool != rt.cfg.Pool || o.UpTo != 1 ||
+		if o.Entry != want[o.Holder] || !o.Installed || o.Reason != "HostLost" || o.Pool != rt.cfg.Pool || o.UpTo != 11 ||
 			o.Until == nil || o.Until.Unix() != cephLatest.Unix() {
-			t.Errorf("obligation %+v, want entry %s, installed until 2106, reason HostLost, pool %s, up to 1", o, want[o.Holder], rt.cfg.Pool)
+			t.Errorf("obligation %+v, want entry %s, installed until 2106, reason HostLost, pool %s, up to 11", o, want[o.Holder], rt.cfg.Pool)
 		}
 	}
 	if len(ids) != len(obs) {
