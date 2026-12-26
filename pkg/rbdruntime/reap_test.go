@@ -10,8 +10,6 @@ import (
 	"github.com/ceph/go-ceph/rados"
 	"github.com/ceph/go-ceph/rbd"
 
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
-
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 )
 
@@ -76,9 +74,8 @@ func TestPublishUnpublishAndFenceReapSnapshots(t *testing.T) {
 	tio := tenantIOContext(t, conn, id)
 
 	ids, oid := snapshotsOf(t, tio, id, 20)
-	next := publishReq(newAttachmentID(), id, 2, active)
-	t.Cleanup(func() { _ = unpublish(rt, next.GetAttachmentId(), id) })
-	if _, err := rt.Publish(t.Context(), next); err != nil {
+	// Repeated, as core does at every resync.
+	if _, err := rt.Publish(t.Context(), publishReq(id, 11, active)); err != nil {
 		t.Fatal(err)
 	}
 	expectNoSnapshots(t, id, oid, ids, 0, "a Publish")
@@ -89,13 +86,14 @@ func TestPublishUnpublishAndFenceReapSnapshots(t *testing.T) {
 	}
 	expectNoSnapshots(t, id, oid, ids, 5*time.Second, "an Unpublish")
 
-	conn, err := cephtest.Shared(t).ConnectWith(authorize(t, rt, bindReq(next)))
+	_, key := publishKey(t, rt, id, 12)
+	conn, err := cephtest.Shared(t).ConnectWith(key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(conn.Shutdown)
 	ids, oid = snapshotsOf(t, tenantIOContext(t, conn, id), id, 20)
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 2}); err != nil {
+	if _, err := rt.Fence(t.Context(), fenceReq(id, 12, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	expectNoSnapshots(t, id, oid, ids, 0, "a Fence")

@@ -108,7 +108,7 @@ func TestEveryCredentialHasAnAddressOfItsOwn(t *testing.T) {
 		}
 		seen[ip] = what
 	}
-	tgt := publishReq(newAttachmentID(), f.vol, 2, target)
+	tgt := publishReq(f.vol, 12, target)
 	t.Cleanup(func() { _ = unpublish(rt, tgt.GetAttachmentId(), f.vol) })
 	if _, err := rt.Publish(t.Context(), tgt); err != nil {
 		t.Fatal(err)
@@ -158,8 +158,8 @@ func TestNoAddressIsLeft(t *testing.T) {
 	fence(t, rt, f.vol, "Manual")
 	_, err := rt.AuthorizeHost(t.Context(), other.req)
 	expectReason(t, err, eristatus.ReasonProviderNotReady, "AuthorizeHost with no address left")
-	if !strings.Contains(err.Error(), "--client-range") || len(usersOf(t, other.att)) != 0 {
-		t.Fatalf("the refusal %v, users %v", err, usersOf(t, other.att))
+	if why := whyRefused(); !strings.Contains(why, "--client-range") || len(usersOf(t, other.att)) != 0 {
+		t.Fatalf("the refusal %q, users %v", why, usersOf(t, other.att))
 	}
 }
 
@@ -216,7 +216,7 @@ func TestClientRangeOfRealAddresses(t *testing.T) {
 	}
 	good := newRuntimeWith(t, cfg)
 	id := newReadyVolume(t, good)
-	pub := publishReq(newAttachmentID(), id, 1, active)
+	pub := publishReq(id, 11, active)
 	t.Cleanup(func() { _ = unpublish(good, pub.GetAttachmentId(), id) })
 	if _, err := good.Publish(t.Context(), pub); err != nil {
 		t.Fatal(err)
@@ -241,8 +241,8 @@ func TestClientRangeOfRealAddresses(t *testing.T) {
 		req.Addresses = []string{testHostAddr}
 		_, err = rt.AuthorizeHost(t.Context(), req)
 		expectReason(t, err, eristatus.ReasonProviderNotReady, "AuthorizeHost with "+what)
-		if !strings.Contains(err.Error(), "range of the clients' addresses") {
-			t.Errorf("the refusal with %s is of something else: %v", what, err)
+		if why := whyRefused(); !strings.Contains(why, "range of the clients' addresses") {
+			t.Errorf("the refusal with %s is of something else: %s", what, why)
 		}
 		if bad.ClientRange == clientRange6 {
 			resp, err := rt.AssessHosts(t.Context(), &volumeruntimev1alpha1.AssessHostsRequest{Hosts: []*corev1alpha1.HostTarget{{Host: testHost()}}})

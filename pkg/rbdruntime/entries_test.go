@@ -16,7 +16,6 @@ import (
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 )
 
 // impatient is a runtime that waits a second for a lock.
@@ -96,7 +95,7 @@ func TestAFenceIsNotOKBeforeItsEntryIsReadBack(t *testing.T) {
 	releaseLater(t, rt, id)
 	const host = "192.0.2.133"
 	reset := faults.Set("rbdruntime.entries.added", func() error { blocklistRm(t, host); return nil })
-	err := fenceRange(rt, id, 1, host)
+	err := fenceRange(rt, id, 11, host)
 	reset()
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence whose entry is not listed after the add")
 	if o := obligationOf(t, rt, id, "host/"+host); o.Installed {
@@ -137,7 +136,7 @@ func TestACrashLeavesTheEntryToTheNextAudit(t *testing.T) {
 			if c.release {
 				_, err = rt.ReleaseFence(t.Context(), FenceRelease{Obligations: []string{o.ID}, AsOf: o.Seq, Evidence: EvidencePhysicallyFenced, Note: "crash test"})
 			} else {
-				err = fenceRange(rt, id, 1, host)
+				err = fenceRange(rt, id, 11, host)
 			}
 			reset()
 			if err == nil {
@@ -223,7 +222,7 @@ func TestAReleaseDuringAnAddLeavesNoEntry(t *testing.T) {
 		}
 		return nil
 	})
-	_ = fenceRange(rt, id, 1, host)
+	_ = fenceRange(rt, id, 11, host)
 	reset()
 	if e := recorded(t, rt, key); e == nil || len(e.Refs) != 0 {
 		t.Fatalf("the entry in the record %+v, want it released, to be removed", e)
@@ -275,7 +274,7 @@ func TestAFenceAddsItsEntriesAtOnce(t *testing.T) {
 	releaseLater(t, rt, id)
 	var entries []string
 	for i, mode := range []corev1alpha1.GrantMode{active, target} {
-		req := publishReq("att-"+randHex(6), id, int64(i+1), mode)
+		req := publishReq(id, int64(i+11), mode)
 		bound := holderAt(t, rt, req, testHostAddr)
 		credential := authorize(t, rt, bound)
 		for range 2 { // As a read-only and a read-write mapping.
@@ -289,7 +288,7 @@ func TestAFenceAddsItsEntriesAtOnce(t *testing.T) {
 	}
 	passes := 0
 	defer faults.Set("rbdruntime.entries.recorded", func() error { passes++; return nil })()
-	fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 2, Reason: "HostLost"}, "of both holders")
+	fenceOK(t, rt, fenceReq(id, 12, "HostLost"), "of both holders")
 	l := listedUntil(t)
 	for _, addr := range entries {
 		if _, ok := l[addr]; !ok {

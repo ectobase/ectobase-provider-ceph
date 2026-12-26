@@ -79,7 +79,7 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 	t.Cleanup(func() { setAllowedCiphers(t, "aes256k") })
 	def := newRuntime(t)
 	id := newReadyVolume(t, def)
-	pub, err := publish(t, def, publishReq(newAttachmentID(), id, 1, active))
+	pub, err := publish(t, def, publishReq(id, 11, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,8 +91,7 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 	cfg.AttachmentKeyType = "aes"
 	rt := newRuntimeWith(t, cfg)
 	id = newReadyVolume(t, rt)
-	att := newAttachmentID()
-	_, err = publish(t, rt, publishReq(att, id, 1, active))
+	_, err = publish(t, rt, publishReq(id, 11, active))
 	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "auth_allowed_ciphers") {
 		t.Fatalf("AuthorizeHost with aes keys the monitors refuse: %v; want FailedPrecondition naming auth_allowed_ciphers", err)
 	}
@@ -103,7 +102,7 @@ func TestPublishAttachmentKeyType(t *testing.T) {
 	// mon_auth_allow_insecure_key) from their next health check.
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		pub, err = publishBound(rt, publishReq(att, id, 1, active))
+		pub, err = publishBound(rt, publishReq(id, 11, active))
 		if err == nil || status.Code(err) != codes.FailedPrecondition || time.Now().After(deadline) {
 			break
 		}

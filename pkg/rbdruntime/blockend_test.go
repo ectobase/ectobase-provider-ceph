@@ -253,7 +253,7 @@ func TestAnEndedBlockLetsItsAttachmentGo(t *testing.T) {
 			if !late {
 				unpublishOK(t, rt, f.att, f.vol)
 			}
-			for epoch := int64(2); epoch <= 4; epoch++ { // So it is not one of the last two writers.
+			for epoch := int64(12); epoch <= 14; epoch++ { // So it is not one of the last two writers.
 				unpublishOK(t, rt, nextEpoch(t, rt, f.vol, epoch), f.vol)
 			}
 			if !slices.Contains(attachmentsOf(t, rt, f.vol), f.att) {
@@ -266,7 +266,7 @@ func TestAnEndedBlockLetsItsAttachmentGo(t *testing.T) {
 			if late {
 				unpublishOK(t, rt, f.att, f.vol)
 			}
-			unpublishOK(t, rt, nextEpoch(t, rt, f.vol, 5), f.vol)
+			unpublishOK(t, rt, nextEpoch(t, rt, f.vol, 15), f.vol)
 			if left := attachmentsOf(t, rt, f.vol); slices.Contains(left, f.att) {
 				t.Fatalf("on record are %v, with the one whose block is gone", left)
 			}
@@ -319,7 +319,9 @@ func TestTheBlockOfAHalfPromotedTargetEnds(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Its epoch is over with the next writer, and the call after that drops it.
-			unpublishOK(t, c.rt, nextEpoch(t, c.rt, c.vol, 2001), c.vol)
+			next := c.next(t)
+			authorize(t, c.rt, next)
+			unpublishOK(t, c.rt, next.GetAttachmentId(), c.vol)
 			if left := attachmentsOf(t, c.rt, c.vol); slices.Contains(left, target) {
 				t.Fatalf("on record are %v, with the target whose block is gone", left)
 			}
@@ -414,7 +416,7 @@ func TestAUserThatCanWriteHoldsItsBlock(t *testing.T) {
 	releaseLater(t, rt, f.vol)
 	authorize(t, rt, f.req)
 	reset := faults.Set("rbdruntime.cut.blocked", func() error { return errors.New("died") })
-	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "HostLost"})
+	_, err := rt.Fence(t.Context(), fenceReq(f.vol, 11, "HostLost"))
 	reset()
 	if err == nil {
 		t.Fatal("the Fence did not die")

@@ -19,7 +19,7 @@ import (
 // endings are the calls that forget a binding on its host's word: signed is about it.
 var endings = map[string]func(t *testing.T, rt *Runtime, bound *volumeruntimev1alpha1.AuthorizeHostRequest, signed []*corev1alpha1.SignedStatement) error{
 	"Unpublish": func(t *testing.T, rt *Runtime, bound *volumeruntimev1alpha1.AuthorizeHostRequest, signed []*corev1alpha1.SignedStatement) error {
-		resp, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: bound.GetAttachmentId(), VolumeId: bound.GetVolumeId(), Epoch: bound.GetEpoch(), Statements: signed})
+		resp, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: bound.GetAttachmentId(), VolumeId: bound.GetVolumeId(), Epoch: bound.GetEpoch(), Statements: signed, Delegation: bound.GetDelegation()})
 		if err == nil && (!resp.GetExcluded() || resp.GetOutcome() != unsure) {
 			t.Errorf("released as if its host had let go: %v", resp)
 		}
@@ -48,7 +48,7 @@ func TestARestartedHostsBindingIsBlockedFirst(t *testing.T) {
 				rt := newRuntime(t)
 				id := newReadyVolume(t, rt)
 				releaseLater(t, rt, id)
-				bound, credential := onHost(t, rt, publishReq(newAttachmentID(), id, 1, active), testHost())
+				bound, credential := onHost(t, rt, publishReq(id, 11, active), testHost())
 				w, address := writerAs(t, credential, id), addressOf(t, credential)
 				signed := saysWhy(t, rt, bound, over)
 
@@ -89,7 +89,7 @@ func TestAWordAboutAnEarlierBindingEndsNothing(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	bound, _ := onHost(t, rt, publishReq(newAttachmentID(), id, 1, active), testHost())
+	bound, _ := onHost(t, rt, publishReq(id, 11, active), testHost())
 	signed := saysWhy(t, rt, bound, over)
 	next := rebound(bound)
 	next.Statements = signed
@@ -110,7 +110,7 @@ func TestABindingIsOfOneGeneration(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	bound, credential := onHost(t, rt, publishReq(newAttachmentID(), id, 1, active), testHost())
+	bound, credential := onHost(t, rt, publishReq(id, 11, active), testHost())
 	restarted := proto.CloneOf(bound)
 	restarted.Host.Generation = "gen-" + randHex(4)
 	resp, err := rt.AuthorizeHost(t.Context(), restarted)
@@ -140,7 +140,7 @@ func TestCutOffCountsOnlyIfTheAddressIsBlocked(t *testing.T) {
 			rt := newRuntime(t)
 			id, other := newReadyVolume(t, rt), newReadyVolume(t, rt)
 			releaseLater(t, rt, id)
-			bound, credential := onHost(t, rt, publishReq(newAttachmentID(), id, 1, active), testHost())
+			bound, credential := onHost(t, rt, publishReq(id, 11, active), testHost())
 			w, entry := writerAs(t, credential, id), clientEntry(addressOf(t, credential))
 			signed := saysWhy(t, rt, bound, cutOff)
 			for range 2 {
@@ -151,7 +151,7 @@ func TestCutOffCountsOnlyIfTheAddressIsBlocked(t *testing.T) {
 			}
 
 			// Another volume's attachment with the same address is fenced.
-			b := rt.newFenceBatch(t.Context(), nil, other, "HostLost", 1)
+			b := rt.newFenceBatch(t.Context(), nil, other, "HostLost", 11)
 			if err := errors.Join(b.addAll([]exclusion{{holder: attachmentHolder("another"), addr: entry}})...); err != nil {
 				t.Fatal(err)
 			}

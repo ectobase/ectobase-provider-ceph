@@ -71,6 +71,7 @@ func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 	if info := importOutcome(t, rt, id, 16<<20, f.Reference); info.GetState() != ready {
 		t.Fatalf("the import ended %v %q", info.GetState(), info.GetMessage())
 	}
+	giveCell(t, rt, id)
 	att, conn := tenant(t, rt, id)
 	img, err := rbd.OpenImage(tenantIOContext(t, conn, id), ImageName, rbd.NoSnapshot)
 	if err != nil {
@@ -105,11 +106,14 @@ func TestTheDocumentedProviderCapsSuffice(t *testing.T) {
 		t.Fatalf("Unpublish: %v", err)
 	}
 	// Another Fence keeps its user, and the deletion finds it.
-	att, _ = publishKey(t, rt, id, 2)
-	fenceUpTo(t, rt, id, 2)
+	att, _ = publishKey(t, rt, id, 12)
+	fenceUpTo(t, rt, id, 12)
 	unpublishOK(t, rt, att, id)
 	if len(usersOf(t, att)) != 1 {
 		t.Fatal("no user is left for the deletion to find")
+	}
+	if err := takeBack(rt, id); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
 		t.Fatalf("DeleteVolume: %v", err)

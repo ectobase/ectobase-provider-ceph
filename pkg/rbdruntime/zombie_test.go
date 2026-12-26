@@ -63,8 +63,8 @@ func zombie(t *testing.T, preload, ip string, seen bool) error {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	att := newAttachmentID()
-	bound := holderAt(t, rt, publishReq(att, id, 1, active), ip)
+	att := attachmentOf(id, 11)
+	bound := holderAt(t, rt, publishReq(id, 11, active), ip)
 	key := authorize(t, rt, bound)
 	address := addressOf(t, key).String()
 	entity := "client." + rbdconn.User(att, 1)
@@ -135,7 +135,7 @@ func zombie(t *testing.T, preload, ip string, seen bool) error {
 		t.Fatalf("on record are the clients %v; seen %v", rec.Attachments[att].Clients, seen)
 	}
 	fence(t, rt, id, "HostLost")
-	_, nkey := publishKey(t, rt, id, 2)
+	_, nkey := publishKey(t, rt, id, 12)
 	img, err := openAs(t, nkey, id)
 	if err != nil {
 		t.Fatal(err)

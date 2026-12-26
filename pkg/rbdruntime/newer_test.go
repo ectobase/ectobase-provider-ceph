@@ -22,7 +22,7 @@ func TestANewerProvidersStateIsLeftAlone(t *testing.T) {
 	cellHolder(t, rt, id, d, 11, testHostAddr)
 	// A release that left the reaper something to do.
 	changeRecord(t, rt, id, func(rec *record) {
-		rec.Attachments[newAttachmentID()] = &attachment{Epoch: 1, Mode: subject.Active, Released: true, UsersLeft: true}
+		rec.Attachments["att-released"] = &attachment{Epoch: 1, Mode: subject.Active, Released: true, UsersLeft: true}
 	})
 	was := rawRecord(t, rt, id)
 	put := func(b []byte) {

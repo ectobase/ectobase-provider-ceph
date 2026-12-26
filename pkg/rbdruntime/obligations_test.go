@@ -61,7 +61,7 @@ func listedUntil(t testing.TB) map[string]time.Time {
 func TestFenceEntriesLastUntil2106(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	_, key := publishKey(t, rt, id, 1)
+	_, key := publishKey(t, rt, id, 11)
 	img, err := openAs(t, key, id)
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestFenceEntriesLastUntil2106(t *testing.T) {
 func TestFenceEntriesAreObligations(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	att, key := publishKey(t, rt, id, 1)
+	att, key := publishKey(t, rt, id, 11)
 	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
 	for range 2 {
@@ -134,7 +134,8 @@ func TestFenceObligationsOutliveEverythingButARelease(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
-	att, key := publishKey(t, rt, id, 1)
+	giveCell(t, rt, id)
+	att, key := publishKey(t, rt, id, 11)
 	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
 	fence(t, rt, id, "Manual")
@@ -142,6 +143,9 @@ func TestFenceObligationsOutliveEverythingButARelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := unpublish(rt, att, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := takeBack(rt, id); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
@@ -174,7 +178,7 @@ func TestFenceObligationsOutliveEverythingButARelease(t *testing.T) {
 func TestReleaseOnEvidenceOnly(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	att, key := publishKey(t, rt, id, 1)
+	att, key := publishKey(t, rt, id, 11)
 	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
 	fence(t, rt, id, "HostLost")
@@ -550,11 +554,11 @@ func TestFenceNeverRemovesAnOwedShorterEntry(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	att, key := publishKey(t, rt, id, 1)
+	att, key := publishKey(t, rt, id, 11)
 	entry := clientEntry(addressOf(t, key))
 	monCmd(t, map[string]any{"prefix": "osd blocklist", "blocklistop": "add", "addr": entry, "expire": json.Number("8.0")})
 	short := listedUntil(t)[entry]
-	req := &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}
+	req := fenceReq(id, 11, "HostLost")
 	_, err := rt.Fence(t.Context(), req)
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence whose entry is listed to lapse")
 	if until, ok := listedUntil(t)[entry]; !ok || !until.Equal(short) {
@@ -590,9 +594,9 @@ func TestFenceFailsWhenTheEntryWouldExpire(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	publishKey(t, rt, id, 1)
+	publishKey(t, rt, id, 11)
 	rt.cluster.fenceExpire = time.Hour
-	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"})
+	_, err := rt.Fence(t.Context(), fenceReq(id, 11, "HostLost"))
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence whose entry expires")
 }
 
@@ -603,8 +607,8 @@ func TestManualFenceSparesTheHostsOtherVolumes(t *testing.T) {
 	rt := newRuntime(t)
 	a, b := newReadyVolume(t, rt), newReadyVolume(t, rt)
 	releaseLater(t, rt, a)
-	_, keyA := publishKey(t, rt, a, 1)
-	_, keyB := publishKey(t, rt, b, 1)
+	_, keyA := publishKey(t, rt, a, 11)
+	_, keyB := publishKey(t, rt, b, 11)
 	imgA, err := openAs(t, keyA, a)
 	if err != nil {
 		t.Fatal(err)
@@ -746,7 +750,7 @@ func openClient(t testing.TB, rt *Runtime, key, id string) string {
 
 func fence(t testing.TB, rt *Runtime, id, reason string) {
 	t.Helper()
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: reason}); err != nil {
+	if _, err := rt.Fence(t.Context(), fenceReq(id, 11, reason)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -766,7 +770,7 @@ func fenceRange(rt *Runtime, id string, upTo int64, host string) error {
 // fenceHost is fenceRange, which has to work.
 func fenceHost(t testing.TB, rt *Runtime, id, host string) {
 	t.Helper()
-	if err := fenceRange(rt, id, 1, host); err != nil {
+	if err := fenceRange(rt, id, 11, host); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1012,7 +1016,7 @@ func TestFenceFailsWhenItCannotRecord(t *testing.T) {
 	}
 	defer func() { _, _ = sys.Unlock(h.oid, lockName, cookie) }()
 	const host = "192.0.2.75"
-	err = fenceRange(rt, id, 1, host)
+	err = fenceRange(rt, id, 11, host)
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence that cannot record its obligation")
 	if _, ok := listedUntil(t)[host+":0/32"]; ok {
 		t.Fatal("a Fence that recorded no obligation blocklisted the range")

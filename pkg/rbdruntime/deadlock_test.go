@@ -13,7 +13,6 @@ import (
 	"github.com/ceph/go-ceph/rbd"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
@@ -80,7 +79,7 @@ func TestADeadClientsLockGoesWithItsRelease(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			unpub := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, Statements: signed}
+			unpub := unpublishReq(f.vol, 11, signed)
 			if crash != "" {
 				reset := faults.Set(crash, func() error { return errors.New("crash") })
 				_, err := f.rt.Unpublish(t.Context(), unpub)
@@ -134,7 +133,7 @@ func TestAReleaseLeavesAnothersLock(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, Statements: signed}); err != nil {
+		if _, err := f.rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -200,7 +199,7 @@ func TestAStatementNamesALivingWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: f.vol, Epoch: epoch, Statements: signed}); err != nil {
+		if _, err := f.rt.Unpublish(t.Context(), unpublishReq(f.vol, epoch, signed)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,7 +216,7 @@ func TestAStatementNamesALivingWriter(t *testing.T) {
 			names := nameOwners(t, f.rt, f.vol)
 			// No call leaves both with the right to write: the guard is for a bug.
 			edit(t, f, func(rec *record) { rec.Attachments[f.tgt].UpgradeBegun = begun })
-			unpublish(t, f, f.tgt, 2, names...)
+			unpublish(t, f, f.tgt, 12, names...)
 			stays(t, f, f.srcImg, names)
 		})
 	}
@@ -230,7 +229,7 @@ func TestAStatementNamesALivingWriter(t *testing.T) {
 			t.Fatal(err)
 		}
 		img, names := writer(t, f)
-		unpublish(t, f, f.src, 1, names...)
+		unpublish(t, f, f.src, 11, names...)
 		stays(t, f, img, names)
 	})
 	t.Run("the target, by a release that a crash left unfinished", func(t *testing.T) {

@@ -84,7 +84,7 @@ func adminNamespace(t testing.TB, ns string) *rados.IOContext {
 func TestRetireOnVerifiedDeletion(t *testing.T) {
 	rt := newRuntime(t)
 	ackOpenLater(t, rt)
-	v := newReadyVolume(t, rt)
+	v := newFreeVolume(t, rt)
 	releaseLater(t, rt, v)
 	img := imageIDOf(t, v)
 	in := removedEntryIncident(t, rt, v, "192.0.2.110")
@@ -114,7 +114,8 @@ func TestRetireOnVerifiedDeletion(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(v, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), v, 2, active)); err != nil {
+	giveCell(t, rt, v)
+	if _, err := publish(t, rt, publishReq(v, 12, active)); err != nil {
 		t.Fatalf("a Publish of the volume made again: %v", err)
 	}
 }
@@ -130,7 +131,7 @@ func TestRetireRefusedUntilVerified(t *testing.T) {
 	short := newRuntimeWith(t, cfg)
 	rt := newRuntime(t)
 	ackOpenLater(t, rt)
-	v := newReadyVolume(t, rt)
+	v := newFreeVolume(t, rt)
 	releaseLater(t, rt, v)
 	img := imageIDOf(t, v)
 	in := removedEntryIncident(t, rt, v, "192.0.2.111")
@@ -203,7 +204,7 @@ func TestRetireAfterACrash(t *testing.T) {
 		t.Run(by, func(t *testing.T) {
 			rt := newRuntime(t)
 			ackOpenLater(t, rt)
-			v := newReadyVolume(t, rt)
+			v := newFreeVolume(t, rt)
 			releaseLater(t, rt, v)
 			in := removedEntryIncident(t, rt, v, "192.0.2.112")
 			acknowledge(t, rt, in.ID)
@@ -231,7 +232,7 @@ func TestRetireAfterACrash(t *testing.T) {
 func TestConcurrentDeletesRetireOnce(t *testing.T) {
 	rt, other := newRuntime(t), newRuntime(t)
 	ackOpenLater(t, rt)
-	v := newReadyVolume(t, rt)
+	v := newFreeVolume(t, rt)
 	releaseLater(t, rt, v)
 	in := removedEntryIncident(t, rt, v, "192.0.2.113")
 	acknowledge(t, rt, in.ID)
@@ -262,7 +263,7 @@ func TestConcurrentDeletesRetireOnce(t *testing.T) {
 func TestRecreatedVolumeKeepsALaterRestriction(t *testing.T) {
 	rt := newRuntime(t)
 	ackOpenLater(t, rt)
-	v := newReadyVolume(t, rt)
+	v := newFreeVolume(t, rt)
 	releaseLater(t, rt, v)
 	first := removedEntryIncident(t, rt, v, "192.0.2.114")
 	acknowledge(t, rt, first.ID)
@@ -274,12 +275,13 @@ func TestRecreatedVolumeKeepsALaterRestriction(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(v, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
+	giveCell(t, rt, v)
 	later := removedEntryIncident(t, rt, v, "192.0.2.115")
 	acknowledge(t, rt, later.ID)
 	auditFor(t, rt, "")
 	expectRestricted(t, rt, v, first.ID, false, "the earlier incident")
 	expectRestricted(t, rt, v, later.ID, true, "the incident opened after the volume was made again")
-	_, err := publish(t, rt, publishReq(newAttachmentID(), v, 2, active))
+	_, err := publish(t, rt, publishReq(v, 12, active))
 	expectVolumeRefused(t, err, "a Publish of the volume made again, restricted by the later incident")
 	resolveVolume(t, rt, later.ID, v)
 }

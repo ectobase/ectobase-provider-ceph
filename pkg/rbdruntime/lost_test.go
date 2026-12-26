@@ -40,9 +40,11 @@ func holderAt(t *testing.T, rt *Runtime, req *volumeruntimev1alpha1.PublishReque
 	return bound
 }
 
-// hostLost is core's Fence up to upTo after the host is lost.
+// hostLost is the cell's Fence up to upTo after the host is lost.
 func hostLost(id string, upTo int64) *volumeruntimev1alpha1.FenceRequest {
-	return &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: upTo, Reason: "HostLost", HostExclusionRequired: true}
+	req := fenceReq(id, upTo, "HostLost")
+	req.HostExclusionRequired = true
+	return req
 }
 
 func fenceOK(t *testing.T, rt *Runtime, req *volumeruntimev1alpha1.FenceRequest, what string) {
@@ -87,37 +89,39 @@ func TestALostHostLeavesNothingForAnOperator(t *testing.T) {
 	lost := &corev1alpha1.HostIncarnation{Name: "worker2", Uid: "worker2-uid", Generation: "gen-" + randHex(8)}
 	type held struct {
 		vol, att string
+		d        *corev1alpha1.Delegation
 		address  netip.Addr
 	}
 	var all []held
-	hold := func(vol string, epoch int64, host *corev1alpha1.HostIncarnation) (held, string) {
+	hold := func(vol string, d *corev1alpha1.Delegation, epoch int64, host *corev1alpha1.HostIncarnation) (held, string) {
 		t.Helper()
-		req := publishReq(newAttachmentID(), vol, epoch, active)
+		req := cellPublish(vol, d, epoch)
 		if _, err := rt.Publish(t.Context(), req); err != nil {
 			t.Fatal(err)
 		}
 		bound := bindReq(req)
-		bound.Host, bound.CellUid = host, cell
+		bound.Host = host
 		credential := authorize(t, rt, bound)
-		return held{vol: vol, att: req.GetAttachmentId(), address: addressOf(t, credential)}, credential
+		return held{vol: vol, att: req.GetAttachmentId(), d: d, address: addressOf(t, credential)}, credential
 	}
 	var writers []*writer
 	for i := range 3 {
-		vol := newReadyVolume(t, rt)
-		releaseLater(t, rt, vol)
-		h, credential := hold(vol, 1, lost)
+		vol, d := newDelegated(t, rt, cell)
+		h, credential := hold(vol, d, 11, lost)
 		all = append(all, h)
 		if i < 2 {
 			writers = append(writers, writerAs(t, credential, vol))
 		}
 	}
 	for i, h := range all {
-		fenceOK(t, rt, hostLost(h.vol, 1), "of a volume of the lost host")
+		req := hostLost(h.vol, 11)
+		req.Delegation = refOf(h.d)
+		fenceOK(t, rt, req, "of a volume of the lost host")
 		if !blockedNow(t, h.address) {
 			t.Fatalf("the clients of attachment %d are not cut off", i)
 		}
 		// Core forgets the attachment then. Its host says nothing.
-		if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: h.att, VolumeId: h.vol, Epoch: 1}); err != nil {
+		if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: h.att, VolumeId: h.vol, Epoch: 11, Delegation: refOf(h.d)}); err != nil {
 			t.Fatalf("Unpublish without the lost host's word: %v", err)
 		}
 	}
@@ -139,7 +143,7 @@ func TestALostHostLeavesNothingForAnOperator(t *testing.T) {
 		t.Fatalf("the host that is back: %v, %v; want it Ready", resp, err)
 	}
 	for _, h := range all {
-		next, credential := hold(h.vol, 2, back)
+		next, credential := hold(h.vol, h.d, 12, back)
 		writerAs(t, credential, h.vol)
 		if err := unpublish(rt, next.att, h.vol); err != nil {
 			t.Fatal(err)
@@ -157,11 +161,17 @@ func TestALostHostLeavesNothingForAnOperator(t *testing.T) {
 // addresses are the provider's: central and cell get none twice.
 func TestAFenceOfAWholeAssignmentKnowsTheCellsAttachments(t *testing.T) {
 	rt, cells := newRuntimeWith(t, testConfig(t)), newRuntimeWith(t, testConfig(t))
-	id := newReadyVolume(t, rt)
+	id := newFreeVolume(t, rt)
 	releaseLater(t, rt, id)
-	first := publishReq(newAttachmentID(), id, 1, active)
-	seen := map[netip.Addr]bool{addressOf(t, authorize(t, rt, holderAt(t, rt, first, testHostAddr))): true}
+	before := newDelegation("cell-" + randHex(4))
+	before.BaseEpoch, before.UpToEpoch = 1, 9
+	delegateAs(t, rt, id, before)
+	first := cellHolder(t, rt, id, before, 2, testHostAddr)
+	seen := map[netip.Addr]bool{addressOf(t, authorize(t, rt, first)): true}
 	if err := unpublish(rt, first.GetAttachmentId(), id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Unpublish(t.Context(), baseRelease(id, before)); err != nil {
 		t.Fatal(err)
 	}
 	d := delegate(t, rt, id, "cell-"+randHex(4))
@@ -204,10 +214,10 @@ func TestAFenceOfAWholeAssignmentKnowsTheCellsAttachments(t *testing.T) {
 	if !blockedNow(t, fenced) || !blockedNow(t, runs) || blockedNow(t, letGo) {
 		t.Fatalf("blocked: the fenced one %v, the running one %v, the one let go %v", blockedNow(t, fenced), blockedNow(t, runs), blockedNow(t, letGo))
 	}
-	last := publishReq(newAttachmentID(), id, d.GetUpToEpoch()+1, active)
-	if _, err := publish(t, rt, last); err != nil {
-		t.Fatalf("central's next holder: %v", err)
-	}
+	after := newDelegation("cell-" + randHex(4))
+	after.BaseEpoch, after.UpToEpoch = d.GetUpToEpoch()+1, 2000
+	delegateAs(t, rt, id, after)
+	cellHolder(t, rt, id, after, 1002, testHostAddr)
 }
 
 // TestALostRecordLetsNobodyIn: the cluster's fence record is lost and made anew. The
@@ -228,7 +238,8 @@ func TestALostRecordLetsNobodyIn(t *testing.T) {
 		if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 			t.Fatal(err)
 		}
-		req := publishReq(newAttachmentID(), id, 1, active)
+		delegateAs(t, rt, id, delegationOf(id))
+		req := publishReq(id, 11, active)
 		if _, err := rt.Publish(t.Context(), req); err != nil {
 			t.Fatal(err)
 		}
@@ -237,12 +248,16 @@ func TestALostRecordLetsNobodyIn(t *testing.T) {
 		authorize(t, rt, bound)
 		return bound
 	}
-	id, other := newVolumeID(t), newVolumeID(t)
+	id, other, free := newVolumeID(t), newVolumeID(t), newVolumeID(t)
 	hold(id)
+	if _, err := rt.CreateVolume(t.Context(), createReq(free, 16<<20, nil)); err != nil {
+		t.Fatal(err)
+	}
+	delegateAs(t, rt, free, delegationOf(free))
 	cut := hold(other)
 	rec, _ := recordOf(t, rt, other)
 	address := rec.Attachments[cut.GetAttachmentId()].Addresses[0]
-	fenceOK(t, rt, hostLost(other, 1), "of another volume of the host")
+	fenceOK(t, rt, hostLost(other, 11), "of another volume of the host")
 
 	h, err := rt.cluster.fenceHome()
 	if err != nil {
@@ -256,16 +271,15 @@ func TestALostRecordLetsNobodyIn(t *testing.T) {
 	if err := io.Delete(h.oid); err != nil {
 		t.Fatal(err)
 	}
-	next := publishReq(newAttachmentID(), id, 2, active)
-	if _, err := rt.Publish(t.Context(), next); err == nil {
-		t.Fatal("a Publish while the record is lost")
-	}
+	next := publishReq(id, 12, active)
+	_, err = rt.Publish(t.Context(), publishReq(free, 11, active))
+	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish while the record is lost")
 	got, err := rt.ReestablishRecord(t.Context(), "deleted by the test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	acknowledge(t, rt, got.Incident.ID)
-	resolveVolume(t, rt, got.Incident.ID, id, other)
+	resolveVolume(t, rt, got.Incident.ID, id, other, free)
 	if o, err := rt.readFenceRecord(); err != nil || !o.blocks(address) {
 		t.Fatalf("after the record was made anew: %+v, %v; want the block of %s", o, err, address)
 	}
@@ -276,8 +290,8 @@ func TestALostRecordLetsNobodyIn(t *testing.T) {
 		_, err := rt.AuthorizeHost(t.Context(), bindReq(next))
 		return err
 	}
-	expectReason(t, authorizeNext(), eristatus.ReasonReleaseRequired, "the next holder beside the lost host's")
-	fenceOK(t, rt, hostLost(id, 1), "of its own volume")
+	expectReason(t, authorizeNext(), eristatus.ReasonInUse, "the next holder beside the lost host's")
+	fenceOK(t, rt, hostLost(id, 11), "of its own volume")
 	if err := authorizeNext(); err != nil {
 		t.Fatalf("the next holder after the Fence: %v", err)
 	}

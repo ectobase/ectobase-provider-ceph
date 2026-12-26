@@ -90,7 +90,7 @@ func TestPublishRefusedWhenAnIncidentOpensBeforeTheGrant(t *testing.T) {
 		name  string
 		audit bool
 		epoch int64
-	}{{"another provider's audit", true, 2}, {"the Publish's own check", false, 3}} {
+	}{{"another provider's audit", true, 12}, {"the Publish's own check", false, 13}} {
 		t.Run(c.name, func(t *testing.T) {
 			var opened []FenceIncident
 			rt.beforeGrant = func() error {
@@ -106,12 +106,12 @@ func TestPublishRefusedWhenAnIncidentOpensBeforeTheGrant(t *testing.T) {
 				}
 				return nil
 			}
-			att := newAttachmentID()
-			_, err := publish(t, rt, publishReq(att, id, c.epoch, active))
+			att := attachmentOf(id, c.epoch)
+			_, err := publish(t, rt, publishReq(id, c.epoch, active))
 			rt.beforeGrant = nil
 			expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish whose grant follows an owed entry's removal")
-			if !strings.Contains(err.Error(), "new access refused") {
-				t.Fatalf("the refusal %v does not say why", err)
+			if why := whyRefused(); !strings.Contains(why, "new access refused") {
+				t.Fatalf("the refusal %q does not say why", why)
 			}
 			if cephtest.Shared(t).UserExists(t, rbdconn.User(att, 1)) {
 				t.Fatalf("the refused Publish made client.%s", rbdconn.User(att, 1))
@@ -124,10 +124,10 @@ func TestPublishRefusedWhenAnIncidentOpensBeforeTheGrant(t *testing.T) {
 				t.Fatalf("the range is listed until %v, want it reinstalled", until)
 			}
 			acknowledge(t, rt, in.ID)
-			_, err = publish(t, rt, publishReq(att, id, c.epoch, active))
+			_, err = publish(t, rt, publishReq(id, c.epoch, active))
 			expectVolumeRefused(t, err, "the Publish of the incident's volume once its fence is acknowledged")
 			resolveVolume(t, rt, in.ID, id)
-			if _, err := publish(t, rt, publishReq(att, id, c.epoch, active)); err != nil {
+			if _, err := publish(t, rt, publishReq(id, c.epoch, active)); err != nil {
 				t.Fatalf("the Publish once the incident is acknowledged and the volume resolved: %v", err)
 			}
 			if err := unpublish(rt, att, id); err != nil {
@@ -162,8 +162,8 @@ func TestAnIncidentDuringAGrantRefusesIt(t *testing.T) {
 		}
 		ins = res.incidents
 	}
-	att := newAttachmentID()
-	resp, err := publish(t, rt, publishReq(att, id, 2, active))
+	att := attachmentOf(id, 12)
+	resp, err := publish(t, rt, publishReq(id, 12, active))
 	rt.granting = nil
 	if !slices.ContainsFunc(ins, func(i FenceIncident) bool { return i.Entry == key }) {
 		t.Fatalf("the audit during the grant opened %+v, want an incident of %s", ins, key)
@@ -178,7 +178,7 @@ func TestAnIncidentDuringAGrantRefusesIt(t *testing.T) {
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatal(err)
 	}
-	_, err = publish(t, rt, publishReq(newAttachmentID(), id, 3, active))
+	_, err = publish(t, rt, publishReq(id, 13, active))
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish after the incident")
 }
 
@@ -188,13 +188,14 @@ func TestAnIncidentDuringAGrantRefusesIt(t *testing.T) {
 func TestAnIncidentDuringAPromoteRefusesIt(t *testing.T) {
 	rt, other := newRuntime(t), newRuntime(t)
 	ackOpenLater(t, rt)
-	id, src, tgt, fenced := newReadyVolume(t, rt), newAttachmentID(), newAttachmentID(), newReadyVolume(t, rt)
+	id, fenced := newReadyVolume(t, rt), newReadyVolume(t, rt)
+	src, tgt := attachmentOf(id, 11), attachmentOf(id, 12)
 	releaseLater(t, rt, id)
 	releaseLater(t, rt, fenced)
-	if _, err := publish(t, rt, publishReq(src, id, 1, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(id, 11, active)); err != nil {
 		t.Fatal(err)
 	}
-	inUseTarget(t, rt, tgt, id, 2)
+	inUseTarget(t, rt, id, 12)
 	if err := unpublish(rt, src, id); err != nil {
 		t.Fatal(err)
 	}
@@ -214,14 +215,14 @@ func TestAnIncidentDuringAPromoteRefusesIt(t *testing.T) {
 			t.Errorf("the audit during the Promote: %v", err)
 		}
 	}
-	_, err := rt.Promote(t.Context(), promoteReq(tgt, id, 2))
+	_, err := rt.Promote(t.Context(), promoteReq(id, 12))
 	rt.granting = nil
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Promote during whose grant the incident was recorded")
 	if got := caps(); got != readOnly {
 		t.Fatalf("the refused Promote left the target's caps %q, want %q", got, readOnly)
 	}
 	acknowledge(t, rt, openIncidentOf(t, rt, "range "+host+"/32").ID)
-	if _, err := rt.Promote(t.Context(), promoteReq(tgt, id, 2)); err != nil {
+	if _, err := rt.Promote(t.Context(), promoteReq(id, 12)); err != nil {
 		t.Fatalf("the Promote once the incident is acknowledged: %v", err)
 	}
 	if caps() == readOnly {
@@ -241,21 +242,20 @@ func TestAnIncidentDuringAPromoteRefusesIt(t *testing.T) {
 func TestPromoteRefusedWhileFenceIntegrityIsNotHealthy(t *testing.T) {
 	rt := newRuntime(t)
 	ackOpenLater(t, rt)
-	id, a, b := newReadyVolume(t, rt), newAttachmentID(), newAttachmentID()
+	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	if _, err := publish(t, rt, publishReq(a, id, 1, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(id, 11, active)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publish(t, rt, publishReq(b, id, 2, target)); err != nil {
+	if _, err := publish(t, rt, publishReq(id, 12, target)); err != nil {
 		t.Fatal(err)
 	}
 	// Else it is RELEASE_REQUIRED before anything is granted.
-	if err := unpublish(rt, a, id); err != nil {
+	if err := unpublish(rt, attachmentOf(id, 11), id); err != nil {
 		t.Fatal(err)
 	}
-	a = newAttachmentID()
 	running := newReadyVolume(t, rt)
-	if _, err := publish(t, rt, publishReq(a, running, 1, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(running, 11, active)); err != nil {
 		t.Fatal(err)
 	}
 	fenced := newReadyVolume(t, rt)
@@ -268,7 +268,7 @@ func TestPromoteRefusedWhileFenceIntegrityIsNotHealthy(t *testing.T) {
 		return nil
 	}
 	promote := func() error {
-		_, err := rt.Promote(t.Context(), promoteReq(b, id, 2))
+		_, err := rt.Promote(t.Context(), promoteReq(id, 12))
 		return err
 	}
 	expectReason(t, promote(), eristatus.ReasonIntegrityIncident, "a Promote after an owed entry's removal")
@@ -279,18 +279,17 @@ func TestPromoteRefusedWhileFenceIntegrityIsNotHealthy(t *testing.T) {
 	}
 	expectReason(t, promote(), eristatus.ReasonIntegrityIncident, "a Promote while the incident is open")
 
-	_, err := rt.Publish(t.Context(), publishReq(a, running, 1, active))
+	_, err := rt.Publish(t.Context(), publishReq(running, 11, active))
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, "the running workload's Publish again while the incident is open")
-	expectAuthorizationRefused(t, rt, publishReq(a, running, 1, active), "the running workload's while the incident is open")
+	expectAuthorizationRefused(t, rt, publishReq(running, 11, active), "the running workload's while the incident is open")
 	other := newReadyVolume(t, rt)
 	releaseLater(t, rt, other)
-	if err := fenceRange(rt, other, 1, "192.0.2.93"); err != nil {
+	if err := fenceRange(rt, other, 11, "192.0.2.93"); err != nil {
 		t.Fatalf("a Fence of another volume while the incident is open: %v", err)
 	}
-	c := newAttachmentID()
-	_, err = publish(t, rt, publishReq(c, other, 2, active))
+	_, err = publish(t, rt, publishReq(other, 12, active))
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish of another volume while the incident is open")
-	if err := unpublish(rt, c, other); err != nil {
+	if err := unpublish(rt, attachmentOf(other, 12), other); err != nil {
 		t.Fatalf("an Unpublish of the refused attachment while the incident is open: %v", err)
 	}
 
@@ -298,8 +297,8 @@ func TestPromoteRefusedWhileFenceIntegrityIsNotHealthy(t *testing.T) {
 	if err := promote(); err != nil {
 		t.Fatalf("the Promote once the incident is acknowledged: %v", err)
 	}
-	if err := unpublish(rt, a, id); err != nil {
-		t.Fatalf("the superseded holder's Unpublish: %v", err)
+	if err := unpublish(rt, attachmentOf(id, 11), id); err != nil {
+		t.Fatalf("the source's Unpublish again: %v", err)
 	}
 }
 
@@ -359,11 +358,12 @@ func TestLostFenceRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	const host = "192.0.2.94"
-	if err := fenceRange(rt, id, 1, host); err != nil {
+	if err := fenceRange(rt, id, 11, host); err != nil {
 		t.Fatal(err)
 	}
-	a := newAttachmentID()
-	if _, err := publish(t, rt, publishReq(a, id, 2, active)); err != nil {
+	delegateAs(t, rt, id, delegationOf(id))
+	a := attachmentOf(id, 12)
+	if _, err := publish(t, rt, publishReq(id, 12, active)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -372,12 +372,12 @@ func TestLostFenceRecord(t *testing.T) {
 	if _, err := rt.AuditFences(t.Context()); !errors.Is(err, errRecordLost) {
 		t.Fatalf("an audit of a lost record: %v, want errRecordLost", err)
 	}
-	err = fenceRange(rt, id, 1, "192.0.2.95")
+	err = fenceRange(rt, id, 11, "192.0.2.95")
 	expectReason(t, err, eristatus.ReasonUnsupported, "a Fence while the record is lost")
 	if err := unpublish(rt, a, id); err != nil {
 		t.Fatalf("an Unpublish while the record is lost: %v", err)
 	}
-	_, err = publish(t, rt, publishReq(newAttachmentID(), id, 3, active))
+	_, err = publish(t, rt, publishReq(id, 13, active))
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish while the record is lost")
 
 	// Restarted, the provider leaves it lost, and says so.
@@ -434,7 +434,7 @@ func TestLostFenceRecord(t *testing.T) {
 	if err != nil || fi.Healthy || fi.Reason != ReasonFenceIncident || len(fi.Open) != 1 || fi.Open[0].ID != got.Incident.ID {
 		t.Fatalf("FenceIntegrity once re-established: %+v, %v; want False with the record-lost incident open", fi, err)
 	}
-	_, err = publish(t, rt, publishReq(newAttachmentID(), id, 3, active))
+	_, err = publish(t, rt, publishReq(id, 13, active))
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, "a Publish before the record-lost incident is acknowledged")
 	// It implicates every volume the pool held: the re-establishment
 	// enumerated this pool's at once. A volume made after is not.
@@ -445,6 +445,7 @@ func TestLostFenceRecord(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(fresh, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
+	delegateAs(t, rt, fresh, delegationOf(fresh))
 
 	if _, err := adm.ResolveVolumeIntegrity(t.Context(), VolumeResolve{Incident: got.Incident.ID, Volumes: []string{id}, By: "the test", Note: "early"}); !errors.Is(err, errResolve) {
 		t.Fatalf("a resolution before the fence acknowledgement: %v, want it refused", err)
@@ -452,10 +453,10 @@ func TestLostFenceRecord(t *testing.T) {
 	if _, err := adm.AcknowledgeIncident(t.Context(), []string{got.Incident.ID}, "every fenced client verified cut off by the test"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), fresh, 1, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(fresh, 11, active)); err != nil {
 		t.Fatalf("a Publish of a volume made after the record-lost incident, once acknowledged: %v", err)
 	}
-	_, err = publish(t, rt, publishReq(newAttachmentID(), id, 3, active))
+	_, err = publish(t, rt, publishReq(id, 13, active))
 	expectVolumeRefused(t, err, "a Publish of a volume the record-lost incident implicates, once acknowledged")
 	if _, err := adm.ResolveVolumeIntegrity(t.Context(), VolumeResolve{Incident: got.Incident.ID, Volumes: []string{fresh}, By: "the test", Note: "n"}); !errors.Is(err, errResolve) {
 		t.Fatalf("a resolution of a volume the incident does not implicate: %v, want it refused", err)
@@ -463,7 +464,7 @@ func TestLostFenceRecord(t *testing.T) {
 	if _, err := adm.ResolveVolumeIntegrity(t.Context(), VolumeResolve{Incident: got.Incident.ID, Volumes: []string{id}, By: "the test", Note: "data checked by the test"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), id, 3, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(id, 13, active)); err != nil {
 		t.Fatalf("a Publish once the record-lost incident is acknowledged and the volume resolved: %v", err)
 	}
 	// The adopted fence stays until released on evidence.
@@ -493,8 +494,8 @@ func TestLostFenceRecord(t *testing.T) {
 func expectVolumeRefused(t testing.TB, err error, what string) {
 	t.Helper()
 	expectReason(t, err, eristatus.ReasonIntegrityIncident, what)
-	if !strings.Contains(err.Error(), ReasonVolumeIntegrityUnresolved) {
-		t.Fatalf("%s: %v, want it refused as %s", what, err, ReasonVolumeIntegrityUnresolved)
+	if why := whyRefused(); !strings.Contains(why, ReasonVolumeIntegrityUnresolved) {
+		t.Fatalf("%s: %s, want it refused as %s", what, why, ReasonVolumeIntegrityUnresolved)
 	}
 }
 
@@ -519,12 +520,12 @@ func removedEntryIncident(t testing.TB, rt *Runtime, id, host string) FenceIncid
 	return in
 }
 
-// inUseTarget publishes att as a migration target of volume id, with a
+// inUseTarget publishes a migration target of volume id at epoch, with a
 // client that uses its credential, as a staged target's does: an incident
 // leaves it (revokeUnused).
-func inUseTarget(t *testing.T, rt *Runtime, att, id string, epoch int64) {
+func inUseTarget(t *testing.T, rt *Runtime, id string, epoch int64) {
 	t.Helper()
-	pub, err := publish(t, rt, publishReq(att, id, epoch, target))
+	pub, err := publish(t, rt, publishReq(id, epoch, target))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -548,14 +549,15 @@ func inUseTarget(t *testing.T, rt *Runtime, att, id string, epoch int64) {
 func TestFenceAcknowledgementLeavesVolumesRestricted(t *testing.T) {
 	rt := newRuntime(t)
 	ackOpenLater(t, rt)
-	v, w := newReadyVolume(t, rt), newReadyVolume(t, rt)
+	v, w, free := newReadyVolume(t, rt), newReadyVolume(t, rt), newReadyVolume(t, rt)
 	releaseLater(t, rt, v)
 	releaseLater(t, rt, w)
-	a, b := newAttachmentID(), newAttachmentID()
-	if _, err := publish(t, rt, publishReq(a, v, 2, active)); err != nil {
+	releaseLater(t, rt, free)
+	a, b := attachmentOf(v, 12), attachmentOf(v, 13)
+	if _, err := publish(t, rt, publishReq(v, 12, active)); err != nil {
 		t.Fatal(err)
 	}
-	inUseTarget(t, rt, b, v, 3)
+	inUseTarget(t, rt, v, 13)
 	in := removedEntryIncident(t, rt, v, "192.0.2.96")
 	resolve := func(incident, vol string) error {
 		_, err := rt.ResolveVolumeIntegrity(t.Context(), VolumeResolve{Incident: incident, Volumes: []string{vol}, By: "alice", Note: "fsck clean, application checks passed"})
@@ -574,28 +576,35 @@ func TestFenceAcknowledgementLeavesVolumesRestricted(t *testing.T) {
 	if err != nil || vi.Healthy || vi.Reason != ReasonVolumeIntegrityUnresolved || !slices.Equal(vi.Incidents, []string{in.ID}) {
 		t.Fatalf("VolumeIntegrity of %s after the fence acknowledgement: %+v, %v; want False (%s) by %s", v, vi, err, ReasonVolumeIntegrityUnresolved, in.ID)
 	}
-	c := newAttachmentID()
-	_, err = publish(t, rt, publishReq(c, v, 4, active))
+	// A new attachment comes on a volume that nobody holds.
+	restricted := removedEntryIncident(t, rt, free, "192.0.2.142")
+	acknowledge(t, rt, restricted.ID)
+	c := attachmentOf(free, 11)
+	_, err = publish(t, rt, publishReq(free, 11, active))
 	expectVolumeRefused(t, err, "a new attachment's Publish of the restricted volume")
 	if cephtest.Shared(t).UserExists(t, rbdconn.User(c, 1)) {
 		t.Fatalf("the refused Publish made client.%s", rbdconn.User(c, 1))
 	}
 	promote := func() error {
-		_, err := rt.Promote(t.Context(), promoteReq(b, v, 3))
+		_, err := rt.Promote(t.Context(), promoteReq(v, 13))
 		return err
 	}
 	expectVolumeRefused(t, promote(), "a Promote of the restricted volume")
 
 	// The pool's other volumes, the running workload, cleanup.
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), w, 1, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(w, 11, active)); err != nil {
 		t.Fatalf("a Publish of another volume of the pool: %v", err)
 	}
-	_, err = rt.Publish(t.Context(), publishReq(a, v, 2, active))
+	_, err = rt.Publish(t.Context(), publishReq(v, 12, active))
 	expectVolumeRefused(t, err, "the running workload's Publish again")
-	if err := unpublish(rt, c, v); err != nil {
+	if err := unpublish(rt, c, free); err != nil {
 		t.Fatalf("an Unpublish of the refused attachment: %v", err)
 	}
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: v, UpToEpoch: 1, Reason: "Manual"}); err != nil {
+	resolveVolume(t, rt, restricted.ID, free)
+	if _, err := publish(t, rt, publishReq(free, 12, active)); err != nil {
+		t.Fatalf("a new attachment's Publish once the volume is resolved: %v", err)
+	}
+	if _, err := rt.Fence(t.Context(), fenceReq(v, 11, "Manual")); err != nil {
 		t.Fatalf("a Fence of the restricted volume: %v", err)
 	}
 
@@ -618,7 +627,7 @@ func TestFenceAcknowledgementLeavesVolumesRestricted(t *testing.T) {
 	if err := unpublish(rt, b, v); err != nil {
 		t.Fatalf("the promoted holder's Unpublish: %v", err)
 	}
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), v, 4, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(v, 14, active)); err != nil {
 		t.Fatalf("the Publish once the volume is resolved: %v", err)
 	}
 	if err := resolve(in.ID, v); !errors.Is(err, errResolve) {
@@ -648,11 +657,11 @@ func TestVolumeRestrictionRaisedBeforeTheGrant(t *testing.T) {
 	const host = "192.0.2.98"
 	key := "range " + host + "/32"
 	fenceHost(t, rt, id, host)
-	b, c := newAttachmentID(), publishReq(newAttachmentID(), id, 2, active)
+	c := publishReq(id, 12, active)
 	if _, err := rt.Publish(t.Context(), c); err != nil {
 		t.Fatal(err)
 	}
-	inUseTarget(t, rt, b, id, 3)
+	inUseTarget(t, rt, id, 13)
 	var raised []string
 	rt.beforeGrant = func() error {
 		monCmd(t, map[string]any{"prefix": "osd blocklist", "range": "range", "blocklistop": "rm", "addr": host + "/32"})
@@ -677,7 +686,7 @@ func TestVolumeRestrictionRaisedBeforeTheGrant(t *testing.T) {
 	if err := unpublish(rt, c.GetAttachmentId(), id); err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.Promote(t.Context(), promoteReq(b, id, 3))
+	_, err = rt.Promote(t.Context(), promoteReq(id, 13))
 	rt.beforeGrant = nil
 	expectVolumeRefused(t, err, "a Promote whose volume was restricted before its grant")
 	if len(raised) != 2 {
@@ -687,10 +696,10 @@ func TestVolumeRestrictionRaisedBeforeTheGrant(t *testing.T) {
 		t.Fatalf("FenceIntegrity %+v, %v; want True: the pool's integrity did not refuse the grants", fi, err)
 	}
 	resolveVolume(t, rt, raised[0], id)
-	_, err = rt.Promote(t.Context(), promoteReq(b, id, 3))
+	_, err = rt.Promote(t.Context(), promoteReq(id, 13))
 	expectVolumeRefused(t, err, "a Promote with one of two incidents resolved")
 	resolveVolume(t, rt, raised[1], id)
-	if _, err := rt.Promote(t.Context(), promoteReq(b, id, 3)); err != nil {
+	if _, err := rt.Promote(t.Context(), promoteReq(id, 13)); err != nil {
 		t.Fatalf("the Promote once both incidents are resolved: %v", err)
 	}
 }

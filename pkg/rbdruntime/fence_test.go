@@ -46,8 +46,9 @@ func blocklisted(t testing.TB) []string {
 
 func TestFence(t *testing.T) {
 	rt := newRuntime(t)
-	id, att := newReadyVolume(t, rt), newAttachmentID()
-	resp, err := publish(t, rt, publishReq(att, id, 1, active))
+	id := newReadyVolume(t, rt)
+	att := attachmentOf(id, 11)
+	resp, err := publish(t, rt, publishReq(id, 11, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,12 +77,12 @@ func TestFence(t *testing.T) {
 	}
 
 	fence := func(upTo int64) error {
-		_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: upTo, Reason: "test"})
+		_, err := rt.Fence(t.Context(), fenceReq(id, upTo, "test"))
 		return err
 	}
 	for range 2 {
-		if err := fence(1); err != nil {
-			t.Fatalf("Fence(1) (idempotent): %v", err)
+		if err := fence(11); err != nil {
+			t.Fatalf("Fence(11) (idempotent): %v", err)
 		}
 	}
 	expectNoAccess(t, att)
@@ -95,15 +96,15 @@ func TestFence(t *testing.T) {
 		t.Fatal("the fenced holder's write succeeded")
 	}
 
-	_, err = rt.Publish(t.Context(), publishReq(att, id, 1, active))
+	_, err = rt.Publish(t.Context(), publishReq(id, 11, active))
 	expectReason(t, err, eristatus.ReasonFenced, "the fenced holder's re-Publish")
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), id, 2, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(id, 12, active)); err != nil {
 		t.Fatalf("Publish above the watermark: %v", err)
 	}
 	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = rt.Publish(t.Context(), publishReq(newAttachmentID(), id, 1, active))
+	_, err = rt.Publish(t.Context(), publishReq(id, 11, active))
 	expectReason(t, err, eristatus.ReasonFenced, "Publish at the fenced epoch after Unfence")
 }
 
@@ -115,7 +116,7 @@ func TestFenceRefusals(t *testing.T) {
 		t.Fatalf("Unfence of an unknown volume: %v", err)
 	}
 	id := newReadyVolume(t, rt)
-	_, err = rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 0})
+	_, err = rt.Fence(t.Context(), fenceReq(id, 0, "Manual"))
 	expectCode(t, err, codes.InvalidArgument, "Fence(0)")
 }
 
@@ -145,7 +146,7 @@ func TestIdentity(t *testing.T) {
 func TestFenceBreaksTheFencedOwnersLock(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	_, key := publishKey(t, rt, id, 1)
+	_, key := publishKey(t, rt, id, 11)
 	img, err := openAs(t, key, id)
 	if err != nil {
 		t.Fatal(err)
@@ -163,7 +164,7 @@ func TestFenceBreaksTheFencedOwnersLock(t *testing.T) {
 	if info, err := ioctx.ListLockers(header, imageLock); err != nil || len(info.Clients) != 1 {
 		t.Fatalf("the image's lockers before the fence: %+v, %v; want the holder", info, err)
 	}
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+	if _, err := rt.Fence(t.Context(), fenceReq(id, 11, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := ioctx.ListLockers(header, imageLock); err != nil || len(info.Clients) != 0 {
@@ -193,8 +194,8 @@ func secretOf(credential string) string {
 // returns it with the credential testHost is authorized with.
 func publishKey(t testing.TB, rt *Runtime, id string, epoch int64) (att, key string) {
 	t.Helper()
-	att = newAttachmentID()
-	resp, err := publish(t, rt, publishReq(att, id, epoch, active))
+	att = attachmentOf(id, epoch)
+	resp, err := publish(t, rt, publishReq(id, epoch, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,17 +212,17 @@ func publishKey(t testing.TB, rt *Runtime, id string, epoch int64) (att, key str
 func TestUnfenceBringsNoHolderBack(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	att, old := publishKey(t, rt, id, 1)
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+	_, old := publishKey(t, rt, id, 11)
+	if _, err := rt.Fence(t.Context(), fenceReq(id, 11, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := publishBound(rt, publishReq(att, id, 1, active))
+	_, err := publishBound(rt, publishReq(id, 11, active))
 	expectReason(t, err, eristatus.ReasonFenced, "the fenced holder's repeated Publish after Unfence")
 	expectUseless(t, old, id, "after Unfence")
-	resp, err := publish(t, rt, publishReq(newAttachmentID(), id, 2, active))
+	resp, err := publish(t, rt, publishReq(id, 12, active))
 	if err != nil {
 		t.Fatalf("the Publish of the next epoch: %v", err)
 	}

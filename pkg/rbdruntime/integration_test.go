@@ -101,10 +101,10 @@ func TestImportUnpullable(t *testing.T) {
 func TestCephxIsolation(t *testing.T) {
 	rt := newRuntime(t)
 	volA, volB := newReadyVolume(t, rt), newReadyVolume(t, rt)
-	attA, attB := newAttachmentID(), newAttachmentID()
+	attA, attB := attachmentOf(volA, 11), attachmentOf(volB, 11)
 	keys := map[string]string{}
 	for att, vol := range map[string]string{attA: volA, attB: volB} {
-		resp, err := publish(t, rt, publishReq(att, vol, 1, active))
+		resp, err := publish(t, rt, publishReq(vol, 11, active))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -145,20 +145,21 @@ func TestTrackerSurvivesARestart(t *testing.T) {
 	if _, err := first.CreateVolume(ctx, createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
-	a, b := newAttachmentID(), newAttachmentID()
+	giveCell(t, first, id)
+	a, b := attachmentOf(id, 11), attachmentOf(id, 12)
 	// a has a host: one of the last two writers stays on record (compact).
-	if _, err := publishBound(first, publishReq(a, id, 1, active)); err != nil {
-		t.Fatal(err)
-	}
-	bReq := publishReq(b, id, 2, active)
-	bResp, err := first.Publish(ctx, bReq)
-	if err != nil {
+	if _, err := publishBound(first, publishReq(id, 11, active)); err != nil {
 		t.Fatal(err)
 	}
 	if err := unpublish(first, a, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+	bReq := publishReq(id, 12, active)
+	bResp, err := first.Publish(ctx, bReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Fence(ctx, fenceReq(id, 11, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	first.Close()
@@ -166,13 +167,12 @@ func TestTrackerSurvivesARestart(t *testing.T) {
 	// The cleanups go through the new runtime: the first is closed.
 	second := newRuntimeWith(t, cfg)
 	deleteLater(t, second, id)
+	t.Cleanup(func() { _ = takeBack(second, id) })
 	t.Cleanup(func() { _ = unpublish(second, b, id) })
-	_, err = second.Publish(ctx, publishReq(newAttachmentID(), id, 1, active))
+	_, err = second.Publish(ctx, publishReq(id, 11, active))
 	expectReason(t, err, eristatus.ReasonFenced, "a Publish at the fenced epoch after a restart")
-	_, err = second.Publish(ctx, publishReq(a, id, 3, active))
-	expectReason(t, err, eristatus.ReasonConflict, "re-Publish of the released attachment after a restart")
-	_, err = second.Publish(ctx, publishReq(newAttachmentID(), id, 2, active))
-	expectReason(t, err, eristatus.ReasonConflict, "a second holder at the active epoch after a restart")
+	_, err = second.Publish(ctx, publishReq(id, 13, active))
+	expectReason(t, err, eristatus.ReasonInUse, "a Publish beside the holder after a restart")
 	again, err := second.Publish(ctx, bReq)
 	if err != nil || again.GetConnection().GetHandle() != bResp.GetConnection().GetHandle() {
 		t.Fatalf("the live holder's repeated Publish after a restart = %v, %v", again, err)

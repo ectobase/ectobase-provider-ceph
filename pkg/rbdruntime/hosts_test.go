@@ -191,11 +191,11 @@ func letsGo(rt *Runtime, att, id string) ([]*corev1alpha1.SignedStatement, error
 // unpublish releases attachment att on its host's word, or after a Fence without
 // it: then its obligations stay.
 func unpublish(rt *Runtime, att, id string) error {
-	req := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: id}
 	rec, err := recordRead(rt, id)
 	if err != nil {
 		return err
 	}
+	req := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: id, Epoch: epochOf(att), Delegation: refIn(rec, id, att)}
 	if rec != nil && rec.Attachments[att] != nil && rec.Attachments[att].Epoch > rec.Tracker.FencedUpTo {
 		if req.Statements, err = letsGo(rt, att, id); err != nil {
 			return err

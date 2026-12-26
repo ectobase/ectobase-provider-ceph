@@ -9,7 +9,6 @@ import (
 
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 )
 
 // noneLeft is the word of attachment f.att's host that no client of it is left,
@@ -25,7 +24,7 @@ func (f *boundFixture) noneLeft(t *testing.T, outcome corev1alpha1.ReleaseOutcom
 
 func (f *boundFixture) unpublish(t *testing.T, signed []*corev1alpha1.SignedStatement) error {
 	t.Helper()
-	_, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1, Statements: signed})
+	_, err := f.rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed))
 	return err
 }
 

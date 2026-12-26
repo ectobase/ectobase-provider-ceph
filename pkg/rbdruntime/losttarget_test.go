@@ -22,7 +22,7 @@ import (
 // lost releases the fixture's target without its host's word.
 func (f *handoverFixture) lost(t *testing.T, rt *Runtime) error {
 	t.Helper()
-	_, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.tgt, VolumeId: f.vol, Epoch: 2})
+	_, err := rt.Unpublish(t.Context(), unpublishReq(f.vol, 12, nil))
 	return err
 }
 
@@ -88,17 +88,19 @@ func TestALostTargetIsReleased(t *testing.T) {
 		t.Fatal("Promote of the released target")
 	}
 
-	next := bindReq(publishReq(newAttachmentID(), f.vol, 3, target))
+	next := bindReq(publishReq(f.vol, 13, target))
 	next.Host.Name, next.Host.Uid = "host-b", "host-b-uid-1"
 	t.Cleanup(func() { _ = unpublish(f.rt, next.GetAttachmentId(), f.vol) })
-	if _, err := f.rt.Publish(t.Context(), publishReq(next.GetAttachmentId(), f.vol, 3, target)); err != nil {
+	if _, err := f.rt.Publish(t.Context(), publishReq(f.vol, 13, target)); err != nil {
 		t.Fatal(err)
 	}
 	key := authorize(t, f.rt, next)
 	if _, err := f.letGo(t, f.rt); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: next.GetAttachmentId(), VolumeId: f.vol, Epoch: 3, Host: next.GetHost(), BindingRevision: 1}); err != nil {
+	promote := promoteReq(f.vol, 13)
+	promote.Host = next.GetHost()
+	if _, err := f.rt.Promote(t.Context(), promote); err != nil {
 		t.Fatalf("Promote of the next target: %v", err)
 	}
 	lockerWriter(t, key, f.vol)
@@ -119,12 +121,10 @@ func TestALostTargetAfterACrash(t *testing.T) {
 		t.Fatal("the user is gone before the release is on record")
 	}
 	f.rt = newRuntime(t)
-	if _, err := publishBound(f.rt, publishReq(f.tgt, f.vol, 2, target)); err == nil {
+	if _, err := publishBound(f.rt, publishReq(f.vol, 12, target)); err == nil {
 		t.Fatal("the target came back after the crash")
 	}
-	next := newAttachmentID()
-	t.Cleanup(func() { _ = unpublish(f.rt, next, f.vol) })
-	if _, err := publish(t, f.rt, publishReq(next, f.vol, 3, target)); err != nil {
+	if _, err := publish(t, f.rt, publishReq(f.vol, 13, target)); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.lost(t, f.rt); err != nil {
@@ -197,7 +197,7 @@ func TestAPromoteAndTheReleaseOfItsTarget(t *testing.T) {
 // not make it a writer.
 func TestALostTargetWhoseAddressesChange(t *testing.T) {
 	moved := func(f *handoverFixture) *volumeruntimev1alpha1.AuthorizeHostRequest {
-		req := bindReq(publishReq(f.tgt, f.vol, 2, target))
+		req := bindReq(publishReq(f.vol, 12, target))
 		req.Addresses = append(req.Addresses, "192.0.2.141")
 		return req
 	}
@@ -248,10 +248,10 @@ func TestALostTargetWhoseAddressesChange(t *testing.T) {
 func TestWhoNeedsTheHostsWord(t *testing.T) {
 	f := newHandoverFixture(t)
 	expectReason(t, f.promote(t, f.rt), eristatus.ReasonReleaseRequired, "Promote beside the source")
-	next := rebound(bindReq(publishReq(f.tgt, f.vol, 2, target)))
+	next := rebound(bindReq(publishReq(f.vol, 12, target)))
 	_, err := f.rt.AuthorizeHost(t.Context(), next)
 	expectReason(t, err, eristatus.ReasonReleaseRequired, "a newer binding of the target")
-	_, err = f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1})
+	_, err = f.rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, nil))
 	expectReason(t, err, eristatus.ReasonReleaseRequired, "Unpublish of the source")
 	if err := f.lost(t, f.rt); err != nil {
 		t.Fatalf("Unpublish of the target whose Promote was refused: %v", err)
@@ -286,12 +286,14 @@ func TestASourceBesideALostTarget(t *testing.T) {
 				rt := newRuntime(t)
 				id := newReadyVolume(t, rt)
 				releaseLater(t, rt, id)
-				source, sourceKey := onHost(t, rt, publishReq(newAttachmentID(), id, 1, active), testHost())
+				source, sourceKey := onHost(t, rt, publishReq(id, 11, active), testHost())
 				img := lockerWriter(t, sourceKey, id)
-				arrived, arrivedKey := onHost(t, rt, publishReq(newAttachmentID(), id, 2, target), &corev1alpha1.HostIncarnation{Name: "host-b", Uid: "host-b-uid-1", Generation: "gen-b"})
+				arrived, arrivedKey := onHost(t, rt, publishReq(id, 12, target), &corev1alpha1.HostIncarnation{Name: "host-b", Uid: "host-b-uid-1", Generation: "gen-b"})
 				connectAs(t, rt, arrivedKey, id)
 				promote := func() error {
-					_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: arrived.GetAttachmentId(), VolumeId: id, Epoch: 2, Host: arrived.GetHost(), BindingRevision: 1})
+					req := promoteReq(id, 12)
+					req.Host = arrived.GetHost()
+					_, err := rt.Promote(t.Context(), req)
 					return err
 				}
 				expectReason(t, promote(), eristatus.ReasonReleaseRequired, "Promote beside the source")
@@ -304,17 +306,17 @@ func TestASourceBesideALostTarget(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: source.GetAttachmentId(), VolumeId: id, Epoch: 1, Statements: signed})
+					_, err = rt.Unpublish(t.Context(), unpublishReq(id, 11, signed))
 					return err
 				}
 
 				switch when {
 				case before:
 				case after:
-					fenceOK(t, rt, hostLost(id, 2), "of the lost target")
+					fenceOK(t, rt, hostLost(id, 12), "of the lost target")
 				default:
 					reset := faults.Set(when, func() error { return errors.New("crash") })
-					_, err := rt.Fence(t.Context(), hostLost(id, 2))
+					_, err := rt.Fence(t.Context(), hostLost(id, 12))
 					reset()
 					if err == nil {
 						t.Fatal("the Fence passed its fault")
@@ -328,16 +330,16 @@ func TestASourceBesideALostTarget(t *testing.T) {
 				if err := unpublishSource(); err != nil && (word != "unsure and nobody left" || eristatus.Reason(err) != eristatus.ReasonReleaseUnsure) {
 					t.Fatalf("Unpublish of the source with its host's word: %v", err)
 				}
-				fenceOK(t, rt, hostLost(id, 2), "after the source's word")
+				fenceOK(t, rt, hostLost(id, 12), "after the source's word")
 				if err := unpublishSource(); err != nil {
 					t.Fatalf("Unpublish of the source, repeated: %v", err)
 				}
-				fenceOK(t, rt, hostLost(id, 2), "repeated")
+				fenceOK(t, rt, hostLost(id, 12), "repeated")
 
 				if err := promote(); err == nil {
 					t.Error("the lost target is promoted")
 				}
-				_, nextKey := onHost(t, rt, publishReq(newAttachmentID(), id, 3, active), &corev1alpha1.HostIncarnation{Name: "host-c", Uid: "host-c-uid-1", Generation: "gen-c"})
+				_, nextKey := onHost(t, rt, publishReq(id, 13, active), &corev1alpha1.HostIncarnation{Name: "host-c", Uid: "host-c-uid-1", Generation: "gen-c"})
 				listed := listedUntil(t)
 				lockerWriter(t, nextKey, id)
 				for who, key := range map[string]string{"source": sourceKey, "target": arrivedKey} {

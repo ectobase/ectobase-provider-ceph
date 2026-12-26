@@ -55,7 +55,7 @@ func retried(ctx context.Context, call func() error) error {
 func TestTwoRuntimesDelegateOnce(t *testing.T) {
 	rts := twoRuntimes(t)
 	for range runtimesRounds {
-		id := newReadyVolume(t, rts[0])
+		id := newFreeVolume(t, rts[0])
 		var ds [2]*corev1alpha1.Delegation
 		var errs [2]error
 		for i := range ds {
@@ -165,7 +165,7 @@ func TestTwoRuntimesShareTheFenceRecord(t *testing.T) {
 		for range 6 {
 			id := newReadyVolume(t, rts[i])
 			releaseLater(t, rts[i], id)
-			att, _ := publishKey(t, rts[i], id, 1)
+			att, _ := publishKey(t, rts[i], id, 11)
 			all[i] = append(all[i], fenced{id, att})
 		}
 	}
@@ -173,7 +173,7 @@ func TestTwoRuntimesShareTheFenceRecord(t *testing.T) {
 	both(rts, func(i int, rt *Runtime) {
 		for _, f := range all[i] {
 			if errs[i] = retried(t.Context(), func() error {
-				_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.id, UpToEpoch: 1, Reason: "HostLost"})
+				_, err := rt.Fence(t.Context(), fenceReq(f.id, 11, "HostLost"))
 				return err
 			}); errs[i] != nil {
 				return

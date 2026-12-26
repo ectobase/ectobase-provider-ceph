@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase/eri/conformance"
 	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
@@ -25,15 +26,34 @@ import (
 func delegate(t testing.TB, rt *Runtime, id, cell string) *corev1alpha1.Delegation {
 	t.Helper()
 	d := newDelegation(cell)
+	delegateAs(t, rt, id, d)
+	return d
+}
+
+func delegateAs(t testing.TB, rt *Runtime, id string, d *corev1alpha1.Delegation) {
+	t.Helper()
 	if _, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: id, Delegation: d}); err != nil {
 		t.Fatalf("Delegate: %v", err)
 	}
-	t.Cleanup(func() {
-		// Whatever the cell holds: a volume of a test ends with it.
-		_, _ = rt.Fence(context.Background(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, d))
-		_, _ = rt.Unpublish(context.Background(), baseRelease(id, d))
-	})
-	return d
+	t.Cleanup(func() { endDelegation(rt, id, d) })
+}
+
+// endDelegation ends d, whatever the cell holds: a volume of a test ends with it.
+func endDelegation(rt *Runtime, id string, d *corev1alpha1.Delegation) {
+	_, _ = rt.Fence(context.Background(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, d))
+	_, _ = rt.Unpublish(context.Background(), baseRelease(id, d))
+}
+
+// twoOfOneBase is two volumes delegated with the same base attachment id, which
+// nothing here forbids: the cell's attachments of both have the same names.
+func twoOfOneBase(t testing.TB, rt *Runtime) (one, two string, d *corev1alpha1.Delegation) {
+	t.Helper()
+	one, two, d = newFreeVolume(t, rt), newFreeVolume(t, rt), newDelegation("cell-1")
+	for _, id := range []string{one, two} {
+		releaseLater(t, rt, id)
+		delegateAs(t, rt, id, d)
+	}
+	return one, two, d
 }
 
 func newDelegation(cell string) *corev1alpha1.Delegation {
@@ -44,7 +64,7 @@ func newDelegation(cell string) *corev1alpha1.Delegation {
 // the test ends.
 func newDelegated(t testing.TB, rt *Runtime, cell string) (string, *corev1alpha1.Delegation) {
 	t.Helper()
-	id := newReadyVolume(t, rt)
+	id := newFreeVolume(t, rt)
 	releaseLater(t, rt, id)
 	return id, delegate(t, rt, id, cell)
 }
@@ -64,15 +84,13 @@ func baseRelease(id string, d *corev1alpha1.Delegation) *volumeruntimev1alpha1.U
 
 // cellPublish is the cell's Publish at epoch.
 func cellPublish(id string, d *corev1alpha1.Delegation, epoch int64) *volumeruntimev1alpha1.PublishRequest {
-	req := publishReq(fmt.Sprintf("%s.%d", d.GetBaseAttachmentId(), epoch), id, epoch, active)
-	req.Delegation = refOf(d)
-	return req
+	return &volumeruntimev1alpha1.PublishRequest{AttachmentId: fmt.Sprintf("%s.%d", d.GetBaseAttachmentId(), epoch), VolumeId: id, Epoch: epoch, Mode: active, Delegation: refOf(d)}
 }
 
 // cellBind is the first binding of what pub publishes, to a host at addr.
 func cellBind(pub *volumeruntimev1alpha1.PublishRequest, addr string) *volumeruntimev1alpha1.AuthorizeHostRequest {
 	req := bindReq(pub)
-	req.Delegation, req.CellUid, req.Addresses = pub.GetDelegation(), pub.GetDelegation().GetCellUid(), []string{addr}
+	req.Addresses = []string{addr}
 	return req
 }
 
@@ -152,7 +170,7 @@ func TestDelegateNeedsNamesTheCellCanUse(t *testing.T) {
 	rt := newRuntimeWith(t, testConfig(t))
 	d := newDelegation("cell")
 	d.BaseAttachmentId = strings.Repeat("a", 61)
-	_, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: newReadyVolume(t, rt), Delegation: d})
+	_, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: newFreeVolume(t, rt), Delegation: d})
 	expectCode(t, err, codes.InvalidArgument, "Delegate with a base attachment id that is too long")
 }
 
@@ -166,7 +184,6 @@ func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
 	if _, err := rt.Publish(t.Context(), pub); err != nil {
 		t.Fatal(err)
 	}
-	centrals := newReadyVolume(t, rt)
 
 	end := openIncident(rt)(t, conformance.IncidentScopes[1], "", nil)
 	_, err := rt.Publish(t.Context(), pub)
@@ -174,19 +191,27 @@ func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
 	if strings.Contains(err.Error(), "test-") {
 		t.Errorf("the cell's error names the incident: %v", err)
 	}
-	_, err = rt.Publish(t.Context(), publishReq(newAttachmentID(), centrals, 1, active))
-	expectReason(t, err, eristatus.ReasonIntegrityIncident, "central's Publish during an incident")
-	if !strings.Contains(err.Error(), "test-") {
-		t.Errorf("central's error does not name the incident: %v", err)
-	}
 	end()
 
 	rt.beforeGrant = func() error { return errors.New("client.secret of 192.0.2.77") }
-	defer func() { rt.beforeGrant = nil }()
 	_, err = rt.AuthorizeHost(t.Context(), cellBind(pub, testHostAddr))
 	expectCode(t, err, codes.Unavailable, "the cell's AuthorizeHost when Ceph fails")
 	if strings.Contains(err.Error(), "secret") {
 		t.Errorf("the cell's error has the text of Ceph's: %v", err)
+	}
+	rt.beforeGrant = nil
+
+	authorize(t, rt, cellBind(pub, testHostAddr))
+	defer faults.Set("rbdruntime.entries.recorded", func() error { return errors.New("client.secret of 192.0.2.77") })()
+	_, err = rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "Manual", Delegation: refOf(d)})
+	expectCode(t, err, codes.Unavailable, "the cell's Fence when Ceph fails")
+	if strings.Contains(err.Error(), "secret") {
+		t.Errorf("the cell's error has the text of Ceph's: %v", err)
+	}
+	_, err = rt.Fence(t.Context(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, d))
+	expectCode(t, err, codes.Unavailable, "central's Fence when Ceph fails")
+	if !strings.Contains(err.Error(), "secret") {
+		t.Errorf("central's error does not have the text of Ceph's: %v", err)
 	}
 }
 
@@ -194,8 +219,10 @@ func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
 // nothing about another cell's host of the same name and UID.
 func TestAStaleHostIsItsCells(t *testing.T) {
 	rt := newRuntime(t)
-	id := newReadyVolume(t, rt)
-	bound := holderAt(t, rt, publishReq(newAttachmentID(), id, 1, active), testHostAddr)
+	id := newFreeVolume(t, rt)
+	releaseLater(t, rt, id)
+	d := delegate(t, rt, id, "cell-1")
+	bound := holderAt(t, rt, cellPublish(id, d, 11), testHostAddr)
 	replaced := proto.CloneOf(bound.GetHost())
 	next := rebound(bound)
 	next.Host = &corev1alpha1.HostIncarnation{Name: replaced.GetName(), Uid: "host-a-uid-2", Generation: "gen-a-2"}
@@ -204,16 +231,25 @@ func TestAStaleHostIsItsCells(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pub := publishReq(newAttachmentID(), id, 2, active)
+	pub := cellPublish(id, d, 12)
 	t.Cleanup(func() { _ = unpublish(rt, pub.GetAttachmentId(), id) })
 	if _, err := rt.Publish(t.Context(), pub); err != nil {
 		t.Fatal(err)
 	}
 	_, err := rt.AuthorizeHost(t.Context(), bindReq(pub))
 	expectReason(t, err, eristatus.ReasonStaleHostIncarnation, "AuthorizeHost on the replaced host")
-	others := bindReq(pub)
-	others.CellUid = "cell-2"
-	authorize(t, rt, others)
+
+	// No host of the first cell got a credential of the second attachment.
+	if err := unpublish(rt, pub.GetAttachmentId(), id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Unpublish(t.Context(), baseRelease(id, d)); err != nil {
+		t.Fatal(err)
+	}
+	second := newDelegation("cell-2")
+	second.BaseEpoch, second.UpToEpoch = d.GetUpToEpoch()+1, 2000
+	delegateAs(t, rt, id, second)
+	cellHolder(t, rt, id, second, 1002, testHostAddr)
 }
 
 // TestAStoredHolderWithoutADelegation: a record may still name a holder of central's,
@@ -271,10 +307,7 @@ func TestAStoredHolderWithoutADelegation(t *testing.T) {
 			if err := delegateNext(rt); err != nil {
 				t.Fatalf("Delegate once the holder ended: %v", err)
 			}
-			t.Cleanup(func() {
-				_, _ = rt.Fence(context.Background(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, next))
-				_, _ = rt.Unpublish(context.Background(), baseRelease(id, next))
-			})
+			t.Cleanup(func() { endDelegation(rt, id, next) })
 			lockerWriter(t, authorize(t, rt, cellHolder(t, rt, id, next, 21, testHostAddr)), id)
 		})
 	}

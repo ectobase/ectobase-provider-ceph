@@ -19,7 +19,7 @@ import (
 func TestClientsConnectBesideEachOther(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
-	_, key := publishKey(t, rt, id, 1)
+	_, key := publishKey(t, rt, id, 11)
 	c := cephtest.Shared(t)
 	conn, err := c.ConnectWith(key)
 	if err != nil {

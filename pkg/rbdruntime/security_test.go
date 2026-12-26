@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"syscall"
 	"testing"
 	"time"
@@ -27,8 +28,8 @@ import (
 // connection with its key.
 func tenant(t *testing.T, rt *Runtime, id string) (att string, conn *rados.Conn) {
 	t.Helper()
-	att = newAttachmentID()
-	resp, err := publish(t, rt, publishReq(att, id, 1, active))
+	att = attachmentOf(id, 11)
+	resp, err := publish(t, rt, publishReq(id, 11, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +89,7 @@ func TestTenantCannotReachTheRecord(t *testing.T) {
 		t.Fatalf("the tenant's lock of the record = %d, %v; want EPERM", ret, err)
 	}
 	// The provider still fences the volume.
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+	if _, err := rt.Fence(t.Context(), fenceReq(id, 11, "Manual")); err != nil {
 		t.Fatalf("Fence after the tenant's attempts: %v", err)
 	}
 }
@@ -156,8 +157,8 @@ func TestTenantKeyReachesOnlyItsImage(t *testing.T) {
 func TestReadOnlyKeyCannotWrite(t *testing.T) {
 	c := cephtest.Shared(t)
 	rt := newRuntime(t)
-	id, att := newReadyVolume(t, rt), newAttachmentID()
-	req := publishReq(att, id, 1, active)
+	id := newReadyVolume(t, rt)
+	req := publishReq(id, 11, active)
 	req.ReadOnly = true
 	resp, err := publish(t, rt, req)
 	if err != nil {
@@ -225,6 +226,7 @@ func TestDeleteVolumePurgesTheNamespace(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = rt.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id})
 	})
+	giveCell(t, rt, id)
 	att, conn := tenant(t, rt, id)
 	ioctx := tenantIOContext(t, conn, id)
 	img, err := rbd.OpenImage(ioctx, ImageName, rbd.NoSnapshot)
@@ -257,7 +259,7 @@ func TestDeleteVolumePurgesTheNamespace(t *testing.T) {
 	if err := ioctx.WriteFull("rbd_data."+imageID+".ffffffffffffffff", []byte("past the end")); err != nil {
 		t.Fatalf("the tenant's data object past the image's end: %v", err)
 	}
-	if err := unpublish(rt, att, id); err != nil {
+	if err := errors.Join(unpublish(rt, att, id), takeBack(rt, id)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -358,7 +360,7 @@ func TestFenceStopsAWriterWithoutAWatch(t *testing.T) {
 	id := newReadyVolume(t, rt)
 	_, conn := tenant(t, rt, id)
 	w := newWriter(t, conn, id)
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+	if _, err := rt.Fence(t.Context(), fenceReq(id, 11, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	w.expectCutOff(t, "Fence")

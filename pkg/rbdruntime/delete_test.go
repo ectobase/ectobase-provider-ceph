@@ -169,8 +169,9 @@ func TestDeleteVolumeOfATamperedImage(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
+	giveCell(t, rt, id)
 	att := tamper(t, rt, id)
-	if err := unpublish(rt, att, id); err != nil {
+	if err := errors.Join(unpublish(rt, att, id), takeBack(rt, id)); err != nil {
 		t.Fatal(err)
 	}
 	deleteWithin(t, rt, id, 10*time.Second, 30*time.Second)
@@ -188,8 +189,9 @@ func TestExpandVolumeOfATamperedImage(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = rt.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id})
 	})
+	giveCell(t, rt, id)
 	att := tamper(t, rt, id)
-	if err := unpublish(rt, att, id); err != nil {
+	if err := errors.Join(unpublish(rt, att, id), takeBack(rt, id)); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -222,6 +224,7 @@ func TestDeleteVolumeWithManySnapshots(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
+	giveCell(t, rt, id)
 	att, conn := tenant(t, rt, id)
 	tio := tenantIOContext(t, conn, id)
 	img, err := rbd.OpenImage(tio, ImageName, rbd.NoSnapshot)
@@ -232,7 +235,7 @@ func TestDeleteVolumeWithManySnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = img.Close()
-	if err := unpublish(rt, att, id); err != nil {
+	if err := errors.Join(unpublish(rt, att, id), takeBack(rt, id)); err != nil {
 		t.Fatal(err)
 	}
 	// What a tenant's snapshots leave, whatever reaped them before: made
@@ -246,11 +249,11 @@ func TestDeleteVolumeWithManySnapshots(t *testing.T) {
 	expectEmpty(t, aio)
 }
 
-// TestADeletingVolumeIsNotRecreatedOrPublished: a volume whose delete
-// is under way answers CreateVolume Unavailable and Publish
+// TestADeletingVolumeIsNotRecreatedOrDelegated: a volume whose delete
+// is under way answers CreateVolume Unavailable and Delegate
 // FailedPrecondition until the delete ends; then CreateVolume makes a new
 // volume.
-func TestADeletingVolumeIsNotRecreatedOrPublished(t *testing.T) {
+func TestADeletingVolumeIsNotRecreatedOrDelegated(t *testing.T) {
 	rt := newRuntime(t)
 	id := newVolumeID(t)
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
@@ -268,8 +271,9 @@ func TestADeletingVolumeIsNotRecreatedOrPublished(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); status.Code(err) != codes.Unavailable {
 		t.Fatalf("CreateVolume of a deleting volume = %v, want Unavailable", err)
 	}
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), id, 1, active)); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("Publish of a deleting volume = %v, want FailedPrecondition", err)
+	_, err = rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: id, Delegation: delegationOf(id)})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), "only a READY volume") {
+		t.Fatalf("Delegate of a deleting volume = %v, want FailedPrecondition", err)
 	}
 	deleteWithin(t, rt, id, 10*time.Second, 60*time.Second)
 	resp, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil))
@@ -363,7 +367,7 @@ func TestPublishLogsATamperedImage(t *testing.T) {
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), id, 2, active)); err != nil {
+	if _, err := publish(t, rt, publishReq(id, 12, active)); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(logs.String(), "the image differs from its record") || !strings.Contains(logs.String(), "size=10995116277760") {

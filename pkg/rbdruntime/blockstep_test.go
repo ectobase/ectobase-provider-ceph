@@ -35,11 +35,15 @@ func TestBlockStep(t *testing.T) {
 	var said any
 	switch step {
 	case "volume":
-		id, att := newVolumeID(t), newAttachmentID()
+		id := newVolumeID(t)
 		if _, err := rt.CreateVolume(t.Context(), createReq(id, 64<<20, nil)); err != nil {
 			t.Fatal(err)
 		}
-		pub := publishReq(att, id, 1, active)
+		// The steps after this one go on with it: nothing ends the delegation here.
+		if _, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: id, Delegation: delegationOf(id)}); err != nil {
+			t.Fatal(err)
+		}
+		pub := publishReq(id, 11, active)
 		if _, err := rt.Publish(t.Context(), pub); err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +53,7 @@ func TestBlockStep(t *testing.T) {
 		_, ip, _ := strings.Cut(rest, ":")
 		said = map[string]string{"ns": id, "user": user, "ip": ip, "image": ImageName}
 	case "fence":
-		if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: os.Getenv("VOL"), UpToEpoch: 1, Reason: "HostLost"}); err != nil {
+		if _, err := rt.Fence(t.Context(), fenceReq(os.Getenv("VOL"), 11, "HostLost")); err != nil {
 			t.Fatal(err)
 		}
 	case "pass":

@@ -57,9 +57,9 @@ func newCrossing(t *testing.T) *crossing {
 
 func (c *crossing) promote(t *testing.T, rt *Runtime) error {
 	t.Helper()
-	req := promoteReq(c.tgt.GetAttachmentId(), c.vol, c.tgt.GetEpoch())
-	req.Delegation = refOf(c.to)
-	_, err := rt.Promote(t.Context(), req)
+	_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{
+		AttachmentId: c.tgt.GetAttachmentId(), VolumeId: c.vol, Epoch: c.tgt.GetEpoch(), Host: testHost(), BindingRevision: 1, Delegation: refOf(c.to),
+	})
 	return err
 }
 
@@ -94,15 +94,17 @@ func (c *crossing) halfPromote(t *testing.T) *writer {
 	return w
 }
 
-// centralsNext is central's next run, after both delegations.
-func (c *crossing) centralsNext(t *testing.T) *volumeruntimev1alpha1.AuthorizeHostRequest {
+// next is what a third cell publishes, after both delegations.
+func (c *crossing) next(t *testing.T) *volumeruntimev1alpha1.AuthorizeHostRequest {
 	t.Helper()
-	pub := publishReq(newAttachmentID(), c.vol, 2001, active)
-	t.Cleanup(func() { _ = unpublish(c.rt, pub.GetAttachmentId(), c.vol) })
+	d := newDelegation("cell-" + randHex(4))
+	d.BaseEpoch, d.UpToEpoch = 2001, 3000
+	delegateAs(t, c.rt, c.vol, d)
+	pub := cellPublish(c.vol, d, 2002)
 	if _, err := c.rt.Publish(t.Context(), pub); err != nil {
-		t.Fatalf("central's Publish: %v", err)
+		t.Fatalf("the next cell's Publish: %v", err)
 	}
-	return bindReq(pub)
+	return cellBind(pub, testHostAddr)
 }
 
 // TestAMoveBetweenCells: the target of the other cell gets write access as soon as the
@@ -135,7 +137,7 @@ func TestAMoveBetweenCells(t *testing.T) {
 // TestAHalfPromotedTargetOfAnotherCell: a Promote that died after it gave the caps
 // leaves a target that may write, under a delegation that is still only prepared.
 // Nobody writes beside it: neither the first cell, whose delegation is active, nor
-// central once it took both back.
+// a third one once central took both back.
 func TestAHalfPromotedTargetOfAnotherCell(t *testing.T) {
 	t.Run("the first cell goes on once the target's host let go", func(t *testing.T) {
 		c := newCrossing(t)
@@ -222,7 +224,7 @@ func TestAHalfPromotedTargetOfAnotherCell(t *testing.T) {
 			if _, err := c.rt.Unpublish(t.Context(), baseRelease(c.vol, c.from)); err != nil {
 				t.Fatalf("the release of the first base grant: %v", err)
 			}
-			authorize(t, c.rt, c.centralsNext(t))
+			authorize(t, c.rt, c.next(t))
 			if err := c.promote(t, c.rt); err == nil {
 				t.Fatal("the late Promote passed")
 			}

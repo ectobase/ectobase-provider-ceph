@@ -28,9 +28,17 @@ const (
 	target = corev1alpha1.GrantMode_GRANT_MODE_MIGRATION_TARGET
 )
 
-// newReadyVolume creates an unsourced 16 MiB volume, deleted when the test
-// ends.
+// newReadyVolume is newFreeVolume, delegated to the cell.
 func newReadyVolume(t testing.TB, rt *Runtime) string {
+	t.Helper()
+	id := newFreeVolume(t, rt)
+	giveCell(t, rt, id)
+	return id
+}
+
+// newFreeVolume creates an unsourced 16 MiB volume, deleted when the test
+// ends.
+func newFreeVolume(t testing.TB, rt *Runtime) string {
 	t.Helper()
 	id := newVolumeID(t)
 	if _, err := rt.CreateVolume(context.Background(), createReq(id, 16<<20, nil)); err != nil {
@@ -38,12 +46,6 @@ func newReadyVolume(t testing.TB, rt *Runtime) string {
 	}
 	deleteLater(t, rt, id)
 	return id
-}
-
-func newAttachmentID() string { return "att-" + randHex(6) }
-
-func publishReq(att, id string, epoch int64, mode corev1alpha1.GrantMode) *volumeruntimev1alpha1.PublishRequest {
-	return &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: id, Epoch: epoch, Mode: mode}
 }
 
 // testHostAddr is where the test's clients connect from, and testHost the
@@ -59,13 +61,9 @@ func testHost() *corev1alpha1.HostIncarnation {
 func bindReq(req *volumeruntimev1alpha1.PublishRequest) *volumeruntimev1alpha1.AuthorizeHostRequest {
 	return &volumeruntimev1alpha1.AuthorizeHostRequest{
 		AttachmentId: req.GetAttachmentId(), VolumeId: req.GetVolumeId(), Epoch: req.GetEpoch(), Mode: req.GetMode(), ReadOnly: req.GetReadOnly(),
-		Host: testHost(), Addresses: []string{testHostAddr}, CellUid: "cell-1", InstanceUid: "instance-1", MachineEpoch: 7, BindingRevision: 1,
+		Host: testHost(), Addresses: []string{testHostAddr}, CellUid: req.GetDelegation().GetCellUid(), InstanceUid: "instance-1", MachineEpoch: 7, BindingRevision: 1,
+		Delegation: req.GetDelegation(),
 	}
-}
-
-// promoteReq promotes attachment att on the binding of bindReq.
-func promoteReq(att, id string, epoch int64) *volumeruntimev1alpha1.PromoteRequest {
-	return &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: id, Epoch: epoch, Host: testHost(), BindingRevision: 1}
 }
 
 // publishBound publishes req, authorizes testHost for it, and returns the
@@ -116,8 +114,9 @@ func openImage(t testing.TB, conn *rados.Conn, id string) (*rbd.Image, error) {
 func TestPublish(t *testing.T) {
 	c := cephtest.Shared(t)
 	rt := newRuntime(t)
-	id, att := newReadyVolume(t, rt), newAttachmentID()
-	req := publishReq(att, id, 1, active)
+	id := newReadyVolume(t, rt)
+	req := publishReq(id, 11, active)
+	att := req.GetAttachmentId()
 	resp, err := publish(t, rt, req)
 	if err != nil {
 		t.Fatal(err)
@@ -164,19 +163,22 @@ func TestPublish(t *testing.T) {
 
 func TestPublishRefusals(t *testing.T) {
 	rt := newRuntime(t)
-	_, err := rt.Publish(t.Context(), publishReq(newAttachmentID(), newVolumeID(t), 1, active))
+	_, err := rt.Publish(t.Context(), publishReq(newVolumeID(t), 11, active))
 	expectCode(t, err, codes.NotFound, "Publish of an unknown volume")
 	id := newReadyVolume(t, rt)
-	_, err = rt.Publish(t.Context(), publishReq(newAttachmentID(), id, 1, corev1alpha1.GrantMode_GRANT_MODE_UNSPECIFIED))
+	_, err = rt.Publish(t.Context(), publishReq(id, 11, corev1alpha1.GrantMode_GRANT_MODE_UNSPECIFIED))
 	expectCode(t, err, codes.InvalidArgument, "Publish without a grant mode")
-	_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: newAttachmentID()})
+	_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: attachmentOf(id, 11)})
 	expectCode(t, err, codes.InvalidArgument, "Unpublish without a volume_id")
-	if err := unpublish(rt, newAttachmentID(), newVolumeID(t)); err != nil {
-		t.Fatalf("Unpublish on an unknown volume: %v", err)
+	unknown := newVolumeID(t)
+	expectCode(t, unpublish(rt, attachmentOf(unknown, 11), unknown), codes.NotFound, "a cell's Unpublish on an unknown volume")
+	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: "base-" + unknown, VolumeId: unknown}); err != nil {
+		t.Fatalf("central's Unpublish on an unknown volume: %v", err)
 	}
 }
 
-func TestPublishBeforeReady(t *testing.T) {
+// TestDelegateBeforeReady: a volume has a cell, and so a Publish, only once it is READY.
+func TestDelegateBeforeReady(t *testing.T) {
 	f, err := registry.PushDisk(t.Context(), "disks/publish", ocidisktest.Pattern(1<<20, 31), "raw", "")
 	if err != nil {
 		t.Fatal(err)
@@ -190,50 +192,57 @@ func TestPublishBeforeReady(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitHeld(t)
-	_, err = rt.Publish(t.Context(), publishReq(newAttachmentID(), id, 1, active))
-	expectCode(t, err, codes.FailedPrecondition, "Publish of a PROVISIONING volume")
+	_, err = rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: id, Delegation: delegationOf(id)})
+	expectCode(t, err, codes.FailedPrecondition, "Delegate of a PROVISIONING volume")
+	_, err = rt.Publish(t.Context(), publishReq(id, 11, active))
+	expectReason(t, err, eristatus.ReasonNotDelegated, "Publish of a PROVISIONING volume")
 	registry.ReleaseBlobs()
 	settle(t, rt, req)
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), id, 1, active)); err != nil {
+	giveCell(t, rt, id)
+	if _, err := publish(t, rt, publishReq(id, 11, active)); err != nil {
 		t.Fatalf("Publish once READY: %v", err)
 	}
 }
 
 func TestPromote(t *testing.T) {
 	rt := newRuntime(t)
-	id, a, b := newReadyVolume(t, rt), newAttachmentID(), newAttachmentID()
-	if _, err := publish(t, rt, publishReq(a, id, 1, active)); err != nil {
+	id := newReadyVolume(t, rt)
+	if _, err := publish(t, rt, publishReq(id, 11, active)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publish(t, rt, publishReq(b, id, 2, target)); err != nil {
+	if _, err := publish(t, rt, publishReq(id, 12, target)); err != nil {
 		t.Fatalf("Publish of a migration target: %v", err)
 	}
-	promote := func(att string, epoch int64) error {
-		_, err := rt.Promote(t.Context(), promoteReq(att, id, epoch))
+	promote := func(req *volumeruntimev1alpha1.PromoteRequest) error {
+		_, err := rt.Promote(t.Context(), req)
 		return err
 	}
-	expectReason(t, promote(b, 2), eristatus.ReasonReleaseRequired, "Promote beside the source")
-	if err := unpublish(rt, a, id); err != nil {
+	expectReason(t, promote(promoteReq(id, 12)), eristatus.ReasonReleaseRequired, "Promote beside the source")
+	if err := unpublish(rt, attachmentOf(id, 11), id); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if err := promote(b, 2); err != nil {
+		if err := promote(promoteReq(id, 12)); err != nil {
 			t.Fatalf("Promote (idempotent): %v", err)
 		}
 	}
-	_, err := rt.Publish(t.Context(), publishReq(a, id, 1, active))
+	_, err := rt.Publish(t.Context(), publishReq(id, 11, active))
 	expectReason(t, err, eristatus.ReasonStaleEpoch, "the released source's re-Publish")
-	expectReason(t, promote(b, 3), eristatus.ReasonConflict, "Promote at another epoch than published")
-	expectCode(t, promote(newAttachmentID(), 2), codes.NotFound, "Promote of an unknown attachment")
+	other := promoteReq(id, 12)
+	other.Epoch = 13
+	expectCode(t, promote(other), codes.InvalidArgument, "Promote at another epoch than published")
+	expectCode(t, promote(promoteReq(id, 13)), codes.NotFound, "Promote of an unknown attachment")
 }
 
 func TestPublishOnAnotherVolumeIsConflict(t *testing.T) {
 	rt := newRuntime(t)
-	one, two, att := newReadyVolume(t, rt), newReadyVolume(t, rt), newAttachmentID()
-	if _, err := publish(t, rt, publishReq(att, one, 1, active)); err != nil {
+	one, two, d := twoOfOneBase(t, rt)
+	pub := cellPublish(one, d, 11)
+	att := pub.GetAttachmentId()
+	if _, err := publish(t, rt, pub); err != nil {
 		t.Fatal(err)
 	}
-	_, err := publish(t, rt, publishReq(att, two, 1, active))
+	_, err := publish(t, rt, cellPublish(two, d, 11))
 	expectReason(t, err, eristatus.ReasonConflict, "authorizing one attachment on two volumes")
 	// Neither the refusal nor the Unpublish of volume two touches volume
 	// one's user; volume two goes on with another attachment.
@@ -243,7 +252,7 @@ func TestPublishOnAnotherVolumeIsConflict(t *testing.T) {
 	if !cephtest.Shared(t).UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("volume two's refusal or Unpublish deleted volume one's user")
 	}
-	if _, err := publish(t, rt, publishReq(newAttachmentID(), two, 2, active)); err != nil {
+	if _, err := publish(t, rt, cellPublish(two, d, 12)); err != nil {
 		t.Fatalf("another attachment on volume two: %v", err)
 	}
 }
@@ -255,11 +264,15 @@ func TestDeleteVolumeRemovesLeftoverUsers(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
-	att := newAttachmentID()
-	if _, err := publishBound(rt, publishReq(att, id, 1, active)); err != nil {
+	giveCell(t, rt, id)
+	att := attachmentOf(id, 11)
+	if _, err := publishBound(rt, publishReq(id, 11, active)); err != nil {
 		t.Fatal(err)
 	}
 	if err := unpublish(rt, att, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := takeBack(rt, id); err != nil {
 		t.Fatal(err)
 	}
 	// A user that outlived its Unpublish, e.g. a failed auth rm.
@@ -278,14 +291,16 @@ func TestDeleteVolumeRemovesLeftoverUsers(t *testing.T) {
 func TestReleasedAttachmentKeepsAnotherVolumesUser(t *testing.T) {
 	c := cephtest.Shared(t)
 	rt := newRuntime(t)
-	one, two, att := newReadyVolume(t, rt), newReadyVolume(t, rt), newAttachmentID()
-	if _, err := publish(t, rt, publishReq(att, one, 1, active)); err != nil {
+	one, two, d := twoOfOneBase(t, rt)
+	pub := cellPublish(one, d, 11)
+	att := pub.GetAttachmentId()
+	if _, err := publish(t, rt, pub); err != nil {
 		t.Fatal(err)
 	}
 	if err := unpublish(rt, att, one); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := publish(t, rt, publishReq(att, two, 1, active)); err != nil {
+	if _, err := publish(t, rt, cellPublish(two, d, 11)); err != nil {
 		t.Fatalf("Publish on volume two after its release on volume one: %v", err)
 	}
 	if err := unpublish(rt, att, one); err != nil {
@@ -293,6 +308,9 @@ func TestReleasedAttachmentKeepsAnotherVolumesUser(t *testing.T) {
 	}
 	if !c.UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("a repeated Unpublish on volume one deleted the user of volume two's attachment")
+	}
+	if _, err := rt.Unpublish(t.Context(), baseRelease(one, d)); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: one}); err != nil {
 		t.Fatal(err)
@@ -312,11 +330,12 @@ func TestAFailedAuthorizeLeaksNoUser(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
-	att := newAttachmentID()
+	giveCell(t, rt, id)
+	att := attachmentOf(id, 11)
 	t.Cleanup(func() { _ = c.RemoveUser(rbdconn.User(att, 1)) })
 	reset := faults.Set("rbdruntime.authorize.created", func() error { return errors.New("crash") })
 	defer reset()
-	if _, err := publishBound(rt, publishReq(att, id, 1, active)); err == nil {
+	if _, err := publishBound(rt, publishReq(id, 11, active)); err == nil {
 		t.Fatal("the AuthorizeHost succeeded despite its failure")
 	}
 	if !c.UserExists(t, rbdconn.User(att, 1)) {
@@ -330,6 +349,9 @@ func TestAFailedAuthorizeLeaksNoUser(t *testing.T) {
 	}
 	if c.UserExists(t, rbdconn.User(att, 1)) {
 		t.Fatal("the failed AuthorizeHost's user outlived its Unpublish")
+	}
+	if err := takeBack(rt, id); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
 		t.Fatal(err)

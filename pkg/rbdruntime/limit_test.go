@@ -30,7 +30,7 @@ func TestFenceObligationLimit(t *testing.T) {
 	running, runningD := newDelegated(t, rt, cell)
 	held := cellHolder(t, rt, running, runningD, 11, testHostAddr)
 	img := lockerWriter(t, authorize(t, rt, held), running)
-	fresh := newReadyVolume(t, rt)
+	fresh := newFreeVolume(t, rt)
 
 	cellFence := func(id string, d *corev1alpha1.Delegation, upTo int64) error {
 		_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: upTo, Reason: "HostLost", Delegation: refOf(d)})
@@ -133,20 +133,14 @@ func TestFenceObligationLimit(t *testing.T) {
 	}
 }
 
-// TestObligationsCountForTheHoldersCell: also one that central's Fence of an
-// undelegated Machine leaves, until its block is in effect.
+// TestObligationsCountForTheHoldersCell: also one that central's Fence of the whole
+// assignment leaves, until its block is in effect.
 func TestObligationsCountForTheHoldersCell(t *testing.T) {
 	rt := newRuntime(t)
-	id, cell := newReadyVolume(t, rt), "cell-"+randHex(4)
-	releaseLater(t, rt, id)
-	pub := publishReq(newAttachmentID(), id, 1, active)
-	t.Cleanup(func() { _ = unpublish(rt, pub.GetAttachmentId(), id) })
-	if _, err := rt.Publish(t.Context(), pub); err != nil {
-		t.Fatal(err)
-	}
-	bound := bindReq(pub)
-	bound.CellUid = cell
-	lockerWriter(t, authorize(t, rt, bound), id)
+	cell := "cell-" + randHex(4)
+	id, d := newDelegated(t, rt, cell)
+	lockerWriter(t, authorize(t, rt, cellHolder(t, rt, id, d, 11, testHostAddr)), id)
+	whole := wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "CellLost"}, d)
 	counts := func(when string, want int) (blocks int) {
 		t.Helper()
 		fi, err := rt.FenceIntegrity(t.Context())
@@ -160,7 +154,7 @@ func TestObligationsCountForTheHoldersCell(t *testing.T) {
 	}
 	before := counts("at first", 0)
 	reset := faults.Set("rbdruntime.entries.recorded", func() error { return errors.New("the monitors do not answer") })
-	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"})
+	_, err := rt.Fence(t.Context(), whole)
 	reset()
 	if err == nil {
 		t.Fatal("the Fence passed its fault")
@@ -168,7 +162,7 @@ func TestObligationsCountForTheHoldersCell(t *testing.T) {
 	if n := counts("with its entry on record only", 1); n != before {
 		t.Fatalf("%d entries stand in effect, was %d", n, before)
 	}
-	fence(t, rt, id, "HostLost")
+	fenceOK(t, rt, whole, "of the whole assignment")
 	if n := counts("with its entry in effect", 0); n != before+1 {
 		t.Fatalf("%d entries stand in effect, want one more than %d", n, before)
 	}

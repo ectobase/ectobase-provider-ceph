@@ -117,8 +117,9 @@ type boundFixture struct {
 
 func newBoundFixture(t *testing.T, rt *Runtime) *boundFixture {
 	t.Helper()
-	f := &boundFixture{rt: rt, vol: newReadyVolume(t, rt), att: newAttachmentID()}
-	pub := publishReq(f.att, f.vol, 1, active)
+	f := &boundFixture{rt: rt, vol: newReadyVolume(t, rt)}
+	f.att = attachmentOf(f.vol, 11)
+	pub := publishReq(f.vol, 11, active)
 	t.Cleanup(func() { _ = unpublish(rt, f.att, f.vol) })
 	if _, err := rt.Publish(t.Context(), pub); err != nil {
 		t.Fatal(err)
@@ -209,7 +210,7 @@ func TestNoCredentialBeforeAuthorizeHost(t *testing.T) {
 	cfg.Log = slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	rt := newRuntimeWith(t, cfg)
 	f := newBoundFixture(t, rt)
-	resp, err := rt.Publish(t.Context(), publishReq(f.att, f.vol, 1, active))
+	resp, err := rt.Publish(t.Context(), publishReq(f.vol, 11, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +348,7 @@ func TestNewerBindingEndsTheEarlier(t *testing.T) {
 		t.Fatal("the refused requests changed the credential")
 	}
 	// Nor for another attachment of the volume.
-	other := publishReq(newAttachmentID(), f.vol, 2, target)
+	other := publishReq(f.vol, 12, target)
 	t.Cleanup(func() { _ = unpublish(rt, other.GetAttachmentId(), f.vol) })
 	if _, err := rt.Publish(t.Context(), other); err != nil {
 		t.Fatal(err)
@@ -684,7 +685,7 @@ func TestAReleaseNamesAClientSeenOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1, Statements: signed})
+		_, err = rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed))
 		return err
 	}
 	expectReason(t, unpublish(), eristatus.ReasonReleaseRequired, "Unpublish with a statement that names no client")
@@ -746,9 +747,11 @@ func TestPromoteNamesTheBinding(t *testing.T) {
 		{"another host", eristatus.ReasonHostNotAuthorized, func(r *volumeruntimev1alpha1.PromoteRequest) { r.Host.Name = "host-b" }},
 		{"another incarnation", eristatus.ReasonHostNotAuthorized, func(r *volumeruntimev1alpha1.PromoteRequest) { r.Host.Uid = "host-a-uid-2" }},
 		{"a later revision", eristatus.ReasonHostNotAuthorized, func(r *volumeruntimev1alpha1.PromoteRequest) { r.BindingRevision = 2 }},
-		{"another epoch, and another host", eristatus.ReasonConflict, func(r *volumeruntimev1alpha1.PromoteRequest) { r.Epoch, r.Host.Name = 3, "host-b" }},
+		{"the source's epoch, and another host", eristatus.ReasonStaleEpoch, func(r *volumeruntimev1alpha1.PromoteRequest) {
+			r.AttachmentId, r.Epoch, r.Host.Name = f.src, 11, "host-b"
+		}},
 	} {
-		req := promoteReq(f.tgt, f.vol, 2)
+		req := promoteReq(f.vol, 12)
 		c.change(req)
 		_, err := f.rt.Promote(t.Context(), req)
 		expectReason(t, err, c.reason, "Promote on "+c.what)
@@ -774,13 +777,15 @@ func TestRebindOfATargetAfterAnUnfinishedPromote(t *testing.T) {
 	if err == nil {
 		t.Fatal("Promote passed its fault")
 	}
-	next := letGoFor(t, f.rt, rebound(bindReq(publishReq(f.tgt, f.vol, 2, target))))
+	next := letGoFor(t, f.rt, rebound(bindReq(publishReq(f.vol, 12, target))))
 	f.tgtKey = authorize(t, f.rt, next)
 	if caps := osdCapsOf(t, rbdconn.User(f.tgt, 2)); strings.Contains(caps, "rwx") || !strings.Contains(caps, "allow r class-read") {
 		t.Fatalf("the rebound target's caps: %s, want read-only", caps)
 	}
 	expectReason(t, f.promote(t, f.rt), eristatus.ReasonStaleBindingRevision, "Promote on the earlier binding")
-	if _, err := f.rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: f.tgt, VolumeId: f.vol, Epoch: 2, Host: next.GetHost(), BindingRevision: 2}); err != nil {
+	newer := promoteReq(f.vol, 12)
+	newer.Host, newer.BindingRevision = next.GetHost(), 2
+	if _, err := f.rt.Promote(t.Context(), newer); err != nil {
 		t.Fatalf("Promote on the newer binding: %v", err)
 	}
 	lockerWriter(t, f.tgtKey, f.vol)
@@ -860,7 +865,10 @@ func TestAssessHostsOfAnUnreachableCluster(t *testing.T) {
 	if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 		t.Fatal(err)
 	}
-	pub := publishReq(newAttachmentID(), id, 1, active)
+	if _, err := rt.Delegate(t.Context(), &volumeruntimev1alpha1.DelegateRequest{VolumeId: id, Delegation: delegationOf(id)}); err != nil {
+		t.Fatal(err)
+	}
+	pub := publishReq(id, 11, active)
 	if _, err := publishBound(rt, pub); err != nil {
 		t.Fatal(err)
 	}

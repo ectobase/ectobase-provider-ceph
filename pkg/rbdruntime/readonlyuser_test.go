@@ -23,7 +23,7 @@ func TestAReaderChangesNothing(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rt := newRuntime(t)
 			vol := newReadyVolume(t, rt)
-			pub, err := publish(t, rt, publishReq(newAttachmentID(), vol, 1, active))
+			pub, err := publish(t, rt, publishReq(vol, 11, active))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -35,7 +35,7 @@ func TestAReaderChangesNothing(t *testing.T) {
 			if err := tryWrite(src, 1); err != nil {
 				t.Fatal(err)
 			}
-			req := publishReq(newAttachmentID(), vol, 2, target)
+			req := publishReq(vol, 12, target)
 			req.ReadOnly = readOnly
 			if pub, err = publish(t, rt, req); err != nil {
 				t.Fatal(err)

@@ -68,8 +68,8 @@ func attachmentsOf(t testing.TB, rt *Runtime, id string) []string {
 // nextEpoch publishes and authorizes a new attachment at epoch.
 func nextEpoch(t testing.TB, rt *Runtime, id string, epoch int64) (att string) {
 	t.Helper()
-	att = newAttachmentID()
-	if _, err := publishBound(rt, publishReq(att, id, epoch, active)); err != nil {
+	att = attachmentOf(id, epoch)
+	if _, err := publishBound(rt, publishReq(id, epoch, active)); err != nil {
 		t.Fatalf("epoch %d: %v", epoch, err)
 	}
 	return att
@@ -77,7 +77,7 @@ func nextEpoch(t testing.TB, rt *Runtime, id string, epoch int64) (att string) {
 
 func fenceUpTo(t testing.TB, rt *Runtime, id string, epoch int64) {
 	t.Helper()
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: epoch, Reason: "HostLost"}); err != nil {
+	if _, err := rt.Fence(t.Context(), fenceReq(id, epoch, "HostLost")); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -96,12 +96,12 @@ func TestARecordStaysSmall(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	for epoch := int64(1); epoch <= 21; epoch += 3 {
+	for epoch := int64(11); epoch <= 31; epoch += 3 {
 		unpublishOK(t, rt, nextEpoch(t, rt, id, epoch), id)
 
 		lost := nextEpoch(t, rt, id, epoch+1)
-		back := newAttachmentID()
-		if _, err := publishBound(rt, publishReq(back, id, epoch+2, target)); err != nil {
+		back := attachmentOf(id, epoch+2)
+		if _, err := publishBound(rt, publishReq(id, epoch+2, target)); err != nil {
 			t.Fatal(err)
 		}
 		unpublishOK(t, rt, back, id)
@@ -109,7 +109,7 @@ func TestARecordStaysSmall(t *testing.T) {
 		unpublishOK(t, rt, lost, id)
 		releaseWhere(t, rt.cfg, func(o FenceObligation) bool { return o.Volume == id })
 	}
-	last := nextEpoch(t, rt, id, 100)
+	last := nextEpoch(t, rt, id, 110)
 	rec, _ := recordOf(t, rt, id)
 	// Before it, the last two writers.
 	if len(rec.Attachments) != 3 || rec.Attachments[last] == nil {
@@ -126,11 +126,11 @@ func TestWhatKeepsAnEndedAttachment(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	blocked := nextEpoch(t, rt, id, 1)
-	fenceUpTo(t, rt, id, 1)
+	blocked := nextEpoch(t, rt, id, 11)
+	fenceUpTo(t, rt, id, 11)
 	unpublishOK(t, rt, blocked, id)
-	kept := nextEpoch(t, rt, id, 2)
-	fenceUpTo(t, rt, id, 2)
+	kept := nextEpoch(t, rt, id, 12)
+	fenceUpTo(t, rt, id, 12)
 	unpublishOK(t, rt, kept, id)
 	of, _ := recordOf(t, rt, id)
 	free := netip.MustParseAddr("127.64.0.1")
@@ -233,58 +233,24 @@ func TestLateCallsOfADroppedAttachment(t *testing.T) {
 			t.Error("the attachment is on record again")
 		}
 	}
-	calls := func(id string, pub *volumeruntimev1alpha1.PublishRequest, bound *volumeruntimev1alpha1.AuthorizeHostRequest, said []*corev1alpha1.SignedStatement, ref *corev1alpha1.DelegationRef, reason string, authorizeReason string, authorizeCode codes.Code) []late {
-		att, epoch := pub.GetAttachmentId(), pub.GetEpoch()
-		promote := promoteReq(att, id, epoch)
-		promote.Delegation = ref
+	calls := func(pub *volumeruntimev1alpha1.PublishRequest, bound *volumeruntimev1alpha1.AuthorizeHostRequest, said []*corev1alpha1.SignedStatement, reason string) []late {
+		id, att, epoch, ref := pub.GetVolumeId(), pub.GetAttachmentId(), pub.GetEpoch(), pub.GetDelegation()
+		promote := &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: id, Epoch: epoch, Host: testHost(), BindingRevision: 1, Delegation: ref}
 		out := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: id, Epoch: epoch, Delegation: ref}
 		word := proto.CloneOf(out)
 		word.Statements = said
 		gone := &volumeruntimev1alpha1.UnpublishResponse{Fenced: reason == fenced}
 		return []late{
 			{"Publish", func() (proto.Message, error) { return rt.Publish(t.Context(), pub) }, reason, codes.FailedPrecondition, nil},
-			{"AuthorizeHost", func() (proto.Message, error) { return rt.AuthorizeHost(t.Context(), bound) }, authorizeReason, authorizeCode, nil},
-			{"AuthorizeHost of a newer binding", func() (proto.Message, error) { return rt.AuthorizeHost(t.Context(), rebound(bound)) }, authorizeReason, authorizeCode, nil},
+			{"AuthorizeHost", func() (proto.Message, error) { return rt.AuthorizeHost(t.Context(), bound) }, reason, codes.FailedPrecondition, nil},
+			{"AuthorizeHost of a newer binding", func() (proto.Message, error) { return rt.AuthorizeHost(t.Context(), rebound(bound)) }, reason, codes.FailedPrecondition, nil},
 			{"Promote", func() (proto.Message, error) { return rt.Promote(t.Context(), promote) }, reason, codes.FailedPrecondition, nil},
 			{"Unpublish", func() (proto.Message, error) { return rt.Unpublish(t.Context(), out) }, "", codes.OK, gone},
 			{"Unpublish with the host's word", func() (proto.Message, error) { return rt.Unpublish(t.Context(), word) }, "", codes.OK, gone},
 		}
 	}
 	for _, end := range []string{"released", "fenced"} {
-		t.Run("central's, "+end, func(t *testing.T) {
-			id := newReadyVolume(t, rt)
-			releaseLater(t, rt, id)
-			pub := publishReq(newAttachmentID(), id, 1, active)
-			bound := bindReq(pub)
-			if _, err := rt.Publish(t.Context(), pub); err != nil {
-				t.Fatal(err)
-			}
-			authorize(t, rt, bound)
-			said, err := letsGo(rt, pub.GetAttachmentId(), id)
-			if err != nil {
-				t.Fatal(err)
-			}
-			reason, up := stale, int64(0)
-			if end == "fenced" {
-				reason, up = fenced, 1
-				fence(t, rt, id, "HostLost")
-				releaseWhere(t, rt.cfg, func(o FenceObligation) bool { return o.Volume == id })
-			}
-			unpublishOK(t, rt, pub.GetAttachmentId(), id)
-			for epoch := int64(2); epoch <= 5; epoch++ {
-				unpublishOK(t, rt, nextEpoch(t, rt, id, epoch), id)
-			}
-			// Publish raises the active epoch above every one before.
-			run(t, id, pub.GetAttachmentId(), calls(id, pub, bound, said, nil, reason, "", codes.NotFound))
-			// A Fence up to an old epoch changes nothing for a holder.
-			if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1, Reason: "HostLost"}); err != nil {
-				t.Errorf("a late Fence: %v", err)
-			}
-			if rec, _ := recordOf(t, rt, id); rec.Attachments[pub.GetAttachmentId()] != nil || rec.Tracker.FencedUpTo != 1 {
-				t.Errorf("after a late Fence: %v, fenced up to %d (before %d)", slices.Sorted(maps.Keys(rec.Attachments)), rec.Tracker.FencedUpTo, up)
-			}
-		})
-		t.Run("a cell's, "+end, func(t *testing.T) {
+		t.Run(end, func(t *testing.T) {
 			id, d := newDelegated(t, rt, "cell-"+randHex(4))
 			bound := cellHolder(t, rt, id, d, 11, testHostAddr)
 			pub := cellPublish(id, d, 11)
@@ -315,7 +281,12 @@ func TestLateCallsOfADroppedAttachment(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			run(t, id, att, calls(id, pub, bound, said, refOf(d), reason, reason, codes.FailedPrecondition))
+			run(t, id, att, calls(pub, bound, said, reason))
+			// A Fence up to an old epoch changes nothing for a holder.
+			fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "HostLost", Delegation: refOf(d)}, "of the cell, late")
+			if rec, _ := recordOf(t, rt, id); rec.Attachments[att] != nil || rec.Tracker.FencedUpTo != 11 || rec.Tracker.Active != 15 {
+				t.Errorf("after a late Fence: %v, fenced up to %d, active %d", slices.Sorted(maps.Keys(rec.Attachments)), rec.Tracker.FencedUpTo, rec.Tracker.Active)
+			}
 			// Central's calls of the delegated volume.
 			run(t, id, att, []late{{"central's Unpublish", func() (proto.Message, error) {
 				return rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: id, Epoch: 11})
@@ -325,21 +296,32 @@ func TestLateCallsOfADroppedAttachment(t *testing.T) {
 			if _, err := rt.Unpublish(t.Context(), baseRelease(id, d)); err != nil {
 				t.Fatal(err)
 			}
-			unpublishOK(t, rt, nextEpoch(t, rt, id, d.GetUpToEpoch()+1), id)
 			run(t, id, att, []late{
 				{"the cell's Unpublish after the delegation", func() (proto.Message, error) { return rt.Unpublish(t.Context(), cellUnpublish(id, d, bound)) }, "", codes.OK, &volumeruntimev1alpha1.UnpublishResponse{Fenced: true}},
 				{"the cell's Publish after the delegation", func() (proto.Message, error) { return rt.Publish(t.Context(), pub) }, eristatus.ReasonDelegationEnded, codes.FailedPrecondition, nil},
+			})
+
+			// Another cell has the volume by then.
+			next := newDelegation("cell-" + randHex(4))
+			next.BaseEpoch, next.UpToEpoch = d.GetUpToEpoch()+1, 2000
+			delegateAs(t, rt, id, next)
+			unpublishOK(t, rt, cellHolder(t, rt, id, next, 1002, testHostAddr).GetAttachmentId(), id)
+			run(t, id, att, []late{
+				{"the cell's Unpublish beside another's delegation", func() (proto.Message, error) { return rt.Unpublish(t.Context(), cellUnpublish(id, d, bound)) }, eristatus.ReasonDelegatedToAnother, codes.FailedPrecondition, nil},
+				{"the cell's Publish beside another's delegation", func() (proto.Message, error) { return rt.Publish(t.Context(), pub) }, eristatus.ReasonDelegatedToAnother, codes.FailedPrecondition, nil},
 			})
 		})
 	}
 }
 
 // fabricate puts n ended attachments on volume id's record, at the epochs from 1 on,
-// and raises the epoch above them. mod may change each.
+// and raises the epoch above them. The cell's range starts there. mod may change each.
 func fabricate(t testing.TB, rt *Runtime, id string, n int, mod func(*attachment)) (size int) {
 	t.Helper()
 	changeRecord(t, rt, id, func(rec *record) {
-		rec.Tracker = &subject.SubjectState{Version: 1, Active: int64(n), FencedUpTo: int64(n)}
+		d := *rec.Tracker.Delegation
+		d.BaseEpoch, d.UpToEpoch = int64(n), int64(n)+1000
+		rec.Tracker = &subject.SubjectState{Version: 2, Active: int64(n), FencedUpTo: int64(n), Delegation: &d}
 		rec.Attachments = map[string]*attachment{}
 		for e := range int64(n) {
 			att := fmt.Sprintf("0b1c2d3e-0000-4000-8000-%012d", e)
@@ -389,11 +371,11 @@ func TestAFullRecordShrinks(t *testing.T) {
 				}
 			}
 			if first == "Unpublish" {
-				if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: newAttachmentID(), VolumeId: id, Epoch: 1}); err != nil {
+				if _, err := rt.Unpublish(t.Context(), unpublishReq(id, 14001, nil)); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				nextEpochReleased(t, rt, id, 20000)
+				nextEpochReleased(t, rt, id, 14001)
 			}
 			if now := len(rawRecord(t, rt, id)); now > 4096 {
 				t.Fatalf("the record had %d bytes, and has %d", size, now)
@@ -403,9 +385,10 @@ func TestAFullRecordShrinks(t *testing.T) {
 	t.Run("in steps", func(t *testing.T) {
 		limit("90")
 		id := newReadyVolume(t, rt)
-		fabricate(t, rt, id, 2*compactQuestions+50, func(a *attachment) { a.UserKept = true })
+		const n = 2*compactQuestions + 50
+		fabricate(t, rt, id, n, func(a *attachment) { a.UserKept = true })
 		for i, want := range []int{compactQuestions + 50, 50, 0} {
-			if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: newAttachmentID(), VolumeId: id, Epoch: 1}); err != nil {
+			if _, err := rt.Unpublish(t.Context(), unpublishReq(id, int64(n+1+i), nil)); err != nil {
 				t.Fatal(err)
 			}
 			if got := len(attachmentsOf(t, rt, id)); got != want {
@@ -432,8 +415,8 @@ func TestAnAddressIsDrawnAgain(t *testing.T) {
 		att, credential string
 	}
 	had := map[netip.Addr]former{}
-	for epoch := int64(1); ; epoch++ {
-		pub := publishReq(newAttachmentID(), id, epoch, active)
+	for epoch := int64(11); ; epoch++ {
+		pub := publishReq(id, epoch, active)
 		if _, err := rt.Publish(t.Context(), pub); err != nil {
 			t.Fatal(err)
 		}
@@ -441,8 +424,8 @@ func TestAnAddressIsDrawnAgain(t *testing.T) {
 		ip := addressOf(t, credential)
 		was, again := had[ip]
 		if !again {
-			if epoch > 4 {
-				t.Fatalf("no address came again in %d epochs", epoch)
+			if epoch > 14 {
+				t.Fatalf("no address came again in %d epochs", epoch-10)
 			}
 			had[ip] = former{pub.GetAttachmentId(), credential}
 			unpublishOK(t, rt, pub.GetAttachmentId(), id)
@@ -482,11 +465,14 @@ func TestADeletionGoesOn(t *testing.T) {
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
 	var atts []string
-	for epoch := int64(1); epoch <= 3; epoch++ {
+	for epoch := int64(11); epoch <= 13; epoch++ {
 		att := nextEpoch(t, rt, id, epoch)
 		fenceUpTo(t, rt, id, epoch)
 		unpublishOK(t, rt, att, id)
 		atts = append(atts, att)
+	}
+	if err := takeBack(rt, id); err != nil {
+		t.Fatal(err)
 	}
 	image := ""
 	if err := rt.store.withLock(t.Context(), id, func(l *locked) (err error) {
@@ -496,7 +482,7 @@ func TestADeletionGoesOn(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A call that died made this one after all: nobody has its key.
-	dropped := newAttachmentID()
+	dropped := attachmentOf(id, 14)
 	mon, osd := rbdconn.Caps(rt.cfg.Pool, id, ImageName, image, rbdconn.Scope{Client: netip.MustParseAddr("127.64.0.9"), Networks: []string{"127.0.0.1/32"}}, false)
 	if _, err := rt.cluster.mon(map[string]any{"prefix": "auth get-or-create", "entity": "client." + rbdconn.User(dropped, 1), "caps": []string{"mon", mon, "osd", osd}, "format": "json"}); err != nil {
 		t.Fatal(err)

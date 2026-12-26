@@ -13,7 +13,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
@@ -27,7 +26,7 @@ import (
 func diesEnding(t *testing.T, rt *Runtime, vol, att string, upTo int64) (key string) {
 	t.Helper()
 	reset := faults.Set("rbdruntime.cut.revoked", func() error { return errors.New("died") })
-	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: upTo, Reason: "HostLost"})
+	_, err := rt.Fence(t.Context(), fenceReq(vol, upTo, "HostLost"))
 	reset()
 	if err == nil {
 		t.Fatal("the Fence did not die")
@@ -61,7 +60,7 @@ func TestAuthorizeHostGivesAnEndedUserNothing(t *testing.T) {
 			f := newBoundFixture(t, rt)
 			releaseLater(t, rt, f.vol)
 			before := authorize(t, rt, f.req)
-			key := diesEnding(t, rt, f.vol, f.att, 1)
+			key := diesEnding(t, rt, f.vol, f.att, 11)
 			c.turn(3) // 7 to 9
 			f.req.Addresses = append(f.req.Addresses, addresses...)
 			after := authorize(t, rt, f.req) // its tickets are sealed with 8 or 9
@@ -103,7 +102,7 @@ func TestARefusedGrantGaveAnEndedUserNothing(t *testing.T) {
 	f := newBoundFixture(t, rt)
 	releaseLater(t, rt, f.vol)
 	authorize(t, rt, f.req)
-	key := diesEnding(t, rt, f.vol, f.att, 1)
+	key := diesEnding(t, rt, f.vol, f.att, 11)
 	c.turn(3)
 	given, over := false, func() {}
 	reset := faults.Set("rbdruntime.grant.given", func() error {
@@ -137,7 +136,7 @@ func TestPromoteGivesAnEndedUserNothing(t *testing.T) {
 	if _, err := f.letGo(t, f.rt); err != nil {
 		t.Fatal(err)
 	}
-	key := diesEnding(t, f.rt, f.vol, f.tgt, 2)
+	key := diesEnding(t, f.rt, f.vol, f.tgt, 12)
 	n := noted(t, f.rt, key)
 	c.turn(3)
 	for range 2 {
@@ -149,7 +148,7 @@ func TestPromoteGivesAnEndedUserNothing(t *testing.T) {
 			t.Fatalf("on record is a Promote that gave nothing: %+v", rec.Attachments[f.tgt])
 		}
 	}
-	if _, err := f.rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 2, Reason: "HostLost"}); err != nil {
+	if _, err := f.rt.Fence(t.Context(), fenceReq(f.vol, 12, "HostLost")); err != nil {
 		t.Fatal(err)
 	}
 	expectReason(t, f.promote(t, f.rt), eristatus.ReasonFenced, "Promote after the Fence")
@@ -173,8 +172,8 @@ func TestAGrantThatLostTheLockIsRefusedItsMark(t *testing.T) {
 	// refused checks what became of the grant: err is its answer.
 	refused := func(t *testing.T, rt *Runtime, vol, att string, err error) {
 		t.Helper()
-		if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "the lock was lost") {
-			t.Errorf("the grant that lost its lock: %v, want that its write is refused", err)
+		if status.Code(err) != codes.Unavailable || !strings.Contains(whyRefused(), "the lock was lost") {
+			t.Errorf("the grant that lost its lock: %v (%s), want that its write is refused", err, whyRefused())
 		}
 		rec, _ := recordOf(t, rt, vol)
 		if a := rec.Attachments[att]; !a.Cut || a.RaisePending || a.UpgradeBegun {
@@ -204,7 +203,7 @@ func TestAGrantThatLostTheLockIsRefusedItsMark(t *testing.T) {
 		}
 		f.rt.beforeGrant = func() error {
 			breakVolumeLock(t, f.rt, f.vol)
-			_, err := second.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 2, Reason: "HostLost"})
+			_, err := second.Fence(t.Context(), fenceReq(f.vol, 12, "HostLost"))
 			return err
 		}
 		err := f.promote(t, f.rt)
@@ -243,7 +242,7 @@ func TestAFenceThatLostTheLockEndsNoUser(t *testing.T) {
 		}
 		return nil
 	})
-	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "HostLost"})
+	_, err := rt.Fence(t.Context(), fenceReq(f.vol, 11, "HostLost"))
 	reset()
 	if status.Code(err) != codes.Unavailable {
 		t.Errorf("the Fence that lost its lock: %v, want Unavailable", err)

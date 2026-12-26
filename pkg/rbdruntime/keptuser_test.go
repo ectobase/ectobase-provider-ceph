@@ -12,7 +12,6 @@ import (
 	"github.com/ceph/go-ceph/rados"
 
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
@@ -98,7 +97,7 @@ func TestAFencedUserIsUseless(t *testing.T) {
 		expectUseless(t, credential, f.vol, "after the Fence")
 	}
 	// The host was not heard yet: it still needs the user.
-	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1}); err != nil {
+	if _, err := rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, nil)); err != nil {
 		t.Fatal(err)
 	}
 	rt.reapAll(t.Context())
@@ -118,7 +117,7 @@ func TestALateRaiseGivesAFencedHostNothing(t *testing.T) {
 		first.granting = func() {
 			first.granting = nil
 			breakVolumeLock(t, first, id)
-			if _, err := second.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: upTo, Reason: "Manual"}); err != nil {
+			if _, err := second.Fence(t.Context(), fenceReq(id, upTo, "Manual")); err != nil {
 				t.Errorf("the Fence that overtakes the call: %v", err)
 			}
 		}
@@ -128,7 +127,7 @@ func TestALateRaiseGivesAFencedHostNothing(t *testing.T) {
 		if _, err := f.letGo(t, f.rt); err != nil {
 			t.Fatal(err)
 		}
-		overtake(t, f.rt, second, f.vol, 2)
+		overtake(t, f.rt, second, f.vol, 12)
 		if err := f.promote(t, f.rt); err == nil {
 			t.Fatal("the Promote that a Fence overtook is OK")
 		}
@@ -139,7 +138,7 @@ func TestALateRaiseGivesAFencedHostNothing(t *testing.T) {
 		first, second := newRuntime(t), newRuntime(t)
 		f := newBoundFixture(t, first)
 		credential := authorize(t, first, f.req)
-		overtake(t, first, second, f.vol, 1)
+		overtake(t, first, second, f.vol, 11)
 		f.req.Addresses = append(f.req.Addresses, "192.0.2.140")
 		if resp, err := first.AuthorizeHost(t.Context(), f.req); err == nil || len(resp.GetCredential()) > 0 {
 			t.Fatalf("the AuthorizeHost that a Fence overtook: %v", err)
@@ -157,7 +156,7 @@ func TestALateRaiseGivesAFencedHostNothing(t *testing.T) {
 		if err := f.promote(t, f.rt); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 2, Reason: "Manual"}); err != nil {
+		if _, err := f.rt.Fence(t.Context(), fenceReq(f.vol, 12, "Manual")); err != nil {
 			t.Fatal(err)
 		}
 		if caps := osdCaps(t, f.tgt); !rbdconn.CapsExcluded(caps) {
@@ -176,7 +175,7 @@ func TestTheUserGoesBeforeItsEntry(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1, Statements: signed})
+			_, err = rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed))
 			return err
 		},
 		"an operator": func(t *testing.T, rt *Runtime, f *boundFixture) error {
@@ -239,7 +238,7 @@ func TestAFencedUserWithoutAClientGoes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1, Statements: signed}); err != nil {
+	if _, err := rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed)); err != nil {
 		t.Fatal(err)
 	}
 	if users := usersOf(t, f.att); len(users) != 0 {

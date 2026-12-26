@@ -44,8 +44,9 @@ type handoverFixture struct {
 func newHandoverFixture(t *testing.T) *handoverFixture {
 	t.Helper()
 	f := &handoverFixture{rt: newRuntime(t)}
-	f.vol, f.src, f.tgt = newReadyVolume(t, f.rt), newAttachmentID(), newAttachmentID()
-	pub, err := publish(t, f.rt, publishReq(f.src, f.vol, 1, active))
+	f.vol = newReadyVolume(t, f.rt)
+	f.src, f.tgt = attachmentOf(f.vol, 11), attachmentOf(f.vol, 12)
+	pub, err := publish(t, f.rt, publishReq(f.vol, 11, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +56,7 @@ func newHandoverFixture(t *testing.T) *handoverFixture {
 	}
 	t.Cleanup(func() { _ = f.srcImg.Close() })
 	f.write(t, f.srcImg, "the source", 1)
-	if pub, err = publish(t, f.rt, publishReq(f.tgt, f.vol, 2, target)); err != nil {
+	if pub, err = publish(t, f.rt, publishReq(f.vol, 12, target)); err != nil {
 		t.Fatal(err)
 	}
 	f.tgtKey = string(pub.GetConnection().GetCredential())
@@ -87,7 +88,7 @@ func tryWrite(img *rbd.Image, n int64) error {
 
 func (f *handoverFixture) promote(t *testing.T, rt *Runtime) error {
 	t.Helper()
-	_, err := rt.Promote(t.Context(), promoteReq(f.tgt, f.vol, 2))
+	_, err := rt.Promote(t.Context(), promoteReq(f.vol, 12))
 	return err
 }
 
@@ -100,7 +101,7 @@ func (f *handoverFixture) letGo(t *testing.T, rt *Runtime) (*volumeruntimev1alph
 		t.Fatal(err)
 	}
 	_ = f.srcImg.Close()
-	return rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, Statements: signed})
+	return rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed))
 }
 
 // targetWrites checks that the target is the writer: its user may write, and its
@@ -223,11 +224,11 @@ func TestAReleasedSourceHandsOver(t *testing.T) {
 		t.Fatalf("the handover left obligations %+v and the blocklist %v, was %v", again, blocklistOf(t), listed)
 	}
 
-	_, err = f.rt.Publish(t.Context(), publishReq(f.src, f.vol, 1, active))
+	_, err = f.rt.Publish(t.Context(), publishReq(f.vol, 11, active))
 	expectReason(t, err, eristatus.ReasonStaleEpoch, "Publish of the old source")
-	_, err = f.rt.AuthorizeHost(t.Context(), bindReq(publishReq(f.src, f.vol, 1, active)))
-	expectCode(t, err, codes.NotFound, "AuthorizeHost of the old source")
-	pub, err := publishBound(f.rt, publishReq(f.tgt, f.vol, 2, active))
+	_, err = f.rt.AuthorizeHost(t.Context(), bindReq(publishReq(f.vol, 11, active)))
+	expectReason(t, err, eristatus.ReasonStaleEpoch, "AuthorizeHost of the old source")
+	pub, err := publishBound(f.rt, publishReq(f.vol, 12, active))
 	if err != nil || string(pub.GetConnection().GetCredential()) != f.tgtKey {
 		t.Fatalf("Publish and AuthorizeHost of the promoted target as ACTIVE: %v; want its credential", err)
 	}
@@ -258,7 +259,7 @@ func TestAFencedSourceHandsOver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, Statements: signed})
+	resp, err := f.rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed))
 	if err != nil || !resp.GetFenced() || resp.GetOutcome() != unsure {
 		t.Fatalf("Unpublish of the fenced source: %v, %v; want it fenced, unsure", resp, err)
 	}
@@ -275,11 +276,11 @@ func TestAFencedSourceHandsOver(t *testing.T) {
 		if signed, err = says(f.rt, f.src, f.vol, outcome, true, clients...); err != nil {
 			t.Fatal(err)
 		}
-		resp, err := f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, Statements: signed})
+		resp, err := f.rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed))
 		if err != nil || resp.GetOutcome() != flushed {
 			t.Fatalf("Unpublish with a later %v: %v, %v; want flushed", outcome, resp, err)
 		}
-		again, err := f.rt.Promote(t.Context(), promoteReq(f.tgt, f.vol, 2))
+		again, err := f.rt.Promote(t.Context(), promoteReq(f.vol, 12))
 		if w := again.GetPreviousWriter(); err != nil || w.GetAttachmentId() != f.src || !w.GetFenced() || w.GetOutcome() != flushed {
 			t.Fatalf("Promote again: %v, %v; want the source, fenced and flushed", w, err)
 		}
@@ -301,7 +302,7 @@ func TestAHandoverAfterACrash(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = f.srcImg.Close()
-			unpub := &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.src, VolumeId: f.vol, Epoch: 1, Statements: signed}
+			unpub := unpublishReq(f.vol, 11, signed)
 			if _, err := f.rt.Unpublish(t.Context(), unpub); err == nil {
 				err = f.promote(t, f.rt)
 				if point != "rbdruntime.release.deleted" && err == nil {
@@ -316,7 +317,7 @@ func TestAHandoverAfterACrash(t *testing.T) {
 			faults.Set(point, func() error { return nil })
 			f.rt = newRuntime(t)
 			// Whatever the crash left: a delayed call brings nobody back.
-			if _, err := publishBound(f.rt, publishReq(f.src, f.vol, 1, active)); err == nil {
+			if _, err := publishBound(f.rt, publishReq(f.vol, 11, active)); err == nil {
 				t.Fatal("the source came back after the crash")
 			}
 			if _, err := f.rt.Unpublish(t.Context(), unpub); err != nil {
@@ -351,7 +352,7 @@ func TestAnAbortedMigrationLeavesTheSource(t *testing.T) {
 	if again := f.lockOwners(t); !slices.Equal(again, owners) {
 		t.Fatalf("the source's lock after the abort: %v, was %v", again, owners)
 	}
-	if again := authorize(t, f.rt, bindReq(publishReq(f.src, f.vol, 1, active))); again != f.srcKey {
+	if again := authorize(t, f.rt, bindReq(publishReq(f.vol, 11, active))); again != f.srcKey {
 		t.Fatal("the abort changed the source's credential")
 	}
 }
@@ -363,7 +364,7 @@ func TestAPromoteThatNobodyEndsTheSourceFor(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	src, tgt := publishReq(newAttachmentID(), id, 1, active), publishReq(newAttachmentID(), id, 2, target)
+	src, tgt := publishReq(id, 11, active), publishReq(id, 12, target)
 	holderAt(t, rt, src, testHostAddr)
 	t.Cleanup(func() { _ = unpublish(rt, tgt.GetAttachmentId(), id) })
 	if _, err := rt.Publish(t.Context(), tgt); err != nil {
@@ -372,7 +373,9 @@ func TestAPromoteThatNobodyEndsTheSourceFor(t *testing.T) {
 	bound := bindReq(tgt)
 	authorize(t, rt, bound)
 	promoteOn := func(host *corev1alpha1.HostIncarnation) error {
-		_, err := rt.Promote(t.Context(), &volumeruntimev1alpha1.PromoteRequest{AttachmentId: tgt.GetAttachmentId(), VolumeId: id, Epoch: 2, Host: host, BindingRevision: 1})
+		req := promoteReq(id, 12)
+		req.Host = host
+		_, err := rt.Promote(t.Context(), req)
 		return err
 	}
 	promote := func() error { return promoteOn(bound.GetHost()) }
@@ -420,15 +423,12 @@ func TestARefusedPromoteLeavesAKnownWriter(t *testing.T) {
 		t.Fatalf("the ticket from between is not good any more (%v): the test shows nothing", err)
 	}
 
-	next := publishReq(newAttachmentID(), f.vol, 3, active)
+	next := publishReq(f.vol, 13, active)
 	t.Cleanup(func() { _ = unpublish(f.rt, next.GetAttachmentId(), f.vol) })
-	if _, err := f.rt.Publish(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
 	refused := func(when string) {
 		t.Helper()
-		_, err := f.rt.AuthorizeHost(t.Context(), bindReq(next))
-		expectReason(t, err, eristatus.ReasonReleaseRequired, "AuthorizeHost of the next holder "+when)
+		_, err := f.rt.Publish(t.Context(), next)
+		expectReason(t, err, eristatus.ReasonInUse, "Publish of the next holder "+when)
 	}
 	refused("beside the target")
 	for _, outcome := range []corev1alpha1.ReleaseOutcome{flushed, neverStaged} {
@@ -436,7 +436,7 @@ func TestARefusedPromoteLeavesAKnownWriter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = f.rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.tgt, VolumeId: f.vol, Epoch: 2, Statements: signed})
+		_, err = f.rt.Unpublish(t.Context(), unpublishReq(f.vol, 12, signed))
 		expectReason(t, err, eristatus.ReasonReleaseRequired, "Unpublish of the target with a statement that leaves the client out")
 	}
 	refused("after the refused Unpublish")
@@ -444,13 +444,16 @@ func TestARefusedPromoteLeavesAKnownWriter(t *testing.T) {
 	if rec, _ := recordOf(t, f.rt, f.vol); !rec.Attachments[f.tgt].couldWrite() {
 		t.Fatal("the record takes the target for a reader")
 	}
-	if _, err := f.rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 2, Reason: "Manual"}); err != nil {
+	if _, err := f.rt.Fence(t.Context(), fenceReq(f.vol, 12, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	w.expectCutOff(t, "the Fence of the target")
 	// It is no previous writer: no guest got its device.
 	if rec, _ := recordOf(t, f.rt, f.vol); len(rec.Tracker.Writers) != 1 || rec.Tracker.Writers[0].ID != f.src {
 		t.Fatalf("writers %+v, want the source", rec.Tracker.Writers)
+	}
+	if _, err := f.rt.Publish(t.Context(), next); err != nil {
+		t.Fatalf("Publish of the next holder after the Fence: %v", err)
 	}
 	authorize(t, f.rt, bindReq(next))
 }
@@ -492,7 +495,7 @@ func TestARebindNeedsTheHostsWord(t *testing.T) {
 	}
 	// The earlier host flushed. The one that has it now said nothing.
 	fence(t, rt, f.vol, "Manual")
-	resp, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att, VolumeId: f.vol, Epoch: 1})
+	resp, err := rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, nil))
 	if err != nil || !resp.GetFenced() || resp.GetOutcome() != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED {
 		t.Fatalf("Unpublish after the Fence of the second host: %v, %v; want it fenced, its outcome unknown", resp, err)
 	}
@@ -515,7 +518,7 @@ func TestNobodyWritesBesideAnUnfinishedFence(t *testing.T) {
 				rt := newRuntime(t)
 				id := newReadyVolume(t, rt)
 				releaseLater(t, rt, id)
-				old, next := publishReq(newAttachmentID(), id, 1, active), publishReq(newAttachmentID(), id, 2, mode)
+				old, next := publishReq(id, 11, active), publishReq(id, 12, mode)
 				t.Cleanup(func() { _ = unpublish(rt, old.GetAttachmentId(), id) })
 				if _, err := rt.Publish(t.Context(), old); err != nil {
 					t.Fatal(err)
@@ -523,27 +526,25 @@ func TestNobodyWritesBesideAnUnfinishedFence(t *testing.T) {
 				w := writerAs(t, authorize(t, rt, bindReq(old)), id)
 				if mode == target {
 					holderAt(t, rt, next, testHostAddr)
-				} else if _, err := rt.Publish(t.Context(), next); err != nil {
-					t.Fatal(err)
 				}
 				t.Cleanup(func() { _ = unpublish(rt, next.GetAttachmentId(), id) })
 				takeOver := func(rt *Runtime) error {
 					if mode == target {
-						_, err := rt.Promote(t.Context(), promoteReq(next.GetAttachmentId(), id, 2))
+						_, err := rt.Promote(t.Context(), promoteReq(id, 12))
 						return err
 					}
-					_, err := rt.AuthorizeHost(t.Context(), bindReq(next))
+					_, err := publishBound(rt, next)
 					return err
 				}
-				req := hostLost(id, 1)
+				req := hostLost(id, 11)
 				reset := faults.Set(c.point, func() error { return errors.New("crash") })
 				t.Cleanup(reset)
 				if _, err := rt.Fence(t.Context(), req); err == nil {
 					t.Fatal("Fence passed its fault")
 				}
 				for _, rt := range []*Runtime{rt, newRuntime(t)} {
-					if err := takeOver(rt); status.Code(err) != codes.Unavailable && eristatus.Reason(err) != eristatus.ReasonReleaseRequired {
-						t.Fatalf("the next writer beside a Fence that is not finished: %v, want RELEASE_REQUIRED or Unavailable", err)
+					if err := takeOver(rt); status.Code(err) != codes.Unavailable && !slices.Contains([]string{eristatus.ReasonReleaseRequired, eristatus.ReasonInUse}, eristatus.Reason(err)) {
+						t.Fatalf("the next writer beside a Fence that is not finished: %v, want RELEASE_REQUIRED, IN_USE or Unavailable", err)
 					}
 				}
 				if err := w.write(); c.writes && err != nil {
@@ -568,7 +569,7 @@ func TestALateStatementEndsTheBlock(t *testing.T) {
 	rt := newRuntime(t)
 	id := newReadyVolume(t, rt)
 	releaseLater(t, rt, id)
-	first := publishReq(newAttachmentID(), id, 1, active)
+	first := publishReq(id, 11, active)
 	bound := holderAt(t, rt, first, testHostAddr)
 	key := authorize(t, rt, bound)
 	writerAs(t, key, id)
@@ -579,7 +580,7 @@ func TestALateStatementEndsTheBlock(t *testing.T) {
 	}
 	fence(t, rt, id, "HostLost")
 	entry := clientEntry(addressOf(t, key))
-	b := rt.newFenceBatch(t.Context(), nil, id, "Manual", 1)
+	b := rt.newFenceBatch(t.Context(), nil, id, "Manual", 11)
 	if err := b.add(attachmentHolder("another"), false, "198.18.0.9:0/0"); err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +606,7 @@ func TestALateStatementEndsTheBlock(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: first.GetAttachmentId(), VolumeId: id, Epoch: 1, Statements: signed})
+		_, err = rt.Unpublish(t.Context(), unpublishReq(id, 11, signed))
 		return err
 	}
 	for what, st := range map[string]*corev1alpha1.ReleaseStatement{
@@ -651,33 +652,40 @@ func TestALateStatementEndsTheBlock(t *testing.T) {
 
 // TestALatePublishAfterAnUnpublish: whatever order the calls come in, and
 // wherever the Unpublish dies, a Publish after it is refused, also on a volume
-// that is created only then.
+// that is created only then (there the Unpublish is central's: no cell has it yet).
 func TestALatePublishAfterAnUnpublish(t *testing.T) {
 	rt := newRuntime(t)
 	for _, crash := range []bool{false, true} {
-		id, att := newVolumeID(t), newAttachmentID()
-		if crash {
-			reset := faults.Set("rbdruntime.release.recorded", func() error { return errors.New("crash") })
-			err := unpublish(rt, att, id)
-			reset()
-			if err == nil {
-				t.Fatal("Unpublish passed its fault")
+		id := newVolumeID(t)
+		early := func(req *volumeruntimev1alpha1.UnpublishRequest) {
+			t.Helper()
+			reset := func() {}
+			if crash {
+				reset = faults.Set("rbdruntime.release.recorded", func() error { return errors.New("crash") })
 			}
-		} else if err := unpublish(rt, att, id); err != nil {
-			t.Fatal(err)
+			_, err := rt.Unpublish(t.Context(), req)
+			reset()
+			if (err != nil) != crash {
+				t.Fatalf("Unpublish before the Publish: %v; it was to die: %v", err, crash)
+			}
 		}
+		early(&volumeruntimev1alpha1.UnpublishRequest{AttachmentId: attachmentOf(id, 11), VolumeId: id})
 		if ids, err := rt.volumeIDs(); err != nil || slices.Contains(ids, id) {
 			t.Fatalf("a volume that does not exist is listed: %v", err)
 		}
-		_, err := rt.Publish(t.Context(), publishReq(att, id, 1, active))
+		_, err := rt.Publish(t.Context(), publishReq(id, 11, active))
 		expectCode(t, err, codes.NotFound, "Publish on a volume that does not exist")
 		if _, err := rt.CreateVolume(t.Context(), createReq(id, 16<<20, nil)); err != nil {
 			t.Fatal(err)
 		}
 		deleteLater(t, rt, id)
-		_, err = rt.Publish(t.Context(), publishReq(att, id, 1, active))
-		expectReason(t, err, eristatus.ReasonConflict, "the Publish that the Unpublish overtook")
-		if _, err := publish(t, rt, publishReq(newAttachmentID(), id, 2, active)); err != nil {
+		giveCell(t, rt, id)
+		early(unpublishReq(id, 12, nil))
+		for _, epoch := range []int64{11, 12} {
+			_, err = rt.Publish(t.Context(), publishReq(id, epoch, active))
+			expectReason(t, err, eristatus.ReasonConflict, "the Publish that the Unpublish overtook")
+		}
+		if _, err := publish(t, rt, publishReq(id, 13, active)); err != nil {
 			t.Fatalf("Publish of the next attachment: %v", err)
 		}
 	}
@@ -727,6 +735,10 @@ func TestNoPlannedOperationBlocklists(t *testing.T) {
 		t.Fatal(err)
 	}
 	unchanged("Unpublish")
+	if err := takeBack(rt, f.vol); err != nil {
+		t.Fatal(err)
+	}
+	unchanged("the end of the delegation")
 	// Left over: a failed auth rm, say.
 	key := c.NewUser(t, rbdconn.User(f.att, 1), f.vol)
 	writerAs(t, rbdconn.User(f.att, 1)+":"+key+":127.66.77.88", f.vol)
@@ -755,7 +767,7 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 	}
 	hold := func(id string, epoch int64) held {
 		t.Helper()
-		h := held{req: publishReq(newAttachmentID(), id, epoch, active)}
+		h := held{req: publishReq(id, epoch, active)}
 		credential := authorize(t, rt, holderAt(t, rt, h.req, testHostAddr))
 		h.address = addressOf(t, credential)
 		writerAs(t, credential, id)
@@ -765,17 +777,17 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 		}
 		return h
 	}
-	a, other := hold(mine, 1), hold(theirs, 1)
+	a, other := hold(mine, 11), hold(theirs, 11)
 	fence(t, rt, mine, "Manual")
 	fence(t, rt, theirs, "Manual")
-	b := hold(mine, 2) // Runs, on the volume of a.
+	b := hold(mine, 12) // Runs, on the volume of a.
 	say := func(clients ...string) {
 		t.Helper()
 		signed, err := says(rt, a.req.GetAttachmentId(), mine, unsure, true, clients...)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: a.req.GetAttachmentId(), VolumeId: mine, Epoch: 1, Statements: signed}); err != nil {
+		if _, err := rt.Unpublish(t.Context(), unpublishReq(mine, 11, signed)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -797,7 +809,7 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 		t.Fatalf("the running holder's record: %+v, was %+v", is, was)
 	}
 	// b fenced as well: a's word is not b's.
-	fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: mine, UpToEpoch: 2, Reason: "Manual"}, "of the second holder")
+	fenceOK(t, rt, fenceReq(mine, 12, "Manual"), "of the second holder")
 	say(a.clients[0], clientEntry(a.address), b.clients[0], clientEntry(b.address))
 	stands(mine, b)
 	stands(theirs, other)
@@ -812,24 +824,26 @@ func TestAStatementEndsNothingOfOthers(t *testing.T) {
 // volume's obligation, and the second one's client stays excluded.
 func TestAStatementIsAboutOneVolume(t *testing.T) {
 	rt := newRuntime(t)
-	first, second := newReadyVolume(t, rt), newReadyVolume(t, rt)
-	releaseLater(t, rt, first)
-	releaseLater(t, rt, second)
-	att := newAttachmentID()
+	first, second, d := twoOfOneBase(t, rt)
+	att := cellPublish(first, d, 11).GetAttachmentId()
 	hold := func(id string) netip.Addr {
 		t.Helper()
-		credential := authorize(t, rt, holderAt(t, rt, publishReq(att, id, 1, active), testHostAddr))
+		credential := authorize(t, rt, holderAt(t, rt, cellPublish(id, d, 11), testHostAddr))
 		writerAs(t, credential, id)
 		return addressOf(t, credential)
 	}
+	fence := func(id string) {
+		t.Helper()
+		fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "Manual", Delegation: refOf(d)}, "of the cell")
+	}
 	one := hold(first)
-	fence(t, rt, first, "Manual")
+	fence(first)
 	// As after an incident: else the second one's user gets another name.
 	if err := cephtest.Shared(t).RemoveUser(rbdconn.User(att, 1)); err != nil {
 		t.Fatal(err)
 	}
 	two := hold(second)
-	fence(t, rt, second, "Manual")
+	fence(second)
 	if a, b := obligationOf(t, rt, first, attachmentHolder(att)), obligationOf(t, rt, second, attachmentHolder(att)); one == two || a.Entry != clientKey(one) || b.Entry != clientKey(two) {
 		t.Fatalf("obligations %+v and %+v, want one for %s and one for %s", a, b, one, two)
 	}
@@ -837,7 +851,7 @@ func TestAStatementIsAboutOneVolume(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: first, Epoch: 1, Statements: signed}); err != nil {
+	if _, err := rt.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: first, Epoch: 11, Statements: signed, Delegation: refOf(d)}); err != nil {
 		t.Fatal(err)
 	}
 	if left := obligationsOf(t, rt, first); len(left) != 0 || blockedNow(t, one) {

@@ -53,7 +53,7 @@ func testConfig(t testing.TB) Config {
 		FenceAuditInterval: -1,
 		CellCA:             cellCAs.roots,
 		ClientRange:        testClients,
-		Log:                slog.New(slog.DiscardHandler),
+		Log:                slog.New(cellLog{}),
 	}
 }
 

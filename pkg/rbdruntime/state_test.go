@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
+	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 	"github.com/ectobase/ectobase/eri/subject"
 )
 
@@ -38,11 +39,16 @@ func TestRecordRoundTrip(t *testing.T) {
 	c, s := testStore(t)
 	id := newNamespace(t, c, s)
 
-	tr := subject.NewTracker(subject.BackendTier)
-	if err := tr.Acquire(id, "att-1", 1, subject.Active); err != nil {
+	rc, err := (&record{}).subject(id)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := tr.Fence(id, 1); err != nil {
+	d := newDelegation("cell-1")
+	pub := cellPublish(id, d, 11)
+	if err := errors.Join(rc.Delegate(d), rc.Acquire(pub)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.Fence(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Delegation: refOf(d)}); err != nil {
 		t.Fatal(err)
 	}
 	want := &record{
@@ -53,13 +59,11 @@ func TestRecordRoundTrip(t *testing.T) {
 		Message:        "importing registry.example.com/disks/a:1: too large",
 		Reason:         eristatus.ReasonSourceTooLarge,
 		ImportAttempts: 2,
-		Attachments:    map[string]*attachment{"att-1": {Epoch: 1, Mode: subject.Active}},
-	}
-	if s, ok := tr.Snapshot(id); ok {
-		want.Tracker = &s
+		Attachments:    map[string]*attachment{pub.GetAttachmentId(): {Epoch: 11, Mode: subject.Active}},
+		Tracker:        rc.State(),
 	}
 
-	err := s.withLock(t.Context(), id, func(l *locked) error {
+	err = s.withLock(t.Context(), id, func(l *locked) error {
 		if l.rec != nil {
 			return errors.New("a new namespace already has a record")
 		}
@@ -79,7 +83,7 @@ func TestRecordRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := eristatus.Reason(restored.Acquire(publishReq("att-2", id, 1, active))); r != eristatus.ReasonFenced {
+	if r := eristatus.Reason(restored.Acquire(pub)); r != eristatus.ReasonFenced {
 		t.Fatalf("the restored tracker answered %q at the fenced epoch, want FENCED", r)
 	}
 }

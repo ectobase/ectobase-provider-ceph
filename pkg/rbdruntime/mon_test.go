@@ -32,8 +32,8 @@ func TestRevocationToleratesAMonitorDown(t *testing.T) {
 	cfg.ConfPath, cfg.KeyringPath, cfg.Pool = c.ConfPath, c.KeyringPath, c.Pool
 	rt := newRuntimeWith(t, cfg)
 	id := newReadyVolume(t, rt)
-	att := newAttachmentID()
-	resp, err := publishBound(rt, publishReq(att, id, 1, active))
+	att := attachmentOf(id, 11)
+	resp, err := publishBound(rt, publishReq(id, 11, active))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,13 +64,16 @@ func TestRevocationToleratesAMonitorDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	if _, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 1}); err != nil {
+	if _, err := rt.Fence(t.Context(), fenceReq(id, 11, "Manual")); err != nil {
 		t.Fatalf("Fence with mon.c down: %v (after %v)", err, time.Since(start))
 	}
 	t.Logf("Fence with mon.c down took %v", time.Since(start))
 	w.expectCutOff(t, "Fence with mon.c down")
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatalf("Unpublish with mon.c down: %v", err)
+	}
+	if err := takeBack(rt, id); err != nil {
+		t.Fatalf("the release of the base grant with mon.c down: %v", err)
 	}
 	if _, err := rt.DeleteVolume(t.Context(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: id}); err != nil {
 		t.Fatalf("DeleteVolume with mon.c down: %v", err)
