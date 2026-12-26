@@ -74,9 +74,13 @@ def zombie():
     vol["id"] = json.loads(adm.succeed(f"rbd info --format json rbd/{vol['ns']}/{vol['image']}"))["id"]
     user, dev = vol["user"], mapped(hostA, vol)
     vol["stop"], vol["tries"] = f"/tmp/stop-{user}", f"/tmp/tries-{user}"
+    # One write to each object that has to succeed: before it there is no object to look at.
+    hostA.succeed(f"for i in $(seq 0 15); do timeout 20 dd if=/tmp/late of={dev} bs=4096 count=1 seek=$((i * 1024)) oflag=direct 2>/dev/null || exit 1; done; : > {vol['tries']}")
+    assert set(data(vol)) == {LATE}, "the client's writes succeeded, but are not there"
     # The driver's shell ends at the first command that fails, and a refused write is one.
     hostA.succeed(f"for i in $(seq 0 15); do (set +e; while [ ! -e {vol['stop']} ]; do timeout 20 dd if=/tmp/late of={dev} bs=4096 count=1 seek=$((i * 1024)) oflag=direct 2>/dev/null; echo $? >> {vol['tries']}; sleep 0.5; done </dev/null >/dev/null 2>&1 &); done")
-    until(lambda: set(data(vol)) == {LATE}, "the client writes", 30)
+    until(lambda: tries(vol)["succeeded"] >= 16, "the client goes on writing", 30)
+    assert tries(vol)["failed"] == 0, tries(vol)
     at = {json.loads(adm.succeed(f"ceph osd map rbd {o} {vol['ns']} -f json 2>/dev/null"))["acting_primary"] for o in objects(vol)}
     assert at == {0, 1}, f"the volume is on the OSDs {at} only"
     return vol
