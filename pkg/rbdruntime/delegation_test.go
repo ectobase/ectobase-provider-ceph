@@ -204,12 +204,12 @@ func TestACellsErrorsNameNothingOfOthers(t *testing.T) {
 	authorize(t, rt, cellBind(pub, testHostAddr))
 	defer faults.Set("rbdruntime.entries.recorded", func() error { return errors.New("client.secret of 192.0.2.77") })()
 	_, err = rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "Manual", Delegation: refOf(d)})
-	expectCode(t, err, codes.Unavailable, "the cell's Fence when Ceph fails")
+	expectReason(t, err, eristatus.ReasonUnsupported, "the cell's Fence when Ceph fails")
 	if strings.Contains(err.Error(), "secret") {
 		t.Errorf("the cell's error has the text of Ceph's: %v", err)
 	}
 	_, err = rt.Fence(t.Context(), wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"}, d))
-	expectCode(t, err, codes.Unavailable, "central's Fence when Ceph fails")
+	expectReason(t, err, eristatus.ReasonUnsupported, "central's Fence when Ceph fails")
 	if !strings.Contains(err.Error(), "secret") {
 		t.Errorf("central's error does not have the text of Ceph's: %v", err)
 	}
