@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -281,10 +282,18 @@ func (m *moving) handsOver(source, target *runtimev1alpha1.VolumeAttachment, at 
 	})
 	defer reset()
 	inDoubt()
-	target.Spec.Mode = runtimev1alpha1.GrantModeActive
-	if err := at.Update(ctx, target); err != nil {
-		t.Fatal(err)
-	}
+	// The volumeprovider writes the grant's status meanwhile.
+	eventually(t, "the target's grant Active", func() bool {
+		if err := at.Get(ctx, client.ObjectKeyFromObject(target), target); err != nil {
+			t.Fatal(err)
+		}
+		target.Spec.Mode = runtimev1alpha1.GrantModeActive
+		err := at.Update(ctx, target)
+		if err != nil && !apierrors.IsConflict(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
 	// More than one: each is a repetition of the one before.
 	eventually(t, "a Fence that fails again", func() bool { return failed.Load() > 1 })
 
