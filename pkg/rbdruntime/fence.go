@@ -146,7 +146,7 @@ func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, at
 			}
 		}
 	}
-	if err := r.block(ctx, rec, id, atts, why); err != nil {
+	if err := r.block(ctx, l, rec, id, atts, why); err != nil {
 		return err
 	}
 	if err := faults.Hit("rbdruntime.cut.blocked"); err != nil {
@@ -182,10 +182,12 @@ func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, at
 // block blocklists every address that a credential of atts came with, until 2106,
 // and returns once each entry was read back, and the OSD map with it is here: the
 // provider's next operation, and the next holder's, carry its epoch, so no OSD
-// serves them before it refuses the clients that are blocked.
-func (r *Runtime) block(ctx context.Context, rec *record, id string, atts []string, why cause) error {
+// serves them before it refuses the clients that are blocked. If the call has lost the
+// volume's lock it records and blocks nothing: the Fence may have ended meanwhile, and
+// nobody would end the block.
+func (r *Runtime) block(ctx context.Context, l *locked, rec *record, id string, atts []string, why cause) error {
 	b := r.newFenceBatch(ctx, rec, id, why.reason, why.upTo)
-	b.assignment = why.assignment
+	b.assignment, b.held = why.assignment, l.held
 	var es []exclusion
 	for _, att := range atts {
 		for _, ip := range rec.Attachments[att].Addresses {

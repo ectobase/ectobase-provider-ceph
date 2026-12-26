@@ -76,6 +76,10 @@ type owing struct {
 	isRange bool
 	addr    string
 	ref     *fenceRef
+	// held fails if the call has lost its volume's lock: then ref is not recorded.
+	held func() error
+	// unheld is why it failed.
+	unheld error
 	// added: ref is a new obligation, not one recorded before.
 	added bool
 	err   error
@@ -311,6 +315,14 @@ func (r *Runtime) reconcile(ctx context.Context, owed []*owing, keys []string) (
 		err := r.store.withObligations(ctx, func(tx *obligationTx) error {
 			changed := false
 			for _, o := range owed {
+				if o.held != nil {
+					// Under the record's lock: whoever has the volume's lock next, and ends this
+					// fence (Unfence), waits for it, and finds ref. If the record's lock is lost
+					// too, the save below fails.
+					if o.unheld = o.held(); o.unheld != nil {
+						continue
+					}
+				}
 				if tx.o.Entries == nil {
 					tx.o.Entries = map[string]*fenceEntry{}
 				}

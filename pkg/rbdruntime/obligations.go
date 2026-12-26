@@ -464,6 +464,8 @@ type fenceBatch struct {
 	upTo   int64
 	// assignment is fenceRef.Assignment.
 	assignment string
+	// held is owing.held.
+	held func() error
 	// keys are the entries the batch obliged.
 	keys map[string]bool
 	// rec is the volume's record, which names the cells (record.cellOf).
@@ -531,7 +533,7 @@ func (b *fenceBatch) addAll(es []exclusion) []error {
 			errs[i] = err
 			continue
 		}
-		owed[i] = &owing{key: key, isRange: e.isRange, addr: e.addr, ref: b.ref(e.holder)}
+		owed[i] = &owing{key: key, isRange: e.isRange, addr: e.addr, ref: b.ref(e.holder), held: b.held}
 		p.owed = append(p.owed, owed[i])
 	}
 	if len(p.owed) == 0 {
@@ -540,6 +542,11 @@ func (b *fenceBatch) addAll(es []exclusion) []error {
 	b.r.settle(p)
 	for i, o := range owed {
 		if o == nil {
+			continue
+		}
+		if o.unheld != nil {
+			// It owes nothing, and is not refused: the call repeated goes on.
+			errs[i] = o.unheld
 			continue
 		}
 		if err := errors.Join(o.err, p.err); err != nil {
