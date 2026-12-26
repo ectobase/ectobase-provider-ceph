@@ -14,7 +14,6 @@ import (
 	"github.com/ceph/go-ceph/rbd"
 
 	"github.com/ectobase/ectobase/eri/eristatus"
-	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
@@ -235,15 +234,14 @@ func TestKrbdExpandWhileMapped(t *testing.T) {
 	if err := grow(); err != nil {
 		t.Fatalf("ExpandVolume once unstaged: %v", err)
 	}
-	if _, err := vr.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att(), VolumeId: vol, Epoch: 1, Statements: []*corev1alpha1.SignedStatement{signed}}); err != nil {
+	if _, err := vr.Unpublish(ctx, eritest.Unpublish(vol, 11, signed)); err != nil {
 		t.Fatal(err)
 	}
-	att2 := newID("att")
-	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
+	pub, err := eritest.PublishBound(ctx, vr, eritest.Publish(vol, 12, active), "h", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
-	req2 := &volumepluginv1alpha1.StageRequest{AttachmentId: att2, VolumeId: vol, Epoch: 2, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
+	req2 := &volumepluginv1alpha1.StageRequest{AttachmentId: eritest.Attachment(vol, 12), VolumeId: vol, Epoch: 12, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	unstageLater(t, n, req2)
 	resp, err = n.Stage(ctx, req2)
 	if err != nil {

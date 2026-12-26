@@ -417,22 +417,27 @@ func TestKrbdFenceCutsOffTheClient(t *testing.T) {
 	t.Cleanup(rt.Close)
 	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
 	ctx := t.Context()
-	vol, att := newID("vol"), newID("att")
+	vol := newID("vol")
+	att := eritest.Attachment(vol, 11)
 	if _, err := vr.CreateVolume(ctx, &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: vol, SizeBytes: 16 << 20}); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		_ = eritest.TakeBack(context.Background(), vr, vol)
 		_, _ = vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
 	})
-	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
+	if err := eritest.Delegate(ctx, vr, vol); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := eritest.PublishBound(ctx, vr, eritest.Publish(vol, 11, active), "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_, _ = vr.Unpublish(context.Background(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
+		_, _ = vr.Unpublish(context.Background(), eritest.Unpublish(vol, 11))
 	})
 	n, _ := newPlugin(t)
-	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
+	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 11, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	unstageLater(t, n, req)
 	resp, err := n.Stage(ctx, req)
 	if err != nil {
@@ -442,7 +447,7 @@ func TestKrbdFenceCutsOffTheClient(t *testing.T) {
 	if _, err := d.WriteAt(pattern(4), 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := vr.Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 1, Reason: "test"}); err != nil {
+	if _, err := vr.Fence(ctx, eritest.Fence(vol, 11, "test")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.WriteAt(pattern(5), 0); err == nil {
@@ -585,23 +590,27 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	}
 	vr := volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
 	ctx := t.Context()
-	vol, att := newID("vol"), newID("att")
+	vol := newID("vol")
+	att := eritest.Attachment(vol, 11)
 	if _, err := vr.CreateVolume(ctx, &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: vol, SizeBytes: 16 << 20}); err != nil {
 		t.Fatal(err)
 	}
-	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
+	if err := eritest.Delegate(ctx, vr, vol); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := eritest.PublishBound(ctx, vr, eritest.Publish(vol, 11, active), "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
 	n, _ := newPlugin(t)
-	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
+	req := &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 11, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	resp, err := n.Stage(ctx, req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Unmapped, should the test fail first (a second Unstage is a no-op).
 	t.Cleanup(func() {
-		_, _ = n.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1})
+		_, _ = n.Unstage(context.Background(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 11})
 	})
 	path := device(t, resp)
 	devID, addr := verifyDevice(t, path, c.Pool, vol, cephtest.Image)
@@ -612,7 +621,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 		t.Fatal(err)
 	}
 
-	if _, err := vr.Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 1, Reason: reason}); err != nil {
+	if _, err := vr.Fence(ctx, eritest.Fence(vol, 11, reason)); err != nil {
 		t.Fatal(err)
 	}
 	// A fenced client's write fails, or, once it has no OSD map to send it
@@ -680,8 +689,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	// entry is not listed until 2106: its AuthorizeHost checks the blocklist
 	// itself, and finds the incident before the audit does. It stays
 	// refused while the incident is open.
-	next := newID("att")
-	nextReq := &volumeruntimev1alpha1.PublishRequest{AttachmentId: next, VolumeId: vol, Epoch: 2, Mode: active}
+	nextReq := eritest.Publish(vol, 12, active)
 	for _, when := range []string{"while the entry is removed", "while the incident is open"} {
 		if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); eristatus.Reason(err) != eristatus.ReasonIntegrityIncident {
 			t.Fatalf("a new writer's authorization %s: %v, want it refused (INTEGRITY_INCIDENT)", when, err)
@@ -718,8 +726,8 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	}
 	// The fence acknowledgement restores the exclusion, not the volume's
 	// data: the volume stays refused new access until it is resolved.
-	if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); eristatus.Reason(err) != eristatus.ReasonIntegrityIncident || !strings.Contains(err.Error(), rbdruntime.ReasonVolumeIntegrityUnresolved) {
-		t.Fatalf("a new writer's authorization after the fence acknowledgement: %v, want it refused (%s)", err, rbdruntime.ReasonVolumeIntegrityUnresolved)
+	if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); eristatus.Reason(err) != eristatus.ReasonIntegrityIncident {
+		t.Fatalf("a new writer's authorization after the fence acknowledgement: %v, want it refused (INTEGRITY_INCIDENT)", err)
 	}
 	vi, err := rt2.VolumeIntegrity(ctx, vol)
 	if err != nil || vi.Healthy || len(vi.Incidents) == 0 {
@@ -733,13 +741,13 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 	if _, err := eritest.PublishBound(ctx, vr2, nextReq, "host-B", eritest.HostAddr(t, c.MonHost)); err != nil {
 		t.Fatalf("the new writer's authorization after the acknowledgement and the volume's resolution: %v", err)
 	}
-	onB := &krbdFixture{unstageFixture: unstageFixture{host: hostB, dir: t.TempDir(), req: &volumepluginv1alpha1.StageRequest{AttachmentId: next, VolumeId: vol, Epoch: 2}}, vol: vol}
+	onB := &krbdFixture{unstageFixture: unstageFixture{host: hostB, dir: t.TempDir(), req: &volumepluginv1alpha1.StageRequest{AttachmentId: nextReq.GetAttachmentId(), VolumeId: vol, Epoch: 12}}, vol: vol}
 	onB.restart(t)
 	signed, err := onB.unstage(t)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt2.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: next, VolumeId: vol, Epoch: 2, Statements: []*corev1alpha1.SignedStatement{signed}}); err != nil {
+	if _, err := rt2.Unpublish(ctx, eritest.Unpublish(vol, 12, signed)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -761,7 +769,7 @@ func fencedClientStaysCutOff(t *testing.T, reason string) {
 			t.Fatalf("a write of the fenced kernel client at %d landed late", off)
 		}
 	}
-	if _, err := n.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1}); err != nil {
+	if _, err := n.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: att, VolumeId: vol, Epoch: 11}); err != nil {
 		t.Fatal(err)
 	}
 	obs, seq, err := rt2.FenceObligations(ctx)

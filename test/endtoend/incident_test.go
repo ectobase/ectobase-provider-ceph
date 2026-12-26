@@ -90,7 +90,7 @@ func TestIncidentBetweenBindingAndStage(t *testing.T) {
 	addr := eritest.HostAddr(t, cephtest.Shared(t).MonHost)
 	publish := func(vol string) *volumeruntimev1alpha1.PublishRequest {
 		t.Helper()
-		req := &volumeruntimev1alpha1.PublishRequest{AttachmentId: id("att"), VolumeId: vol, Epoch: 1, Mode: active}
+		req := eritest.Publish(vol, 11, active)
 		pub, err := p.vr.Publish(t.Context(), req)
 		if err != nil {
 			t.Fatal(err)
@@ -100,7 +100,7 @@ func TestIncidentBetweenBindingAndStage(t *testing.T) {
 		}
 		return req
 	}
-	running := p.attach(t, h, p.volume(t, 64<<20), 1, active)
+	running := p.attach(t, h, p.volume(t, 64<<20), 11, active)
 	bound := publish(p.volume(t, 64<<20))
 	authorized := publish(p.volume(t, 64<<20))
 	control := publish(p.volume(t, 64<<20))
@@ -117,8 +117,8 @@ func TestIncidentBetweenBindingAndStage(t *testing.T) {
 
 	// The incident: a fenced client's blocklist entry is removed out of
 	// band, so the provider cannot prove the client stayed excluded.
-	fenced := p.attach(t, h, p.volume(t, 64<<20), 1, active)
-	if _, err := p.vr.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: fenced.vol, UpToEpoch: 1, Reason: "Manual"}); err != nil {
+	fenced := p.attach(t, h, p.volume(t, 64<<20), 11, active)
+	if _, err := p.vr.Fence(t.Context(), eritest.Fence(fenced.vol, 11, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	obs, _, err := p.rt.FenceObligations(t.Context())
@@ -156,7 +156,7 @@ func TestIncidentBetweenBindingAndStage(t *testing.T) {
 		t.Fatalf("AuthorizeHost under the incident: %v, want INTEGRITY_INCIDENT", err)
 	}
 	// Authorized before it: what was delivered is useless.
-	if _, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 1, Mode: active, Connection: delivered.GetConnection(), Host: eritest.Incarnation(h.name)}); err == nil {
+	if _, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 11, Mode: active, Connection: delivered.GetConnection(), Host: eritest.Incarnation(h.name)}); err == nil {
 		t.Fatal("the host staged the volume after the incident")
 	}
 	if err := mapByHand(t, delivered); err == nil {
@@ -177,13 +177,13 @@ func TestIncidentBetweenBindingAndStage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("authorizing the host after the incident: %v", err)
 	}
-	st, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 1, Mode: active, Connection: again.GetConnection(), Host: eritest.Incarnation(h.name)})
+	st, err := h.vn.Stage(t.Context(), &volumepluginv1alpha1.StageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 11, Mode: active, Connection: again.GetConnection(), Host: eritest.Incarnation(h.name)})
 	if err != nil || st.GetDevice().GetBlockPath() == "" {
 		t.Fatalf("Stage after the incident: %v", err)
 	}
 	deadline := time.Now().Add(30 * time.Second)
 	for {
-		_, err := h.vn.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 1})
+		_, err := h.vn.Unstage(t.Context(), &volumepluginv1alpha1.UnstageRequest{AttachmentId: authorized.AttachmentId, VolumeId: authorized.VolumeId, Epoch: 11})
 		if err == nil {
 			break
 		}

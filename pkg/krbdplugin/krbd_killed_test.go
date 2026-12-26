@@ -16,9 +16,7 @@ import (
 	"testing"
 	"time"
 
-	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
@@ -144,13 +142,13 @@ func TestKrbdKilledWhileItUnmaps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := vr.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Statements: []*corev1alpha1.SignedStatement{signed}}); err != nil {
+			if _, err := vr.Unpublish(t.Context(), eritest.Unpublish(f.vol, 11, signed)); err != nil {
 				t.Fatal(err)
 			}
 
 			next := *f
-			next.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 2, Mode: active, Host: eritest.Incarnation("h")}
-			pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: next.att(), VolumeId: f.vol, Epoch: 2, Mode: active}, "h", eritest.HostAddr(t, cephtest.Shared(t).MonHost))
+			next.req = &volumepluginv1alpha1.StageRequest{AttachmentId: eritest.Attachment(f.vol, 12), VolumeId: f.vol, Epoch: 12, Mode: active, Host: eritest.Incarnation("h")}
+			pub, err := eritest.PublishBound(t.Context(), vr, eritest.Publish(f.vol, 12, active), "h", eritest.HostAddr(t, cephtest.Shared(t).MonHost))
 			if err != nil {
 				t.Fatal(err)
 			}

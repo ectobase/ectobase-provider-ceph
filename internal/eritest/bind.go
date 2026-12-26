@@ -59,7 +59,7 @@ func Bind(pub *volumeruntimev1alpha1.PublishRequest, host, addr string) *volumer
 	return &volumeruntimev1alpha1.AuthorizeHostRequest{
 		AttachmentId: pub.GetAttachmentId(), VolumeId: pub.GetVolumeId(), Epoch: pub.GetEpoch(), Mode: pub.GetMode(), ReadOnly: pub.GetReadOnly(),
 		Host: Incarnation(host), Addresses: []string{addr},
-		CellUid: "cell-uid", InstanceUid: "instance-uid", MachineEpoch: 1, BindingRevision: 1,
+		CellUid: pub.GetDelegation().GetCellUid(), InstanceUid: "instance-uid", MachineEpoch: 1, BindingRevision: 1, Delegation: pub.GetDelegation(),
 	}
 }
 
@@ -76,10 +76,4 @@ func PublishBound(ctx context.Context, vr volumeruntimev1alpha1.VolumeRuntimeCli
 	}
 	resp.Connection.Credential = auth.GetCredential()
 	return resp, nil
-}
-
-// Promote is the Promote of attachment att on the binding of Bind.
-func Promote(att, vol string, epoch int64, host string) *volumeruntimev1alpha1.PromoteRequest {
-	return &volumeruntimev1alpha1.PromoteRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch,
-		Host: Incarnation(host), BindingRevision: 1}
 }

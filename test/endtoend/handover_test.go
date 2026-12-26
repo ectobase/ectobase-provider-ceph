@@ -135,7 +135,8 @@ func (p *provider) restart(t *testing.T) {
 	p.vr = volumeruntimev1alpha1.NewVolumeRuntimeClient(eritest.Serve(t, rt.Register))
 }
 
-// volume is a volume of the provider's, deleted when the test ends.
+// volume is a volume of the provider's, delegated to a cell for its epochs from 11
+// on, and deleted when the test ends.
 func (p *provider) volume(t *testing.T, size int64) string {
 	t.Helper()
 	vol := id("vol")
@@ -143,8 +144,12 @@ func (p *provider) volume(t *testing.T, size int64) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		_ = eritest.TakeBack(context.Background(), p.vr, vol)
 		_, _ = p.vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
 	})
+	if err := eritest.Delegate(t.Context(), p.vr, vol); err != nil {
+		t.Fatal(err)
+	}
 	return vol
 }
 
@@ -165,9 +170,9 @@ type attachment struct {
 // device read-write, after checking it is the attachment's.
 func (p *provider) attach(t *testing.T, h *host, vol string, epoch int64, mode corev1alpha1.GrantMode) *attachment {
 	t.Helper()
-	a := &attachment{id: id("att"), vol: vol, epoch: epoch, h: h}
+	a := &attachment{id: eritest.Attachment(vol, epoch), vol: vol, epoch: epoch, h: h}
 	t.Cleanup(func() { _ = p.unpublish(context.Background(), a) })
-	pub, err := eritest.PublishBound(t.Context(), p.vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: a.id, VolumeId: vol, Epoch: epoch, Mode: mode}, h.name, eritest.HostAddr(t, cephtest.Shared(t).MonHost))
+	pub, err := eritest.PublishBound(t.Context(), p.vr, eritest.Publish(vol, epoch, mode), h.name, eritest.HostAddr(t, cephtest.Shared(t).MonHost))
 	if err != nil {
 		t.Fatalf("Publish and AuthorizeHost at epoch %d: %v", epoch, err)
 	}
@@ -231,7 +236,7 @@ func (a *attachment) verify(t *testing.T) []string {
 // letGo has a's host let go of it, and keeps the host's statement.
 func (a *attachment) letGo(ctx context.Context) error {
 	resp, err := a.h.vn.Unstage(ctx, &volumepluginv1alpha1.UnstageRequest{AttachmentId: a.id, VolumeId: a.vol, Epoch: a.epoch,
-		Host: eritest.Bind(&volumeruntimev1alpha1.PublishRequest{}, a.h.name, "").GetHost(), BindingRevision: 1})
+		Host: eritest.Incarnation(a.h.name), BindingRevision: 1})
 	if err == nil {
 		a.said = []*corev1alpha1.SignedStatement{resp.GetStatement()}
 	}
@@ -240,7 +245,7 @@ func (a *attachment) letGo(ctx context.Context) error {
 
 // unpublish releases a on its host's word.
 func (p *provider) unpublish(ctx context.Context, a *attachment) error {
-	_, err := p.vr.Unpublish(ctx, &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: a.id, VolumeId: a.vol, Epoch: a.epoch, Statements: a.said})
+	_, err := p.vr.Unpublish(ctx, eritest.Unpublish(a.vol, a.epoch, a.said...))
 	return err
 }
 
@@ -449,7 +454,7 @@ func (p *provider) migrate(t *testing.T, g *guest, src *attachment, h *host, epo
 		return err
 	}
 	promoteBackend := func() error {
-		_, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, epoch, h.name))
+		_, err := p.vr.Promote(t.Context(), eritest.Promote(vol, epoch, h.name))
 		return err
 	}
 	// Beside the source neither promotes, and nothing changes: the target's user
@@ -593,7 +598,7 @@ func TestHandoverRing(t *testing.T) {
 	}
 	var others []*unrelated
 	for _, n := range []string{"A", "B", "C", "A", "B", "C"} {
-		others = append(others, &unrelated{a: p.attach(t, hosts[n], p.volume(t, 16<<20), 1, active)})
+		others = append(others, &unrelated{a: p.attach(t, hosts[n], p.volume(t, 16<<20), 11, active)})
 	}
 	writeOthers := func(when string) {
 		for _, u := range others {
@@ -604,7 +609,7 @@ func TestHandoverRing(t *testing.T) {
 
 	vol := p.volume(t, 64<<20)
 	g := &guest{}
-	cur := p.attach(t, hosts["A"], vol, 1, active)
+	cur := p.attach(t, hosts["A"], vol, 11, active)
 	g.resume(cur.disk)
 	time.Sleep(300 * time.Millisecond)
 	for i, hop := range []struct {
@@ -618,7 +623,7 @@ func TestHandoverRing(t *testing.T) {
 		{"C", handover{crash: "rbdruntime.release.recorded"}},
 		{"A", handover{crash: "rbdruntime.promote.recorded"}},
 	} {
-		cur = p.migrate(t, g, cur, hosts[hop.to], int64(i+2), hop.o)
+		cur = p.migrate(t, g, cur, hosts[hop.to], int64(i+12), hop.o)
 		writeOthers("after the handover to " + hop.to)
 	}
 	n := g.pause(t)
@@ -663,11 +668,11 @@ func TestHandoverAborted(t *testing.T) {
 	p := newProvider(t)
 	a, b := newHost(t, "host-A"), newHost(t, "host-B")
 	vol := p.volume(t, 64<<20)
-	src := p.attach(t, a, vol, 1, active)
+	src := p.attach(t, a, vol, 11, active)
 	g := &guest{}
 	g.resume(src.disk)
 	owners := lockOwners(t, vol)
-	dst := p.attach(t, b, vol, 2, target)
+	dst := p.attach(t, b, vol, 12, target)
 	time.Sleep(300 * time.Millisecond)
 	dst.unstage(t)
 	if err := p.unpublish(t.Context(), dst); err != nil {
@@ -681,7 +686,7 @@ func TestHandoverAborted(t *testing.T) {
 	if !bytes.Equal(readImage(t, vol, (n-1)*blockSize, blockSize), block(n-1)) {
 		t.Fatal("the source's last write is not on the image")
 	}
-	if _, err := eritest.PublishBound(t.Context(), p.vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: src.id, VolumeId: vol, Epoch: 1, Mode: active}, src.h.name, eritest.HostAddr(t, cephtest.Shared(t).MonHost)); err != nil {
+	if _, err := eritest.PublishBound(t.Context(), p.vr, eritest.Publish(vol, 11, active), src.h.name, eritest.HostAddr(t, cephtest.Shared(t).MonHost)); err != nil {
 		t.Fatalf("Publish of the source after the abort: %v", err)
 	}
 	obs, _, err := p.rt.FenceObligations(t.Context())
@@ -694,7 +699,7 @@ func TestHandoverAborted(t *testing.T) {
 		}
 	}
 	// A Promote now (the attempt's) finds no target.
-	_, err = p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, 2, dst.h.name))
+	_, err = p.vr.Promote(t.Context(), eritest.Promote(vol, 12, dst.h.name))
 	if status.Code(err) == codes.OK {
 		t.Fatal("a Promote of the aborted target succeeded")
 	}
@@ -725,32 +730,32 @@ func TestHandoverDestinationDies(t *testing.T) {
 	p := newProvider(t)
 	a, b, c := newHost(t, "host-A"), newHost(t, "host-B"), newHost(t, "host-C")
 	vol := p.volume(t, 64<<20)
-	src := p.attach(t, a, vol, 1, active)
+	src := p.attach(t, a, vol, 11, active)
 	if err := tryWrite(src.disk, block(0), 0); err != nil {
 		t.Fatal(err)
 	}
-	dst := p.attach(t, b, vol, 2, target)
+	dst := p.attach(t, b, vol, 12, target)
 	src.unstage(t)
 	if err := p.unpublish(t.Context(), src); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, 2, dst.h.name)); err != nil {
+	if _, err := p.vr.Promote(t.Context(), eritest.Promote(vol, 12, dst.h.name)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.vn.Promote(t.Context(), &volumepluginv1alpha1.PromoteRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: 2}); err != nil {
+	if _, err := b.vn.Promote(t.Context(), &volumepluginv1alpha1.PromoteRequest{AttachmentId: dst.id, VolumeId: vol, Epoch: 12}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tryWrite(dst.disk, block(1), blockSize); err != nil {
 		t.Fatal(err)
 	}
-	// B dies; recovery fences epoch 2.
-	if _, err := p.vr.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 2, Reason: "Manual"}); err != nil {
+	// B dies; recovery fences epoch 12.
+	if _, err := p.vr.Fence(t.Context(), eritest.Fence(vol, 12, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	if err := tryWrite(dst.disk, block(-3), poison); err == nil {
 		t.Fatal("the fenced target writes")
 	}
-	next := p.attach(t, c, vol, 3, active)
+	next := p.attach(t, c, vol, 13, active)
 	if err := tryWrite(next.disk, block(2), 2*blockSize); err != nil {
 		t.Fatalf("the recovered holder's write: %v", err)
 	}
@@ -760,7 +765,7 @@ func TestHandoverDestinationDies(t *testing.T) {
 			t.Fatalf("block %d after the recovery", n)
 		}
 	}
-	if _, err := p.vr.Publish(t.Context(), &volumeruntimev1alpha1.PublishRequest{AttachmentId: src.id, VolumeId: vol, Epoch: 1, Mode: active}); status.Code(err) == codes.OK {
+	if _, err := p.vr.Publish(t.Context(), eritest.Publish(vol, 11, active)); status.Code(err) == codes.OK {
 		t.Fatal("the source was published again")
 	}
 	if bytes.Equal(readImage(t, vol, poison, blockSize), block(-3)) {

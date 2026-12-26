@@ -383,7 +383,7 @@ func TestKrbdUnstageAfterAFence(t *testing.T) {
 	f.dev = device(t, resp)
 	clients := f.clients(t)
 	d := f.cached(t, pattern(1), 0)
-	if _, err := vr.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: f.vol, UpToEpoch: 1, Reason: "Manual"}); err != nil {
+	if _, err := vr.Fence(t.Context(), eritest.Fence(f.vol, 11, "Manual")); err != nil {
 		t.Fatal(err)
 	}
 	_ = d.Close()
@@ -407,7 +407,7 @@ func TestKrbdAFailedMapNeedsNoFence(t *testing.T) {
 	c := cephtest.Shared(t)
 	before := listed(t)
 	unpublish := func(signed ...*corev1alpha1.SignedStatement) error {
-		_, err := vr.Unpublish(t.Context(), &volumeruntimev1alpha1.UnpublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Statements: signed})
+		_, err := vr.Unpublish(t.Context(), eritest.Unpublish(f.vol, 11, signed...))
 		return err
 	}
 	ioctx, err := c.Admin(t).OpenIOContext(c.Pool)
@@ -517,8 +517,11 @@ func newProvidedFixture(t *testing.T) (*krbdFixture, *rbdruntime.Runtime, volume
 	if _, err := vr.CreateVolume(t.Context(), &volumeruntimev1alpha1.CreateVolumeRequest{VolumeId: f.vol, SizeBytes: 16 << 20}); err != nil {
 		t.Fatal(err)
 	}
-	f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: newID("att"), VolumeId: f.vol, Epoch: 1, Mode: active, Host: eritest.Incarnation("h")}
-	pub, err := eritest.PublishBound(t.Context(), vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: f.att(), VolumeId: f.vol, Epoch: 1, Mode: active}, "h", eritest.HostAddr(t, c.MonHost))
+	if err := eritest.Delegate(t.Context(), vr, f.vol); err != nil {
+		t.Fatal(err)
+	}
+	f.req = &volumepluginv1alpha1.StageRequest{AttachmentId: eritest.Attachment(f.vol, 11), VolumeId: f.vol, Epoch: 11, Mode: active, Host: eritest.Incarnation("h")}
+	pub, err := eritest.PublishBound(t.Context(), vr, eritest.Publish(f.vol, 11, active), "h", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}

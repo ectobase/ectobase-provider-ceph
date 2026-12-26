@@ -14,7 +14,6 @@ import (
 
 	"github.com/ceph/go-ceph/rbd"
 
-	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
@@ -98,12 +97,11 @@ func TestKrbdFenceOfAClientThatNobodySees(t *testing.T) {
 	n, _ := newPlugin(t)
 	grant := func(vol string, epoch int64) *volumepluginv1alpha1.StageRequest {
 		t.Helper()
-		att := newID("att")
-		pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: active}, "host-A", eritest.HostAddr(t, c.MonHost))
+		pub, err := eritest.PublishBound(ctx, vr, eritest.Publish(vol, epoch, active), "host-A", eritest.HostAddr(t, c.MonHost))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: epoch, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
+		return &volumepluginv1alpha1.StageRequest{AttachmentId: eritest.Attachment(vol, epoch), VolumeId: vol, Epoch: epoch, Mode: active, Host: eritest.Incarnation("h"), Connection: pub.GetConnection()}
 	}
 	write := func(req *volumepluginv1alpha1.StageRequest) (write func(byte) error, done func()) {
 		t.Helper()
@@ -122,15 +120,19 @@ func TestKrbdFenceOfAClientThatNobodySees(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() {
-			_, _ = vr.Fence(context.Background(), &volumeruntimev1alpha1.FenceRequest{VolumeId: vol, UpToEpoch: 9, Reason: "test"})
+			_, _ = vr.Fence(context.Background(), eritest.Fence(vol, 19, "test"))
+			_ = eritest.TakeBack(context.Background(), vr, vol)
 			_, _ = vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
 		})
+		if err := eritest.Delegate(ctx, vr, vol); err != nil {
+			t.Fatal(err)
+		}
 		return vol
 	}
 	fenced, other := volume(), volume()
-	old := grant(fenced, 1)
+	old := grant(fenced, 11)
 	writeOld, done := write(old)
-	writeOther, _ := write(grant(other, 1))
+	writeOther, _ := write(grant(other, 11))
 	for _, w := range []func(byte) error{writeOld, writeOther} {
 		if err := w(1); err != nil {
 			t.Fatal(err)
@@ -142,7 +144,7 @@ func TestKrbdFenceOfAClientThatNobodySees(t *testing.T) {
 	heal := cutKernel(t)
 	eventually(t, "nobody sees the client", func() bool { return len(sessionsOf(t, m.User)) == 0 && watchersOf(t, fenced) == 0 })
 	forgetLock(t, fenced)
-	if _, err := vr.Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: fenced, UpToEpoch: 1, Reason: "HostLost"}); err != nil {
+	if _, err := vr.Fence(ctx, eritest.Fence(fenced, 11, "HostLost")); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := listed(t)[address+"/0"]; !ok {
@@ -163,7 +165,7 @@ func TestKrbdFenceOfAClientThatNobodySees(t *testing.T) {
 	// Its guest started again there: with the old credential nothing maps, also with a
 	// plugin that does not know it. With a new one it runs.
 	done()
-	letGo := &volumepluginv1alpha1.UnstageRequest{AttachmentId: old.GetAttachmentId(), VolumeId: fenced, Epoch: 1}
+	letGo := &volumepluginv1alpha1.UnstageRequest{AttachmentId: old.GetAttachmentId(), VolumeId: fenced, Epoch: 11}
 	if _, err := n.Unstage(ctx, letGo); err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +178,7 @@ func TestKrbdFenceOfAClientThatNobodySees(t *testing.T) {
 	if _, err := second.Unstage(ctx, letGo); err != nil {
 		t.Error(err)
 	}
-	writeNew, _ := write(grant(fenced, 2))
+	writeNew, _ := write(grant(fenced, 12))
 	if err := writeNew(5); err != nil {
 		t.Errorf("the host with a new credential: %v", err)
 	}

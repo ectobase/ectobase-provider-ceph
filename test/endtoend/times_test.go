@@ -29,12 +29,12 @@ func TestHandoverTimes(t *testing.T) {
 	hosts := []*host{newHost(t, "host-A"), newHost(t, "host-B")}
 	vol := p.volume(t, 64<<20)
 	g := &guest{}
-	cur := p.attach(t, hosts[0], vol, 1, active)
+	cur := p.attach(t, hosts[0], vol, 11, active)
 	g.resume(cur.disk)
 	steps := []string{"Unstage", "Unpublish", "Promote, the provider", "Promote, the plugin", "all"}
 	times := map[string][]time.Duration{}
 	for i := range hops {
-		h, epoch := hosts[(i+1)%2], int64(i+2)
+		h, epoch := hosts[(i+1)%2], int64(i+12)
 		dst := p.attach(t, h, vol, epoch, target)
 		time.Sleep(200 * time.Millisecond)
 		g.pause(t)
@@ -46,7 +46,7 @@ func TestHandoverTimes(t *testing.T) {
 			func() error { return cur.letGo(t.Context()) },
 			func() error { return p.unpublish(t.Context(), cur) },
 			func() error {
-				_, err := p.vr.Promote(t.Context(), eritest.Promote(dst.id, vol, epoch, h.name))
+				_, err := p.vr.Promote(t.Context(), eritest.Promote(vol, epoch, h.name))
 				return err
 			},
 			func() error {

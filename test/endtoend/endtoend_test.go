@@ -19,7 +19,6 @@ import (
 	"testing"
 	"time"
 
-	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumepluginv1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeplugin/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
@@ -74,15 +73,17 @@ func TestImportPublishStageRead(t *testing.T) {
 
 	p, h := newProvider(t), newHost(t, "host-A")
 	vr, vn := p.vr, h.vn
-	vol, att := id("vol"), id("att")
-	held := &attachment{id: att, vol: vol, epoch: 1, h: h}
+	vol := id("vol")
+	att := eritest.Attachment(vol, 11)
+	held := &attachment{id: att, vol: vol, epoch: 11, h: h}
 	deleteVolume := func() error {
 		_, err := vr.DeleteVolume(context.Background(), &volumeruntimev1alpha1.DeleteVolumeRequest{VolumeId: vol})
 		return err
 	}
+	takeBack := func() error { return eritest.TakeBack(context.Background(), vr, vol) }
 	unpublish := func() error { return p.unpublish(context.Background(), held) }
 	unstage := func() error { return held.letGo(context.Background()) }
-	t.Cleanup(func() { _ = deleteVolume() })
+	t.Cleanup(func() { _ = takeBack(); _ = deleteVolume() })
 	t.Cleanup(func() { _ = unpublish() })
 	t.Cleanup(func() { _ = unstage() })
 
@@ -107,8 +108,12 @@ func TestImportPublishStageRead(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	// Publish, authorize the host, then stage the connection it gets.
-	pub, err := eritest.PublishBound(ctx, vr, &volumeruntimev1alpha1.PublishRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE}, "host-A", eritest.HostAddr(t, c.MonHost))
+	// Delegate, and as the cell publish and authorize the host, then stage the
+	// connection it gets.
+	if err := eritest.Delegate(ctx, vr, vol); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := eritest.PublishBound(ctx, vr, eritest.Publish(vol, 11, active), "host-A", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +127,7 @@ func TestImportPublishStageRead(t *testing.T) {
 			t.Fatalf("the authorized key is of type %s, want %s", rbdconn.KeyTypeName(typ), kt)
 		}
 	}
-	st, err := vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 1, Mode: corev1alpha1.GrantMode_GRANT_MODE_ACTIVE, Connection: pub.GetConnection(), Host: eritest.Incarnation("host-A")})
+	st, err := vn.Stage(ctx, &volumepluginv1alpha1.StageRequest{AttachmentId: att, VolumeId: vol, Epoch: 11, Mode: active, Connection: pub.GetConnection(), Host: eritest.Incarnation("host-A")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +158,9 @@ func TestImportPublishStageRead(t *testing.T) {
 	}
 	if err := unpublish(); err != nil {
 		t.Fatalf("Unpublish: %v", err)
+	}
+	if err := takeBack(); err != nil {
+		t.Fatalf("Unpublish that ends the delegation: %v", err)
 	}
 	if err := deleteVolume(); err != nil {
 		t.Fatalf("DeleteVolume: %v", err)
