@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdconn"
@@ -59,20 +60,11 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		if ok, err := rc.Fence(req); err != nil || !ok {
 			return err
 		}
-		ends := holdersUpTo(rc.State(), upTo)
-		for _, att := range rec.raisedUnder(rc.State()) {
-			ends[att] = true
-		}
-		fenced = slices.Sorted(maps.Keys(ends))
+		fenced = rec.endedBy(rc.State(), upTo)
 		if err := r.cut(ctx, l, rec, id, fenced, cause{reason: req.GetReason(), upTo: upTo, assignment: req.GetDelegation().GetAssignmentUid()}, true); err != nil {
 			return err
 		}
-		rec.setSubject(rc)
-		// The targets that ended with a prepared delegation are released there. Their cell
-		// may be lost, and never ask for it.
-		for _, att := range rec.Tracker.ReleasedIDs {
-			rec.release(att)
-		}
+		rec.setFenced(rc)
 		if err := l.save(rec); err != nil {
 			return err
 		}
@@ -89,6 +81,29 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 	}
 	r.log.Info("fenced", "volume", id, "upToEpoch", upTo, "holders", fenced, "reason", req.GetReason())
 	return &volumeruntimev1alpha1.FenceResponse{}, nil
+}
+
+// endedBy are the attachments that a Fence up to upTo ends, once st has it: every holder
+// up to there, and the half promoted targets of a prepared delegation that ended with it.
+func (r *record) endedBy(st *subject.SubjectState, upTo int64) []string {
+	ends := holdersUpTo(st, upTo)
+	for _, att := range r.raisedUnder(st) {
+		ends[att] = true
+	}
+	return slices.Sorted(maps.Keys(ends))
+}
+
+// setFenced puts rc's state in the record after a Fence, or a forced Unfence.
+func (r *record) setFenced(rc *subject.Record) {
+	r.setSubject(rc)
+	if r.Tracker == nil {
+		return // a forced Unfence of a cell that never had the volume
+	}
+	// The targets that ended with a prepared delegation are released there. Their cell
+	// may be lost, and never ask for it.
+	for _, att := range r.Tracker.ReleasedIDs {
+		r.release(att)
+	}
 }
 
 // cause is why clients are cut off, for their obligations (fenceRef).
@@ -116,17 +131,14 @@ type cause struct {
 //     blocklist their owner, which it would want to first.
 //
 // A krbd client has no blocklist latch, and writes again once its entry is gone. So
-// the entries stay, whatever Unfence, DeleteVolume or a restart do, until Ceph shows
-// that no client can write any more (endBlocks), the host says that none is left
-// (releaseClients), or an operator releases them on evidence (ReleaseFence). Nobody
+// the entries stay, whatever DeleteVolume or a restart do, until Ceph shows that no
+// client can write any more (endBlocks), the host says that none is left
+// (releaseClients), or an operator releases them (ReleaseFence, a forced Unfence). Nobody
 // waits for that: an entry in effect owes nothing (limit.go).
 //
 // Those marked before are left alone: their entries may have gone since.
 func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, atts []string, why cause, keep bool) error {
-	atts = slices.DeleteFunc(slices.Clone(atts), func(att string) bool {
-		a := rec.Attachments[att]
-		return a == nil || a.Cut || a.Serial == 0 // without a serial it never had a user
-	})
+	atts = rec.uncut(atts)
 	if len(atts) == 0 {
 		return nil
 	}
@@ -152,6 +164,21 @@ func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, at
 	if err := faults.Hit("rbdruntime.cut.blocked"); err != nil {
 		return err
 	}
+	return r.end(l, rec, id, atts, keep)
+}
+
+// uncut are those of atts that have, or had, a user, and are not marked as cut off.
+func (r *record) uncut(atts []string) []string {
+	return slices.DeleteFunc(slices.Clone(atts), func(att string) bool {
+		a := r.Attachments[att]
+		return a == nil || a.Cut || a.Serial == 0 // without a serial it never had a user
+	})
+}
+
+// end does steps 2 and 3 of cut, and marks atts. Without step 1 it blocks nobody: their
+// clients write on for as long as the OSDs take their tickets. That is for a forced
+// Unfence only.
+func (r *Runtime) end(l *locked, rec *record, id string, atts []string, keep bool) error {
 	// A call that had the lock since may have found no obligation, and give the user
 	// more caps yet. Its RaisePending is not in rec (checkNotEnded).
 	if err := l.held(); err != nil {
@@ -211,7 +238,8 @@ func (r *Runtime) block(ctx context.Context, l *locked, rec *record, id string, 
 }
 
 // breakCutLocks breaks the exclusive locks of the image whose owners state an address
-// of atts, which are blocked.
+// of atts. That by itself blocklists nobody: only a client that takes the lock from its
+// owner does.
 func (r *Runtime) breakCutLocks(ioctx *rados.IOContext, rec *record, id string, atts []string) error {
 	over := map[netip.Addr]bool{}
 	for _, att := range atts {

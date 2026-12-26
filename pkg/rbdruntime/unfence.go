@@ -4,6 +4,7 @@
 package rbdruntime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,17 +14,17 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
+	"github.com/ectobase/ectobase/eri/subject"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 )
 
 // How a Fence ends. What it leaves are its obligations: the blocked addresses of the
 // clients that it cut off. They end by themselves (blockend.go), so Unfence mostly says
 // only what is left. That the host let go of everything (host_let_go) releases none:
 // Ceph shows by itself when a client can write no more, and what the host signs about its
-// clients counts as ever (releaseClients).
+// clients counts as ever (releaseClients). A forced Unfence takes them away.
 
 const (
 	blockStands       = volumeruntimev1alpha1.FenceBlock_FENCE_BLOCK_STANDS
@@ -37,6 +38,8 @@ const (
 //   - ENDS_BY_ITSELF: obligations stand, and Ceph will show when they can go;
 //   - LIFTED: there is none, or the volume is gone.
 //
+// A forced one releases them first (force).
+//
 // While the cluster's fence record is lost it fails: nobody knows what is left.
 func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
@@ -47,9 +50,6 @@ func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.Unfenc
 	id := req.GetVolumeId()
 	if err := validID("volume_id", id); err != nil {
 		return nil, err
-	}
-	if req.GetForced() {
-		return nil, status.Error(codes.Unimplemented, "no Fence can be ended by force yet")
 	}
 	resp := &volumeruntimev1alpha1.UnfenceResponse{Block: blockLifted}
 	err := r.store.withLock(ctx, id, func(l *locked) error {
@@ -73,12 +73,21 @@ func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.Unfenc
 			resp.Block, resp.Message = blockStands, "the Fence is not in effect yet"
 			return nil
 		}
-		if rec.setSubject(rc) {
+		of := r.fencedBy(id, req)
+		switch {
+		case req.GetForced():
+			if err := r.force(ctx, l, rec, rc, o, id, req, of); err != nil {
+				return err
+			}
+			if o, err = r.readFenceRecord(); err != nil {
+				return err
+			}
+		case rec.setSubject(rc):
 			if err := l.save(rec); err != nil {
 				return err
 			}
 		}
-		resp.Block, resp.Message = r.left(o, rec, r.fencedBy(id, req))
+		resp.Block, resp.Message = r.left(o, rec, of)
 		return nil
 	})
 	if errors.Is(err, errNoVolume) {
@@ -89,6 +98,85 @@ func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.Unfenc
 		return nil, r.answer("Unfence", id, req.GetDelegation(), err)
 	}
 	return resp, nil
+}
+
+// force ends the Fence of req, an operator's order, whether or not its clients are gone:
+//
+//  1. the attachments that the Fence ends, and did not cut off yet, lose their users and
+//     their locks of the image, and nobody is blocked (end). Of those that it cut off, the
+//     kept user goes: no block may go while one can log in;
+//  2. the record says so, and that the Fence is lifted, so a late one blocks nobody;
+//  3. the obligations that of selects are released, and their entries go, but for one that
+//     another obligation needs.
+//
+// The call repeated goes on where one died. Then an entry may be left that has no
+// obligation any more; it goes here too, not only with the next audit. A block that was
+// adopted stays (left): whose it is nobody knows, and it may be another Fence's.
+func (r *Runtime) force(ctx context.Context, l *locked, rec *record, rc *subject.Record, o *obligations, id string, req *volumeruntimev1alpha1.UnfenceRequest, of func(*fenceRef) bool) error {
+	upTo := req.GetUpToEpoch()
+	var ended []string
+	// Else the caller has no right to the volume now, and ends what it blocked before.
+	if st := rc.State(); st != nil && st.LiftedUpTo >= upTo {
+		ended = rec.uncut(rec.endedBy(st, upTo))
+	}
+	if err := r.end(l, rec, id, ended, false); err != nil {
+		return err
+	}
+	for _, e := range o.Entries {
+		for _, f := range e.Refs {
+			att, ok := strings.CutPrefix(f.Holder, attachmentHolder(""))
+			if a := rec.Attachments[att]; ok && a != nil && of(f) {
+				if err := r.dropKept(id, att, a); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := faults.Hit("rbdruntime.unfence.revoked"); err != nil {
+		return err
+	}
+	rec.setFenced(rc)
+	if err := l.save(rec); err != nil {
+		return err
+	}
+	if err := faults.Hit("rbdruntime.unfence.recorded"); err != nil {
+		return err
+	}
+	addresses := rec.clientKeys()
+	var ids, drop []string
+	if err := r.store.withObligations(ctx, func(tx *obligationTx) error {
+		ids, drop = nil, nil
+		for key, e := range tx.o.Entries {
+			if len(e.Refs) == 0 && addresses[key] {
+				drop = append(drop, key)
+			}
+			for ref, f := range e.Refs {
+				if of(f) {
+					ids = append(ids, ref)
+				}
+			}
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		slices.Sort(ids)
+		freed, _ := tx.o.release(releaseRecord{At: time.Now().UTC(), Obligations: ids, AsOf: tx.o.Seq, Evidence: EvidenceForced,
+			Note: fmt.Sprintf("the Fence of volume %s up to epoch %d was ended by force (assignment %s)", id, upTo, cmp.Or(req.GetDelegation().GetAssignmentUid(), "none: central"))})
+		drop = append(drop, freed...)
+		return tx.save()
+	}); err != nil {
+		return err
+	}
+	if err := faults.Hit("rbdruntime.unfence.released"); err != nil {
+		return err
+	}
+	removed, kept, err := r.finishRelease(drop)
+	if err != nil {
+		return err
+	}
+	r.log.Warn("an operator ended a Fence by force: a client of it that lives may write beside the next holder", "volume", id, "upToEpoch", upTo,
+		"notBlocked", ended, "obligations", ids, "removed", removed, "kept", kept)
+	return nil
 }
 
 // fencedBy selects the obligations of the Fence of volume id that req is about, and with
@@ -163,8 +251,8 @@ func (r *Runtime) releaseCommand(ids []string, asOf uint64) string {
 	if r.cfg.FenceRecordPool != "" {
 		home = " --fence-record-pool=" + r.cfg.FenceRecordPool
 	}
-	return fmt.Sprintf("ectobase-ceph-volumeprovider fence release --ceph-keyring=PATH --ceph-pool=%s%s --obligation=%s --as-of=%d --evidence=EVIDENCE --note=TEXT (EVIDENCE: %s or %s)",
-		r.cfg.Pool, home, strings.Join(ids, " --obligation="), asOf, EvidenceRebooted, EvidencePhysicallyFenced)
+	return fmt.Sprintf("ectobase-ceph-volumeprovider fence release --ceph-keyring=PATH --ceph-pool=%s%s --obligation=%s --as-of=%d --evidence=EVIDENCE --note=TEXT (EVIDENCE: %s or %s once that is so; %s if nobody can know, and then a client that lives may write again)",
+		r.cfg.Pool, home, strings.Join(ids, " --obligation="), asOf, EvidenceRebooted, EvidencePhysicallyFenced, EvidenceForced)
 }
 
 // clientKeys are the entries for the addresses of r's attachments.

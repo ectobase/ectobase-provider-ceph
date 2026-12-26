@@ -43,9 +43,11 @@ obligation needs; it is refused when an entry of one of them gained an
 obligation after --as-of (list again, and verify that fence too).
 EVIDENCE: unmapped (the attachment's device was unmapped and nothing of it
 is outstanding), rebooted (its host rebooted), physically-fenced (its host
-was fenced at the power or network and restarts under control). A deleted
-user or Host, an expired Lease, elapsed time or a Ready Host are not
-evidence.
+was fenced at the power or network and restarts under control), or forced:
+you know none of that, and take the risk. A fenced client that lives then
+writes again, beside the next holder, and destroys the volume. list shows what
+was forced. A deleted user or Host, an expired Lease, elapsed time or a Ready
+Host are not evidence.
 
 An entry of a standing obligation found missing or shortened is a
 data-integrity incident: FenceIntegrityHealthy is False until you
@@ -139,7 +141,7 @@ func parseAdminFlags(cmd string, verbs, args []string) (*fenceCommand, error) {
 			return nil
 		})
 		fs.Uint64Var(&c.release.AsOf, "as-of", 0, "The record's seq when you listed the obligations (list's \"as of\"; required).")
-		fs.StringVar(&evidence, "evidence", "", "What you verified: unmapped, rebooted or physically-fenced (required).")
+		fs.StringVar(&evidence, "evidence", "", "What you verified: unmapped, rebooted or physically-fenced; or forced, if nothing (required).")
 		fs.StringVar(&c.note, "note", "", "What was verified, how, and by whom (required; recorded).")
 	case "acknowledge":
 		fs.Func("incident", "An incident's id, as incidents shows it; repeatable (required).", func(v string) error {
@@ -242,7 +244,12 @@ func runAdmin(c *fenceCommand, err error, usage string, out, errOut io.Writer) i
 		if err != nil {
 			return fail(err)
 		}
+		forced, err := a.ForcedReleases()
+		if err != nil {
+			return fail(err)
+		}
 		printObligations(out, obs, seq)
+		printForced(out, forced)
 	case "audit":
 		incidents, err := a.AuditFences(ctx)
 		for _, i := range incidents {
@@ -330,6 +337,21 @@ func printObligations(out io.Writer, obs []rbdruntime.FenceObligation, seq uint6
 		}
 		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%v\t%s\t%s\t%s\n", o.ID, o.Pool, o.Volume, cmp.Or(o.Cell, "unknown"), o.Holder, o.Reason, o.UpTo, cmp.Or(o.Assignment, "none"),
 			o.Since.Format(time.RFC3339), o.Entry, until, o.Installed, orNone(o.SharedWith), orNone(o.OpenIncidents), o.Ends)
+	}
+	_ = w.Flush()
+}
+
+// printForced prints the releases that were forced, if any: nobody knew that the clients
+// were gone.
+func printForced(out io.Writer, forced []rbdruntime.ForcedRelease) {
+	if len(forced) == 0 {
+		return
+	}
+	_, _ = fmt.Fprintln(out, "\nforced, without proof that the client was gone:")
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "AT\tOBLIGATIONS\tREMOVED\tNOTE")
+	for _, f := range forced {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", f.At.Format(time.RFC3339), strings.Join(f.Obligations, " "), orNone(f.Removed), f.Note)
 	}
 	_ = w.Flush()
 }

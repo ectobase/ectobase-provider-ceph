@@ -33,10 +33,13 @@ const (
 	// EvidencePhysicallyFenced: the host was fenced independently, at the
 	// power or the network, and restarts under control.
 	EvidencePhysicallyFenced Evidence = "physically-fenced"
+	// EvidenceForced is none: an operator takes the entry away without knowing that the
+	// client is gone. If it lives, it may write beside the next holder.
+	EvidenceForced Evidence = "forced"
 )
 
 // Evidences are the Evidence values, for flags and messages.
-var Evidences = []Evidence{EvidenceUnmapped, EvidenceRebooted, EvidencePhysicallyFenced}
+var Evidences = []Evidence{EvidenceUnmapped, EvidenceRebooted, EvidencePhysicallyFenced, EvidenceForced}
 
 // FenceObligation is one standing fence obligation: one entry owed for
 // one fence of a volume's holder.
@@ -121,6 +124,31 @@ func (r *Runtime) FenceObligations(ctx context.Context) ([]FenceObligation, uint
 	return out, seq, nil
 }
 
+// ForcedRelease is a release that an operator forced (EvidenceForced): nobody knows that
+// the clients are gone.
+type ForcedRelease struct {
+	At          time.Time
+	Obligations []string
+	// Removed are the entries that went with them.
+	Removed []string
+	Note    string
+}
+
+// ForcedReleases are those among the last releases that the record keeps, oldest first.
+func (r *Runtime) ForcedReleases() ([]ForcedRelease, error) {
+	o, err := r.readFenceRecord()
+	if err != nil {
+		return nil, err
+	}
+	var out []ForcedRelease
+	for _, rel := range o.Released {
+		if rel.Evidence == EvidenceForced {
+			out = append(out, ForcedRelease{At: rel.At, Obligations: rel.Obligations, Removed: rel.Removed, Note: rel.Note})
+		}
+	}
+	return out, nil
+}
+
 // FenceRelease is an operator's release of fence obligations.
 type FenceRelease struct {
 	// Obligations are the ids released (FenceObligation.ID).
@@ -154,9 +182,9 @@ var errRelease = errors.New("refusing the release")
 // an obligation after AsOf that the release does not name, for the
 // evidence predates that later fence. It also refuses without a known
 // Evidence, without a note, and an evidence that does not fit an obligation
-// (unmapped is an attachment's). Besides it, only the word of the client's host
-// (releaseClients) and Ceph's own answers (endBlocks) release an obligation: not
-// Unfence, a DeleteVolume, nor time.
+// (unmapped is an attachment's). EvidenceForced fits every one. Besides it, only the word
+// of the client's host (releaseClients), Ceph's own answers (endBlocks) and a forced
+// Unfence release an obligation: not a DeleteVolume, nor time.
 //
 // Before it releases an attachment's obligation it deletes the attachment's user
 // (Fence keeps it), so that no entry goes while the user can log in; a release that
@@ -275,7 +303,7 @@ func (r *Runtime) releasable(ref *fenceRef, evidence Evidence) error {
 			return fmt.Errorf("it is of pool %s: release it with that pool, its attachment's user goes first", ref.Pool)
 		}
 	} else if evidence == EvidenceUnmapped {
-		return fmt.Errorf("evidence %s is an attachment's; %s needs %s or %s", evidence, ref.Holder, EvidenceRebooted, EvidencePhysicallyFenced)
+		return fmt.Errorf("evidence %s is an attachment's; %s needs %s or %s, or is %s", evidence, ref.Holder, EvidenceRebooted, EvidencePhysicallyFenced, EvidenceForced)
 	}
 	return nil
 }
@@ -441,6 +469,9 @@ func (a *Admin) Close() { a.r.cluster.close() }
 func (a *Admin) FenceObligations(ctx context.Context) ([]FenceObligation, uint64, error) {
 	return a.r.FenceObligations(ctx)
 }
+
+// ForcedReleases: see Runtime.ForcedReleases.
+func (a *Admin) ForcedReleases() ([]ForcedRelease, error) { return a.r.ForcedReleases() }
 
 // ReleaseFence: see Runtime.ReleaseFence.
 func (a *Admin) ReleaseFence(ctx context.Context, rel FenceRelease) (FenceReleased, error) {

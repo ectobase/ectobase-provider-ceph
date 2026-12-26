@@ -236,6 +236,9 @@ func TestParseFenceFlags(t *testing.T) {
 		!slices.Equal(r.Obligations, []string{"7-0a1b2c3d", "9-0e0f1011"}) || r.AsOf != 12 || r.Evidence != rbdruntime.EvidenceRebooted || r.Note == "" {
 		t.Fatalf("parsed %+v", c)
 	}
+	if c, err := parseFenceFlags(append([]string{"release"}, append(base, "--obligation=1-aa", "--as-of=1", "--evidence=forced", "--note=n")...)); err != nil || c.release.Evidence != rbdruntime.EvidenceForced {
+		t.Fatalf("a forced release: %+v, %v", c, err)
+	}
 	a, err := parseFenceFlags(append([]string{"acknowledge"}, append(base, "--incident=incident-3-aa", "--note=data checked by ops")...))
 	if err != nil || a.verb != "acknowledge" || !slices.Equal(a.incidents, []string{"incident-3-aa"}) || a.note == "" {
 		t.Fatalf("fence acknowledge: %+v, %v", a, err)

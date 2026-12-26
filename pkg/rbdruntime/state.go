@@ -149,7 +149,8 @@ type attachment struct {
 	// present one last: whoever ends the attachment without its host's clean word
 	// blocks them all. They stay on record after that.
 	Addresses []netip.Addr `json:"addresses,omitempty"`
-	// Cut: the clients at all of Addresses are cut off (Runtime.cut).
+	// Cut: the clients at all of Addresses are cut off (Runtime.cut), or an operator
+	// forced the end of their Fence before that (Unfence): no Fence blocks them any more.
 	Cut bool `json:"cut,omitempty"`
 	// Clients are the client instances (rbdconn.ClientName) seen with a session
 	// of the attachment's user (noteSessions), until its host let go of them.

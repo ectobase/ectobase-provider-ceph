@@ -5,6 +5,7 @@ package rbdruntime
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ectobase/ectobase/eri/eristatus"
 	corev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/core/v1alpha1"
 	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 
@@ -230,7 +232,8 @@ func TestABlockThatNeverEndsByItselfStands(t *testing.T) {
 
 // TestUnfenceAfterALostRecord: while the cluster's fence record is lost nobody knows what
 // is left, not even of a volume that is gone. Made anew, it has the block without its
-// Fence: that stands until an operator releases it, also once the host gave its word.
+// Fence: that stands until a storage operator releases it, also once the host gave its word,
+// and if the Fence is ended by force. The storage operator can force too.
 func TestUnfenceAfterALostRecord(t *testing.T) {
 	c, err := cephtest.StartWith(t.Context(), cephtest.Options{Mons: 1})
 	if err != nil {
@@ -277,6 +280,12 @@ func TestUnfenceAfterALostRecord(t *testing.T) {
 	resolveVolume(t, rt, got.Incident.ID, id)
 
 	expectLeft(t, rt, unfenceReq(id, 11), blockStands, "of a block without its Fence")
+	for range 2 {
+		expectLeft(t, rt, forcedReq(id, 11), blockStands, "of a block without its Fence, by force")
+	}
+	if o, err := rt.readFenceRecord(); err != nil || !o.blocks(address) {
+		t.Fatalf("after a forced Unfence of a block without its Fence: %+v, %v", o, err)
+	}
 	signed, err := letsGo(rt, pub.GetAttachmentId(), id)
 	if err != nil {
 		t.Fatal(err)
@@ -287,11 +296,182 @@ func TestUnfenceAfterALostRecord(t *testing.T) {
 	letGo := unfenceReq(id, 11)
 	letGo.HostLetGo = true
 	message := expectLeft(t, rt, letGo, blockStands, "of a block without its Fence, after the host's word")
-	if err := releaseAsTold(t, rt, message, EvidenceRebooted); err != nil {
+	if err := releaseAsTold(t, rt, message, EvidenceForced); err != nil {
 		t.Fatalf("the command of %q: %v", message, err)
 	}
 	if o, err := rt.readFenceRecord(); err != nil || o.blocks(address) {
 		t.Fatalf("after the release: %+v, %v", o, err)
 	}
+	if forced, err := rt.ForcedReleases(); err != nil || len(forced) != 1 {
+		t.Fatalf("the forced releases on record: %+v, %v; want one", forced, err)
+	}
 	expectLeft(t, rt, letGo, blockLifted, "after the release")
+}
+
+func forcedReq(id string, upTo int64) *volumeruntimev1alpha1.UnfenceRequest {
+	req := unfenceReq(id, upTo)
+	req.Forced = true
+	return req
+}
+
+// expectNextHolder checks that epoch 11 of volume id is over, and that the next holder
+// takes the image's lock and writes.
+func expectNextHolder(t *testing.T, rt *Runtime, id string) {
+	t.Helper()
+	_, err := rt.Publish(t.Context(), publishReq(id, 11, active))
+	expectReason(t, err, eristatus.ReasonFenced, "a Publish at the ended epoch")
+	pub := publishReq(id, 12, active)
+	if _, err := publish(t, rt, pub); err != nil {
+		t.Fatalf("the next holder: %v", err)
+	}
+	lockerWriter(t, authorize(t, rt, bindReq(pub)), id)
+}
+
+// TestAForcedUnfenceTakesTheBlockAway: also with the switch off. The users go, the record
+// says that it was forced, and a late Fence blocks nobody. The blocks of other Fences stay.
+func TestAForcedUnfenceTakesTheBlockAway(t *testing.T) {
+	rt := newRuntime(t)
+	script(rt)
+	rt.cfg.KeepFenceBlocks = true
+	f, key := fencedFixture(t, rt)
+	_, other := fencedFixture(t, rt)
+	id := obligationOf(t, rt, f.vol, attachmentHolder(f.att)).ID
+	for range 2 {
+		expectLeft(t, rt, forcedReq(f.vol, 11), blockLifted, "by force")
+		expectBlocked(t, rt, key, false, "by force")
+	}
+	expectBlocked(t, rt, other, true, "another volume's Fence was ended")
+	if us := usersOf(t, f.att); len(us) != 0 {
+		t.Errorf("the users %v are left", us)
+	}
+	forced, err := rt.ForcedReleases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(slices.DeleteFunc(forced, func(r ForcedRelease) bool { return !slices.Contains(r.Obligations, id) })); n != 1 {
+		t.Errorf("%d forced releases of %s are on record, want 1", n, id)
+	}
+	fence(t, rt, f.vol, "HostLost")
+	expectBlocked(t, rt, key, false, "a Fence that comes late")
+	expectNextHolder(t, rt, f.vol)
+	fenceOK(t, rt, fenceReq(f.vol, 12, "HostLost"), "of the next epoch")
+	expectBlocked(t, rt, obligationOf(t, rt, f.vol, attachmentHolder(attachmentOf(f.vol, 12))).Entry, true, "the next epoch's Fence")
+}
+
+// TestAForcedUnfenceBeforeTheFence: the epoch is over and nobody is blocked, not by the
+// broken lock either. The old client writes on, which is the danger of it, and the next
+// holder is served all the same.
+func TestAForcedUnfenceBeforeTheFence(t *testing.T) {
+	rt := newRuntime(t)
+	f := newBoundFixture(t, rt)
+	releaseLater(t, rt, f.vol)
+	credential := authorize(t, rt, f.req)
+	lockerWriter(t, credential, f.vol)
+	w := writerAs(t, credential, f.vol)
+	expectLeft(t, rt, forcedReq(f.vol, 11), blockLifted, "by force, before the Fence")
+	if us := usersOf(t, f.att); len(us) != 0 {
+		t.Errorf("the users %v are left", us)
+	}
+	expectNextHolder(t, rt, f.vol)
+	fence(t, rt, f.vol, "HostLost")
+	expectLeft(t, rt, unfenceReq(f.vol, 11), blockLifted, "after a late Fence")
+	// Whatever its nonce, and for however long: a client that takes the lock would block so.
+	listed := slices.ContainsFunc(blocklistOf(t), func(e string) bool {
+		ip, err := addrIP(e)
+		return err == nil && ip == addressOf(t, credential)
+	})
+	if obs := obligationsOf(t, rt, f.vol); len(obs) != 0 || listed {
+		t.Errorf("the old client is blocked: %v, obligations %+v", listed, obs)
+	}
+	if err := w.write(); err != nil {
+		t.Errorf("the old client's write: %v, want that nothing stops it", err)
+	}
+}
+
+// TestAForcedUnfenceThatDies: wherever it dies, before the Fence, after it, and after one
+// that died itself. Until it is on record the block stands; from then on a late Fence sets
+// none. Another process finishes it.
+func TestAForcedUnfenceThatDies(t *testing.T) {
+	points := []string{"rbdruntime.cut.revoked", "rbdruntime.release.deleted", "rbdruntime.unfence.revoked", "rbdruntime.unfence.recorded",
+		"rbdruntime.unfence.released", "rbdruntime.entries.removing", "rbdruntime.entries.removed"}
+	reached := map[string]bool{}
+	for start, dies := range map[string]string{"before the Fence": "rbdruntime.cut.read", "after a Fence that died": "rbdruntime.cut.revoked", "after the Fence": ""} {
+		for _, point := range points {
+			t.Run(start+"/"+point, func(t *testing.T) {
+				rt, other := newRuntime(t), newRuntime(t)
+				f := newBoundFixture(t, rt)
+				releaseLater(t, rt, f.vol)
+				key := clientKey(addressOf(t, authorize(t, rt, f.req)))
+				reset := func() {}
+				if dies != "" {
+					reset = faults.Set(dies, func() error { return errors.New("died") })
+				}
+				_, err := rt.Fence(t.Context(), fenceReq(f.vol, 11, "HostLost"))
+				reset()
+				if (err != nil) != (dies != "") {
+					t.Fatalf("the Fence: %v", err)
+				}
+				blocked := isListed(t, rt, key)
+				if blocked != (start != "before the Fence") {
+					t.Fatalf("blocked %s: %v", start, blocked)
+				}
+
+				hit := false
+				reset = faults.Set(point, func() error { hit = true; return errors.New("died") })
+				resp, err := rt.Unfence(t.Context(), forcedReq(f.vol, 11))
+				reset()
+				if hit != (err != nil) {
+					t.Fatalf("the Unfence that died (%v): %v, %v", hit, resp, err)
+				}
+				if hit {
+					reached[point] = true
+					rec, _ := recordOf(t, rt, f.vol)
+					if rec.Tracker.LiftedUpTo < 11 && isListed(t, rt, key) != blocked {
+						t.Fatal("the block went before the volume's record had it")
+					}
+					if rec.Tracker.LiftedUpTo >= 11 {
+						fence(t, other, f.vol, "HostLost")
+						if !blocked && isListed(t, rt, key) {
+							t.Fatal("a late Fence set a block")
+						}
+					}
+				}
+				expectLeft(t, other, forcedReq(f.vol, 11), blockLifted, "repeated")
+				expectBlocked(t, rt, key, false, "repeated")
+				if us := usersOf(t, f.att); len(us) != 0 {
+					t.Errorf("the users %v are left", us)
+				}
+				expectNextHolder(t, other, f.vol)
+			})
+		}
+	}
+	for _, point := range points {
+		if !reached[point] {
+			t.Errorf("no Unfence died at %s", point)
+		}
+	}
+}
+
+// TestACellWithoutTheVolumeForcesItsOwnFenceOnly: its block goes. The next cell's holder,
+// and the epochs, are none of its business.
+func TestACellWithoutTheVolumeForcesItsOwnFenceOnly(t *testing.T) {
+	rt := newRuntime(t)
+	id, d := newDelegated(t, rt, "cell-"+randHex(4))
+	held := cellHolder(t, rt, id, d, 11, testHostAddr)
+	fenceOK(t, rt, &volumeruntimev1alpha1.FenceRequest{VolumeId: id, UpToEpoch: 11, Reason: "HostLost", Delegation: refOf(d)}, "of the cell")
+	key := obligationOf(t, rt, id, attachmentHolder(held.GetAttachmentId())).Entry
+	fenceOK(t, rt, wholeRange(&volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "CellLost"}, d), "of central")
+	next := newDelegation("cell-" + randHex(4))
+	next.BaseEpoch, next.UpToEpoch = d.GetUpToEpoch()+1, 2000
+	delegateAs(t, rt, id, next)
+	runs := cellHolder(t, rt, id, next, 1002, testHostAddr)
+
+	expectLeft(t, rt, &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id, UpToEpoch: 1002, Delegation: refOf(d), Forced: true}, blockLifted, "beyond the cell's range")
+	expectBlocked(t, rt, key, true, "another epoch was named")
+	expectLeft(t, rt, &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id, UpToEpoch: 11, Delegation: refOf(d), Forced: true}, blockLifted, "of the cell's own Fence")
+	expectBlocked(t, rt, key, false, "the cell forced its own")
+	if len(usersOf(t, runs.GetAttachmentId())) != 1 {
+		t.Error("the next cell's holder lost its user")
+	}
+	authorize(t, rt, runs)
 }
