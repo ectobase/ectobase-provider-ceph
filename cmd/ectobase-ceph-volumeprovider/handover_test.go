@@ -124,7 +124,7 @@ func newMoving(t *testing.T, provisioner string, served bool) *moving {
 	// No CA of the test's API servers is the providers': each has a certificate of its own.
 	cfg.cells.Wrap = func(cell string, to *rest.Config) {
 		for _, s := range m.cells {
-			if s.ref.Name == cell {
+			if s.ref.Name == cell && s.cfg != nil {
 				to.CertFile, to.KeyFile, to.CertData, to.KeyData = "", "", s.cfg.CertData, s.cfg.KeyData
 			}
 		}
