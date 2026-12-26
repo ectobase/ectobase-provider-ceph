@@ -80,8 +80,8 @@ func askSize(ioctx *rados.IOContext, header string) error {
 }
 
 // TestAFencedUserIsUseless: with the credential of a fenced attachment nobody gets
-// at the volume, however often the Fence is repeated. The user stays until the
-// host's word, or an operator's, ends the exclusion.
+// at the volume, however often the Fence is repeated. An Unpublish without the host's
+// word leaves the user.
 func TestAFencedUserIsUseless(t *testing.T) {
 	rt := newRuntime(t)
 	f := newBoundFixture(t, rt)
@@ -165,67 +165,54 @@ func TestALateRaiseGivesAFencedHostNothing(t *testing.T) {
 	})
 }
 
-// TestTheUserGoesBeforeItsEntry: whoever ends the exclusion, the fenced user is
+// TestTheUserGoesBeforeItsEntry: when an operator ends the exclusion, the fenced user is
 // deleted first. A crash in between leaves the entry and its obligation, and the
-// call repeated ends both.
+// call repeated ends both. TestAPassThatDies has the same of a pass.
 func TestTheUserGoesBeforeItsEntry(t *testing.T) {
-	for who, end := range map[string]func(t *testing.T, rt *Runtime, f *boundFixture) error{
-		"the host's word": func(t *testing.T, rt *Runtime, f *boundFixture) error {
-			signed, err := saysOf(rt, f.att, f.vol, &corev1alpha1.ReleaseStatement{Outcome: unsure, Settled: true, NoClientLeft: true})
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = rt.Unpublish(t.Context(), unpublishReq(f.vol, 11, signed))
-			return err
-		},
-		"an operator": func(t *testing.T, rt *Runtime, f *boundFixture) error {
-			_, seq, err := rt.FenceObligations(t.Context())
-			if err != nil {
-				t.Fatal(err)
-			}
-			var ids []string
-			for _, o := range obligationsOf(t, rt, f.vol) {
-				ids = append(ids, o.ID)
-			}
-			_, err = rt.ReleaseFence(t.Context(), FenceRelease{Obligations: ids, AsOf: seq, Evidence: EvidenceUnmapped, Note: "test"})
-			return err
-		},
-	} {
-		t.Run(who, func(t *testing.T) {
-			rt := newRuntime(t)
-			f := newBoundFixture(t, rt)
-			releaseLater(t, rt, f.vol)
-			credential := authorize(t, rt, f.req)
-			writerAs(t, credential, f.vol)
-			fence(t, rt, f.vol, "Manual")
-			listed := func() bool { return blockedNow(t, addressOf(t, credential)) }
-			reset := faults.Set("rbdruntime.release.deleted", func() error {
-				if !listed() {
-					t.Error("the entry went before the user")
-				}
-				return errors.New("crash")
-			})
-			err := end(t, rt, f)
-			reset()
-			if err == nil {
-				t.Fatal("the release passed its fault")
-			}
-			if len(usersOf(t, f.att)) != 0 || !listed() || len(obligationsOf(t, rt, f.vol)) == 0 {
-				t.Fatalf("after the crash: users %v, listed %v, obligations %v", usersOf(t, f.att), listed(), obligationsOf(t, rt, f.vol))
-			}
-			if err := end(t, newRuntime(t), f); err != nil {
-				t.Fatalf("the release repeated: %v", err)
-			}
-			if listed() || len(obligationsOf(t, rt, f.vol)) != 0 {
-				t.Fatal("the release repeated left the exclusion")
-			}
-		})
+	rt := newRuntime(t)
+	f := newBoundFixture(t, rt)
+	releaseLater(t, rt, f.vol)
+	end := func(rt *Runtime) error {
+		_, seq, err := rt.FenceObligations(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, o := range obligationsOf(t, rt, f.vol) {
+			ids = append(ids, o.ID)
+		}
+		_, err = rt.ReleaseFence(t.Context(), FenceRelease{Obligations: ids, AsOf: seq, Evidence: EvidenceUnmapped, Note: "test"})
+		return err
+	}
+	credential := authorize(t, rt, f.req)
+	writerAs(t, credential, f.vol)
+	fence(t, rt, f.vol, "Manual")
+	listed := func() bool { return blockedNow(t, addressOf(t, credential)) }
+	reset := faults.Set("rbdruntime.release.deleted", func() error {
+		if !listed() {
+			t.Error("the entry went before the user")
+		}
+		return errors.New("crash")
+	})
+	err := end(rt)
+	reset()
+	if err == nil {
+		t.Fatal("the release passed its fault")
+	}
+	if len(usersOf(t, f.att)) != 0 || !listed() || len(obligationsOf(t, rt, f.vol)) == 0 {
+		t.Fatalf("after the crash: users %v, listed %v, obligations %v", usersOf(t, f.att), listed(), obligationsOf(t, rt, f.vol))
+	}
+	if err := end(newRuntime(t)); err != nil {
+		t.Fatalf("the release repeated: %v", err)
+	}
+	if listed() || len(obligationsOf(t, rt, f.vol)) != 0 {
+		t.Fatal("the release repeated left the exclusion")
 	}
 }
 
 // TestAFencedUserWithoutAClientGoes: a holder of which nobody saw a client is cut off
 // like any other. The user goes with the host's word that nothing was ever staged,
-// and the entry stays for as long as nobody says that no client is left.
+// and the entry stays.
 func TestAFencedUserWithoutAClientGoes(t *testing.T) {
 	rt := newRuntime(t)
 	f := newBoundFixture(t, rt)
@@ -245,6 +232,6 @@ func TestAFencedUserWithoutAClientGoes(t *testing.T) {
 		t.Fatalf("users %v after the host's word", users)
 	}
 	if len(obligationsOf(t, rt, f.vol)) != 1 {
-		t.Fatal("a word without no_client_left ended the block")
+		t.Fatal("the host's word ended the block")
 	}
 }

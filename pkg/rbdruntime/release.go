@@ -182,9 +182,9 @@ var errRelease = errors.New("refusing the release")
 // an obligation after AsOf that the release does not name, for the
 // evidence predates that later fence. It also refuses without a known
 // Evidence, without a note, and an evidence that does not fit an obligation
-// (unmapped is an attachment's). EvidenceForced fits every one. Besides it, only the word
-// of the client's host (releaseClients), Ceph's own answers (endBlocks) and a forced
-// Unfence release an obligation: not a DeleteVolume, nor time.
+// (unmapped is an attachment's). EvidenceForced fits every one. Besides it, only Ceph's
+// own answers (endBlocks) and a forced Unfence release an obligation: not the word of the
+// client's host, nor a DeleteVolume, nor time.
 //
 // Before it releases an attachment's obligation it deletes the attachment's user
 // (Fence keeps it), so that no entry goes while the user can log in; a release that

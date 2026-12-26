@@ -704,8 +704,8 @@ nobody knows; a mapping somebody took; a lost state of the plugin) is
 That stays so, whatever the host says later. The provider stores the outcome with the
 attachment and answers it to core.
 
-**A statement that comes after the Fence** can end the entry, if it still reaches the
-provider (*When an entry goes*).
+**A statement that comes after the Fence** ends no entry (*When an entry goes*). If it still reaches the provider,
+it says how the writes ended.
 
 **A client the plugin cannot name.** The provider sees a client as soon as it has a
 monitor session, the plugin once its mapping exists. A mapping that fails in between
@@ -885,8 +885,8 @@ and ask for the size of its image (`get_size` on `rbd_header.<id>`). It
 reads and writes no data, and cannot map, lock or watch the image. The caps never
 exclude anybody: the entries do. The user is deleted
 - before the entry of its attachment is removed, also when that ends by itself (*When an entry goes*);
-- once the host says that it restarted or knows that it is cut off, if its word still
-  reaches the provider. After the loss of a host it mostly does not;
+- once the host says that it let go cleanly, that it restarted, or that it knows that it is cut off, if its word still
+  reaches the provider. After the loss of a host it mostly does not. The entry stays;
 - with the volume.
 
 It is deleted at once by an integrity incident, and by a
@@ -896,18 +896,16 @@ command for a user that exists.
 
 ### When an entry goes
 
-An entry goes in four cases only:
+An entry goes in three cases only:
 - **by itself**, once Ceph shows that the client can write no more: no OSD takes a ticket
   of it, and none has a connection of it. No host is asked, and nobody has to do anything. It takes
   about 3 to 4 h with Ceph's default ticket lifetime (`auth_service_ticket_ttl`, 1 h; computed), and needs
   Ceph 20.2.4 or later;
-- the attachment's host says, signed, that no client of it is left **and** that Ceph
-  answered every request they had sent (`no_client_left` and `settled`). A fenced host
-  that never went down can say that, and its word has to reach the provider (below). Then it goes at once;
 - an operator releases it on evidence (*Releasing a fence*);
 - an operator forces the end of the Fence (*Ending a Fence by force*).
 
-No Unpublish, DeleteVolume, restart of the provider or passing of time removes one.
+Nothing that a host says removes one, nor does an Unpublish, a DeleteVolume, a restart of the provider or the passing
+of time. So the entry of a live migration's source that let go too late (`--handover-deadline`) stays for these hours too.
 
 **What core sees of it.** Core asks with `Unfence` what is left of a Fence, and has the answer on the Fence object
 (`status.enforcers`, `block` and `message`). The object goes once nothing is left. If the Machine is gone, `EndsByItself` is
@@ -947,7 +945,7 @@ the client (`blocks cannot end by themselves`).
 | `osd` | an OSD does not answer, or refuses the new ticket as it reaches no monitor. Also one that is marked down: its process may live on | the OSD comes back, or `ceph osd purge` once it is gone for good |
 | `connection` | an OSD has a connection of the client | its host lets go of the disk, restarts or goes down. An OSD closes the connection of a host that is gone after `ms_connection_idle_timeout` (15 minutes) |
 | `option` | `osd_discard_disconnected_ops` is off at an OSD, so it may still do what a client asked for that is gone | turn it on (Ceph's default) |
-| `ceph` | Ceph is older than 20.2.4, the monitors do not name three secrets in a row, or the pass failed | an upgrade; else the log says why. Until then only the host's word or an operator ends an entry |
+| `ceph` | Ceph is older than 20.2.4, the monitors do not name three secrets in a row, or the pass failed | an upgrade; else the log says why. Until then only an operator ends an entry |
 | `user` | the client's user can still write: its Fence has not ended yet | core repeats the Fence |
 | `operator` | a range, an entry that a re-established record adopted, or an obligation of a provider before this rule | *Releasing a fence* |
 
@@ -955,11 +953,11 @@ the client (`blocks cannot end by themselves`).
 `volumeprovider.flags`, or under a pool's own `flags`). To end an entry the provider makes the user
 `client.ectobase-fence-ask.*` for one pass, and its key can give the OSDs commands, but read and write no data (*The provider's cephx
 user*). It is needed because only the OSDs know their connections. With
-`--end-fence-blocks=false` no pass runs, and no such user is ever made. Each entry then stays until the client's host says that
-no client of it is left, or an operator releases it. That is safe, but the entries pile up, one for each disk of a lost or
+`--end-fence-blocks=false` no pass runs, and no such user is ever made. Each entry then stays until an operator releases
+it. That is safe, but the entries pile up, one for each disk of a lost or
 crashed host. So watch their number, the gauge `ectobase_ceph_client_blocks` (for the whole cluster), and release them by
 hand: `fence list` shows each with its id, and `fence release` ends it on evidence (*Releasing a fence*).
-**Every Fence then waits** for the host's signed word about its clients or for an operator: `Unfence` answers `Stands`, and the Fence
+**Every Fence then waits** for an operator: `Unfence` answers `Stands`, and the Fence
 object stays. A namespace that has one cannot be deleted before that either. A Ceph before 20.2.4 has the same effect.
 `ectobase_ceph_fence_removal_held` has no values then. The switch counts for the entries of the provider's own pool, so set
 it for every VolumePool on the cluster. If a provider was killed in a pass just before it was switched off, its user
@@ -968,13 +966,6 @@ is left: `ceph auth ls` shows it, `ceph auth rm` removes it.
 **A host that comes back after its entry is gone** can write nothing with its old connection to the disk, and hears nothing either. The old
 device on it hangs until the host reboots.
 
-**When the host's word still reaches the provider.** Core carries it on the attachment's
-grant, so only while there is one:
-
-| Case | The host's word after the Fence |
-|---|---|
-| A live migration whose source was fenced because it let go too late (`--handover-deadline`) | counts: the source's grant waits for its host |
-| A lost host | **reaches nobody** once the cell has cut the host off and recovers the Machine: from then on core does not wait for that host. The entry and the user stay until the entry ends by itself |
 
 So each disk whose attachment did not end cleanly leaves an entry for some hours: a
 crashed or lost host leaves one for each disk that was attached there. A
@@ -1390,9 +1381,8 @@ both the claim and the record hides the loss).
 ### Releasing a fence
 
 An obligation is released only on evidence that its fenced client can no longer
-write. The provider finds it by itself in two cases (*When an entry goes*). The release history has them as
-`no-ticket-no-connection` (every OSD showed it) and `host-statement` (the client's host said it in a settled
-release statement). So you have to act only on an entry that is held
+write. The provider finds it by itself once every OSD shows it (*When an entry goes*). The release history has that as
+`no-ticket-no-connection`. So you have to act only on an entry that is held
 (`ectobase_ceph_fence_removal_held`), or to be quicker.
 
 | Evidence | Releases? |
@@ -1402,7 +1392,7 @@ release statement). So you have to act only on an entry that is held
 | the Host's Lease expired | no |
 | the blocklist duration elapsed | no |
 | the Host Ready again | no |
-| the host's settled release statement | yes, by the provider: that attachment's, for the clients it names |
+| the host's release statement, also that no client is left | no |
 | `unmapped`: the old attachment's device verified unmapped on its host, and none of its operations outstanding | yes (an `attachment/` obligation only) |
 | `rebooted`: a verified reboot that eliminated the old kernel client, **and** no OSD has a connection of it (below) | yes |
 | `physically-fenced`: the host fenced independently (power, network), with a controlled restart, **and** no OSD has a connection of it (below) | yes |
@@ -1533,7 +1523,7 @@ In the Ceph cluster:
 
 | State | Removed when, and by whom | If it stays |
 |---|---|---|
-| Block of a cut-off attachment, on Ceph's blocklist and in the fence record | by the provider, about 3 to 4 h later with Ceph's default ticket lifetime, once every OSD shows that the client can write no more. Earlier if the attachment's host says that its client is gone: *When an entry goes*. With `--end-fence-blocks=false` only by the host's word or an operator. The Fence object in core stays as long | `ectobase_ceph_fence_removal_held` says what holds it. **An OSD that is down for good holds all of them** until it is purged. An operator can release one: *Releasing a fence* |
+| Block of a cut-off attachment, on Ceph's blocklist and in the fence record | by the provider, about 3 to 4 h later with Ceph's default ticket lifetime, once every OSD shows that the client can write no more: *When an entry goes*. With `--end-fence-blocks=false` only by an operator. The Fence object in core stays as long | `ectobase_ceph_fence_removal_held` says what holds it. **An OSD that is down for good holds all of them** until it is purged. An operator can release one: *Releasing a fence* |
 | cephx user of an attachment | by the provider, as the attachment is released. A Fence keeps it, without access to data, until just before the block goes, or until the volume is deleted | `ceph auth ls` shows it as `client.ecto-<attachment>.<n>` |
 | Record of a volume (`volume.<id>` in the namespace `_ectobase-system`) | with the volume, by `DeleteVolume` | never edit it |
 | Entry of an ended attachment in that record, about 420 bytes | by the provider, at a later Publish or Unpublish, once its epoch is over, its user is gone and no block stands for it. The last two writers stay | an entry whose block stands goes after the block: *Releasing a fence*. **One that ended with its host's `UNSURE`** (the host restarted, or the client was cut off) stays with the volume, as a repeated `Unpublish` has to answer the same |

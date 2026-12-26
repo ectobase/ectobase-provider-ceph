@@ -6,7 +6,6 @@ package rbdruntime
 import (
 	"context"
 	"crypto/x509"
-	"fmt"
 	"net/netip"
 	"slices"
 	"time"
@@ -29,9 +28,9 @@ import (
 // until its tickets expire, so its credential's end ends nothing. A holder ends
 //   - released: the VolumePlugin of its host says, signed, that it let go
 //     (eri/statement). Its users are deleted, and nothing is blocklisted;
-//   - fenced: Fence cut its clients off (fence.go). The entry stays until an
-//     operator releases it (ReleaseFence), or a statement says that no client is
-//     left and that Ceph answered all they had sent. It waits for neither;
+//   - fenced: Fence cut its clients off (fence.go). No statement ends the entry: it
+//     goes once Ceph shows that the client can write no more (blockend.go), or an
+//     operator releases it (ReleaseFence);
 //   - over: the host says that it restarted since, and cannot know whether every
 //     write arrived. The binding's clients are cut off (Runtime.cut), and then the
 //     holder is released as excluded. So it is if the host says that Ceph had cut
@@ -55,16 +54,9 @@ import (
 func (a *attachment) given() bool { return a.Binding != nil && a.Binding.Given }
 
 // holder is attachment att, a, of volume as a statement about it has to name it.
-//
-// The entries for its addresses are among the clients that "no client is left"
-// covers: only that word ends them, as they stand for clients nobody saw too.
 func (a *attachment) holder(volume, att string) statement.Holder {
-	hosts := slices.Clone(a.HostClients)
-	for _, ip := range a.Addresses {
-		hosts = append(hosts, clientEntry(ip))
-	}
 	return statement.Holder{VolumeID: volume, AttachmentID: att, Epoch: a.Epoch, BindingRevision: a.Binding.Revision,
-		HostName: a.Binding.HostName, HostUID: a.Binding.HostUID, Generation: a.Binding.Generation, Clients: a.Clients, HostClients: hosts}
+		HostName: a.Binding.HostName, HostUID: a.Binding.HostUID, Generation: a.Binding.Generation, Clients: a.Clients, HostClients: a.HostClients}
 }
 
 // cellCA returns the CA whose certificates speak for the hosts of cell; nil, for
@@ -121,13 +113,9 @@ func (r *Runtime) letGo(ctx context.Context, l *locked, rec *record, id, att str
 	if err != nil {
 		return callerOwn{err}
 	}
-	// An incident may have cut them off.
 	gone := st.GetClients()
 	if st.GetNoClientLeft() {
 		gone = slices.Concat(gone, holder.HostClients)
-	}
-	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
-		return err
 	}
 	if a.couldWrite() {
 		if err := r.noteDeadLocks(l.ioctx, rec, id, att, gone); err != nil {
@@ -296,26 +284,23 @@ func (r *Runtime) breakDeadLocks(ioctx *rados.IOContext, rec *record, id, att st
 }
 
 // late takes statements about attachment att, which was fenced or released
-// before: it ends the obligations of the clients they say are gone, and notes
-// what they say of its writes. The caller saves the record.
-func (r *Runtime) late(ctx context.Context, rec *record, id, att string, signed []*corev1alpha1.SignedStatement) error {
+// before: it notes what they say of its writes, and ends no obligation. The caller
+// saves the record.
+func (r *Runtime) late(rec *record, id, att string, signed []*corev1alpha1.SignedStatement) error {
 	a := rec.Attachments[att]
 	if a == nil || !a.given() || len(signed) == 0 {
 		return nil
 	}
 	roots, now, holder := r.cellCA(a.Binding.CellUID), time.Now(), a.holder(id, att)
-	outcome, gone := statement.Late(signed, roots, now, holder)
+	outcome, _ := statement.Late(signed, roots, now, holder)
 	// Nothing takes back that every write is in the volume, nor that nobody knows it.
 	if had := a.outcome(); !a.Over && outcome != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSPECIFIED &&
 		had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_FLUSHED && had != corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_NEVER_STAGED {
 		a.Outcome = outcome.String()
 	}
-	if err := r.releaseClients(ctx, id, att, a, gone); err != nil {
-		return err
-	}
 	if a.UserKept && (a.clean() || statement.Reason(signed, roots, now, holder) != corev1alpha1.UnsureReason_UNSURE_REASON_UNSPECIFIED) {
-		// It had no client on record, or an operator released the last. Or the host
-		// has restarted, or learned that it is cut off: it needs the user no more.
+		// The host let go, has restarted, or learned that it is cut off: it needs the
+		// user no more. Otherwise the user goes with the entry.
 		return r.dropKept(id, att, a)
 	}
 	return nil
@@ -358,71 +343,6 @@ func (r *record) said(id, att string) error {
 	}
 	rc.Said(att, a.Binding.Revision, a.outcome())
 	r.setSubject(rc)
-	return nil
-}
-
-// EvidenceHostStatement is not an operator's: the host's plugin signed that the
-// client is gone, and that Ceph answered every request it had sent.
-const EvidenceHostStatement Evidence = "host-statement"
-
-// releaseClients releases the obligations of attachment att, a, of volume id for
-// the clients gone, and no other: not another holder's for the same address, nor
-// one for a range. The attachment's users are deleted first, so that no
-// entry goes while one can log in. What a crash leaves, the repeated call finds
-// again; an entry without an obligation is the auditor's.
-func (r *Runtime) releaseClients(ctx context.Context, id, att string, a *attachment, gone []string) error {
-	keys := map[string]bool{}
-	for _, c := range gone {
-		if key, err := entryKey(false, c); err == nil {
-			keys[key] = true
-		}
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	theirs := func(o *obligations) []string {
-		var ids []string
-		for key := range keys {
-			e := o.Entries[key]
-			if e == nil || e.Range {
-				continue
-			}
-			for ref := range e.Refs {
-				if f := e.Refs[ref]; f.Pool == r.cfg.Pool && f.Volume == id && f.Holder == attachmentHolder(att) {
-					ids = append(ids, ref)
-				}
-			}
-		}
-		slices.Sort(ids)
-		return ids
-	}
-	// Most releases find none: no lock of the record that every cell shares.
-	o, err := r.readFenceRecord()
-	if err != nil {
-		return err
-	}
-	if len(theirs(o)) == 0 {
-		return nil
-	}
-	if err := r.dropKept(id, att, a); err != nil {
-		return err
-	}
-	var ids, drop []string
-	if err := r.store.withObligations(ctx, func(tx *obligationTx) error {
-		if ids = theirs(tx.o); len(ids) == 0 {
-			return nil
-		}
-		drop, _ = tx.o.release(releaseRecord{At: time.Now().UTC(), Obligations: ids, AsOf: tx.o.Seq, Evidence: EvidenceHostStatement,
-			Note: fmt.Sprintf("host %s (%s) said that the clients of attachment %s of volume %s are gone", a.Binding.HostName, a.Binding.HostUID, att, id)})
-		return tx.save()
-	}); err != nil {
-		return err
-	}
-	removed, kept, err := r.finishRelease(drop)
-	if err != nil {
-		return err
-	}
-	r.log.Info("released fence obligations on the host's word", "volume", id, "attachment", att, "obligations", ids, "removed", removed, "kept", kept)
 	return nil
 }
 

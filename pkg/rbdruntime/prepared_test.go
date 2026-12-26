@@ -190,7 +190,7 @@ func TestAHalfPromotedTargetOfAnotherCell(t *testing.T) {
 			w.expectCutOff(t, name)
 			expectUseless(t, c.credential, c.vol, name)
 			// Its host may never come back to say anything: the cell needs no word of it.
-			// The block stays all the same, until that host says that no client is left.
+			// The block stays all the same, also if that host says that no client is left.
 			had := len(obligationsOf(t, c.rt, c.vol))
 			if had == 0 {
 				t.Fatal("no obligation for the target's client")
@@ -218,8 +218,8 @@ func TestAHalfPromotedTargetOfAnotherCell(t *testing.T) {
 			if _, err := c.rt.Unpublish(t.Context(), word); err != nil {
 				t.Fatal(err)
 			}
-			if left := obligationsOf(t, c.rt, c.vol); len(left) > 0 {
-				t.Fatalf("obligations left after the host's word: %v", left)
+			if now := len(obligationsOf(t, c.rt, c.vol)); now != had {
+				t.Fatalf("%d obligations after the host's word, %d before", now, had)
 			}
 			if _, err := c.rt.Unpublish(t.Context(), baseRelease(c.vol, c.from)); err != nil {
 				t.Fatalf("the release of the first base grant: %v", err)

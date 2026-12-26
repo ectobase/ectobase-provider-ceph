@@ -23,8 +23,7 @@ import (
 // How a Fence ends. What it leaves are its obligations: the blocked addresses of the
 // clients that it cut off. They end by themselves (blockend.go), so Unfence mostly says
 // only what is left. That the host let go of everything (host_let_go) releases none:
-// Ceph shows by itself when a client can write no more, and what the host signs about its
-// clients counts as ever (releaseClients). A forced Unfence takes them away.
+// Ceph shows by itself when a client can write no more. A forced Unfence takes them away.
 
 const (
 	blockStands       = volumeruntimev1alpha1.FenceBlock_FENCE_BLOCK_STANDS

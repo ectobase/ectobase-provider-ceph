@@ -32,8 +32,8 @@ import (
 // holds the image's exclusive lock. So every entry that cuts off an
 // attachment's client, or a lost host, is added with the latest expiry
 // Ceph represents (2106-02-07T06:28:15Z, cephLatest), and stays until the client can
-// no longer write: Ceph shows it (blockend.go), its host says it (releaseClients), or
-// an operator releases it on evidence (ReleaseFence). Each entry is owed by one or more fence obligations,
+// no longer write: Ceph shows it (blockend.go), or an operator releases it on evidence
+// (ReleaseFence). Each entry is owed by one or more fence obligations,
 // recorded durably before the entry is added, in the cluster's one fence
 // record (home.go): every VolumePool's provider on the cluster shares it,
 // as they share the blocklist. Each obligation has an immutable id; the

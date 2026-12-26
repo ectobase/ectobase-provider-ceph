@@ -107,8 +107,8 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 // restarted since, or was cut off (letGo). An attachment
 // that is fenced or released already, or that no host was given a credential for,
 // needs no
-// statement; one that comes all the same ends the obligations of the clients it
-// says are gone. Neither does a migration target that no Promote began to give
+// statement; one that comes all the same may say how its writes ended, and ends no
+// obligation. Neither does a migration target that no Promote began to give
 // write access (attachment.neverRaised): its host may be lost, and its credential
 // can change nothing (rbdconn.Caps).
 //
@@ -172,14 +172,13 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			err := r.letGo(ctx, l, rec, id, att, req.GetStatements(), !reader)
 			if a := rec.Attachments[att]; reader && slices.Contains([]string{eristatus.ReasonReleaseRequired, eristatus.ReasonReleaseUnsure}, eristatus.Reason(err)) {
 				r.log.Info("a migration target that never could write is released without its host's word", "volume", id, "attachment", att, "clients", a.Clients)
-				// Nobody has to exclude them. What an incident excluded stays, until
-				// the host lets go of it.
+				// Nobody has to exclude them. What an incident excluded stays.
 				a.Clients, err = nil, nil
 			}
 			if err != nil {
 				return err
 			}
-		} else if err := r.late(ctx, rec, id, att, req.GetStatements()); err != nil {
+		} else if err := r.late(rec, id, att, req.GetStatements()); err != nil {
 			return err
 		}
 		if req.GetEndsDelegation() != nil {

@@ -81,25 +81,3 @@ func TestNoClientLeftIsTheHostsOwn(t *testing.T) {
 		t.Fatalf("a client of the host is not covered: %+v", other)
 	}
 }
-
-// TestNoClientLeftEndsAFence: a Fence of a client that the host cannot name ends
-// with the host's word once it is back, with no entry left.
-func TestNoClientLeftEndsAFence(t *testing.T) {
-	rt := newRuntime(t)
-	f := newBoundFixture(t, rt)
-	releaseLater(t, rt, f.vol)
-	seenOnce(t, rt, f.req)
-	address := addressOf(t, authorize(t, rt, f.req))
-	fence(t, rt, f.vol, "Manual")
-	for _, settled := range []bool{false, true} {
-		if err := f.unpublish(t, f.noneLeft(t, unsure, settled)); err != nil {
-			t.Fatal(err)
-		}
-		if on := blockedNow(t, address); on == settled {
-			t.Errorf("after a word that is settled %v, %s is blocklisted %v", settled, address, on)
-		}
-		if left := obligationsOf(t, rt, f.vol); (len(left) == 0) != settled {
-			t.Errorf("after a word that is settled %v the obligations are %+v", settled, left)
-		}
-	}
-}

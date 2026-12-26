@@ -142,16 +142,14 @@ provider never removes an entry an obligation needs, not even to lengthen
 a shorter one (that would unfence its client for an OSD map epoch). An entry
 goes by itself once every OSD shows that it takes no ticket of the client any more and has no
 connection of it, about 3 to 4 h later with Ceph's defaults (Ceph 20.2.4 or later). It goes
-earlier when the client's host says, signed, that the client is gone and Ceph has
-answered all it had sent, or when an
-operator releases it by id on evidence that
+earlier only when an operator releases it by id on evidence that
 the client can no longer write (the device unmapped, or the host down and no
 OSD with a connection of it left): `ectobase-ceph-volumeprovider fence release`, refused
 when the entry gained a newer obligation since the operator listed it.
 Unfence says what is left of a Fence, and when it is forced it takes the
 Fence's entries away at once, whether or not the clients are gone: that is an
 operator's last resort, as a client that lives then writes beside the next
-holder. Unpublish, DeleteVolume, a restart, a deleted user or Host and
+holder. The host's word, Unpublish, DeleteVolume, a restart, a deleted user or Host and
 time release nothing. The provider checks every obligation's entry at
 startup and every minute: one removed or shortened out of band (which
 nothing can prevent, only detect) is a data-integrity incident (logged, a

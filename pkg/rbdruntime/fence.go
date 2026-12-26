@@ -124,17 +124,17 @@ type cause struct {
 //     (block). From here on none of their clients writes, whether it ever had a
 //     session or not;
 //  2. their users are revoked. With keep, the one whose key a host has stays, without
-//     access to any data, until the entry goes, or its host says that it let go: a
-//     host that comes back needs it to learn that it is excluded
+//     access to any data, until the entry goes, or its host says that it needs it no
+//     more (late): a host that comes back needs it to learn that it is excluded
 //     (rbdconn.ExcludedCaps). The entries exclude it, never the caps;
 //  3. their exclusive locks of the image are broken: the next holder's client may not
 //     blocklist their owner, which it would want to first.
 //
 // A krbd client has no blocklist latch, and writes again once its entry is gone. So
 // the entries stay, whatever DeleteVolume or a restart do, until Ceph shows that no
-// client can write any more (endBlocks), the host says that none is left
-// (releaseClients), or an operator releases them (ReleaseFence, a forced Unfence). Nobody
-// waits for that: an entry in effect owes nothing (limit.go).
+// client can write any more (endBlocks), or an operator releases them (ReleaseFence, a
+// forced Unfence). Nothing that a host says ends one. Nobody waits for that: an entry in
+// effect owes nothing (limit.go).
 //
 // Those marked before are left alone: their entries may have gone since.
 func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, atts []string, why cause, keep bool) error {
