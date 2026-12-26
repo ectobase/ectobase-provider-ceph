@@ -634,6 +634,8 @@ spec:
             - "--blocklist-duration=2h30m"
             - "--call-timeout=30s"
             - "--capacity=100Gi"
+            - "--cell-api-burst=100"
+            - "--cell-api-qps=50"
             - "--cell-certificate-dir=/etc/ectobase/cell-certificate"
             - "--ceph-conf=/etc/ceph/ceph.conf"
             - "--ceph-keyring=/etc/ceph/keyring"

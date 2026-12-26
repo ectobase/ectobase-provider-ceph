@@ -49,7 +49,8 @@ volumeprovider:
   #   namespaces: in those of secretNamespaces (a RoleBinding each);
   #   cluster:    in every namespace, the Secrets of central's own
   #               components too;
-  #   none:       nowhere: an import with a pull Secret fails.
+  #   none:       nowhere: a Volume with a pull Secret waits
+  #               (SourcePullFailed).
   # The default, namespaces with none listed, reads no Secret: list the
   # tenant namespaces whose Volumes import from a private registry.
   secretAccess: namespaces
@@ -70,6 +71,9 @@ volumeprovider:
     attachment-key-type: ""
     blocklist-duration: 2h30m
     call-timeout: 30s
+    # Requests a second to the API of each cell (cell-api-burst at once).
+    cell-api-burst: 100
+    cell-api-qps: 50
     capacity: ""
     ceph-pool: ""
     ceph-user: admin

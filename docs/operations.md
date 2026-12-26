@@ -35,8 +35,10 @@ Both are supported, for each part.
     `volumeprovider.secretNamespaces`, through a RoleBinding each; `cluster`
     in every namespace (central's own Secrets too); `none` nowhere. The
     default lists no namespace, so it reads no Secret: a Volume with a
-    pull Secret outside the list is not created; the volumeprovider retries
-    it, logging the `forbidden` error, until its namespace is listed.
+    pull Secret outside the list is not created. It waits with
+    `Ready=False/SourcePullFailed` ("the provider may not read it") until its
+    namespace is listed. If a namespace is taken off the list, an import that
+    runs there goes on, but its Volume waits in the same way.
     Listing only the tenant namespaces that import from private registries
     keeps a compromised volumeprovider from reading every Secret of central.
   - The cells: the volumeproviders keep those they know in the ConfigMap
@@ -414,7 +416,7 @@ instance).
 | `--fence-obligation-limit` | `1000` | how many fence obligations may be outstanding for one cell before it gets no new authority (*A cell's limit*) |
 
 The other core flags (`--kubeconfig`, `--pool-labels`, `--reachable-from`,
-`--resync-interval`, `--call-timeout`, `--leader-elect`,
+`--resync-interval`, `--call-timeout`, `--cell-api-qps`, `--cell-api-burst`, `--leader-elect`,
 `--leader-election-namespace`, `--provider-lease-namespace`,
 `--metrics-bind-address`) keep core's meaning; `--provider-lease-namespace`
 is core's controller manager's; `--leader-election-namespace` defaults to `ectobase-providers`,
