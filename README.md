@@ -148,7 +148,10 @@ operator releases it by id on evidence that
 the client can no longer write (the device unmapped, or the host down and no
 OSD with a connection of it left): `ectobase-ceph-volumeprovider fence release`, refused
 when the entry gained a newer obligation since the operator listed it.
-Unfence, Unpublish, DeleteVolume, a restart, a deleted user or Host and
+Unfence says what is left of a Fence, and when it is forced it takes the
+Fence's entries away at once, whether or not the clients are gone: that is an
+operator's last resort, as a client that lives then writes beside the next
+holder. Unpublish, DeleteVolume, a restart, a deleted user or Host and
 time release nothing. The provider checks every obligation's entry at
 startup and every minute: one removed or shortened out of band (which
 nothing can prevent, only detect) is a data-integrity incident (logged, a
