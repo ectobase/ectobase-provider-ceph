@@ -101,9 +101,7 @@ func TestFence(t *testing.T) {
 	if _, err := publish(t, rt, publishReq(id, 12, active)); err != nil {
 		t.Fatalf("Publish above the watermark: %v", err)
 	}
-	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
-		t.Fatal(err)
-	}
+	unfence(t, rt, unfenceReq(id, 11))
 	_, err = rt.Publish(t.Context(), publishReq(id, 11, active))
 	expectReason(t, err, eristatus.ReasonFenced, "Publish at the fenced epoch after Unfence")
 }
@@ -112,10 +110,10 @@ func TestFenceRefusals(t *testing.T) {
 	rt := newRuntime(t)
 	_, err := rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: newVolumeID(t), UpToEpoch: 1})
 	expectCode(t, err, codes.NotFound, "Fence of an unknown volume")
-	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: newVolumeID(t)}); err != nil {
-		t.Fatalf("Unfence of an unknown volume: %v", err)
-	}
+	expectLeft(t, rt, unfenceReq(newVolumeID(t), 11), blockLifted, "Unfence of an unknown volume")
 	id := newReadyVolume(t, rt)
+	_, err = rt.Unfence(t.Context(), unfenceReq(id, 0))
+	expectCode(t, err, codes.InvalidArgument, "Unfence without an epoch")
 	_, err = rt.Fence(t.Context(), &volumeruntimev1alpha1.FenceRequest{VolumeId: id, Reason: "Manual"})
 	expectCode(t, err, codes.InvalidArgument, "central's Fence(0)")
 }
@@ -216,9 +214,7 @@ func TestUnfenceBringsNoHolderBack(t *testing.T) {
 	if _, err := rt.Fence(t.Context(), fenceReq(id, 11, "Manual")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
-		t.Fatal(err)
-	}
+	unfence(t, rt, unfenceReq(id, 11))
 	_, err := publishBound(rt, publishReq(id, 11, active))
 	expectReason(t, err, eristatus.ReasonFenced, "the fenced holder's repeated Publish after Unfence")
 	expectUseless(t, old, id, "after Unfence")

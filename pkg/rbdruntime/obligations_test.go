@@ -139,9 +139,7 @@ func TestFenceObligationsOutliveEverythingButARelease(t *testing.T) {
 	addr := openClient(t, rt, key, id)
 	releaseLater(t, rt, id)
 	fence(t, rt, id, "Manual")
-	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: id}); err != nil {
-		t.Fatal(err)
-	}
+	unfence(t, rt, unfenceReq(id, 11))
 	if err := unpublish(rt, att, id); err != nil {
 		t.Fatal(err)
 	}

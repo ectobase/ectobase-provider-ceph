@@ -61,6 +61,7 @@ type Runtime struct {
 	// (Config.ExperimentalWriterHandoff, on a qualified cluster).
 	writerHandoff bool
 	rangeCheck    rangeCheck
+	cephCheck     cephCheck
 }
 
 // New connects to Ceph and returns a Runtime. Close it.

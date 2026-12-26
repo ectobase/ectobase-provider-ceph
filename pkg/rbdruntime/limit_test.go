@@ -113,7 +113,7 @@ func TestFenceObligationLimit(t *testing.T) {
 	if n := len(obligationsOf(t, rt, running)); n != 0 {
 		t.Errorf("the Unpublish on the host's word left %d obligations", n)
 	}
-	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: full}); err != nil {
+	if _, err := rt.Unfence(t.Context(), &volumeruntimev1alpha1.UnfenceRequest{VolumeId: full, UpToEpoch: 10}); err != nil {
 		t.Errorf("central's Unfence: %v", err)
 	}
 	if _, err := rt.Unpublish(t.Context(), baseRelease(running, runningD)); err != nil {

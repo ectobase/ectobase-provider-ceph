@@ -320,41 +320,5 @@ func imageLockers(ioctx *rados.IOContext) (string, []imageClient, error) {
 	return header, out, nil
 }
 
-// Unfence ends nothing here: a fence obligation stands until its client can write no
-// more (endBlocks), and the watermark is never lowered.
-// The volume's record still judges whose call it is.
-func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
-	}
-	defer end()
-	id := req.GetVolumeId()
-	if err := validID("volume_id", id); err != nil {
-		return nil, err
-	}
-	err := r.store.withLock(ctx, id, func(l *locked) error {
-		if l.rec == nil {
-			return errNoVolume
-		}
-		rc, err := l.rec.subject(id)
-		if err != nil {
-			return err
-		}
-		_, err = rc.Unfence(req)
-		return err
-	})
-	if errors.Is(err, errNoVolume) {
-		if req.GetDelegation() == nil {
-			return &volumeruntimev1alpha1.UnfenceResponse{}, nil
-		}
-		return nil, status.Errorf(codes.NotFound, "volume %s not found", id)
-	}
-	if err != nil {
-		return nil, r.answer("Unfence", id, req.GetDelegation(), err)
-	}
-	return &volumeruntimev1alpha1.UnfenceResponse{}, nil
-}
-
 // bareAddr strips an address's messenger type (rbdconn.BareAddr).
 func bareAddr(addr string) string { return rbdconn.BareAddr(addr) }
