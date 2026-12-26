@@ -65,7 +65,7 @@ type moving struct {
 
 // movingCell is a cell of a moving volume. Its hosts are at address.
 type movingCell struct {
-	client.Client // its API's, or nil if the provider does not serve it
+	client.Client // its API's
 	cfg           *rest.Config
 	ref           runtimev1alpha1.CellObjectReference
 	ca            *eritest.Cell
@@ -73,8 +73,8 @@ type movingCell struct {
 }
 
 // newMoving returns an Available volume, with the volumeprovider running for central and the
-// cells: cell-a and cell-b, or, if they are not served, cell-a, which does not answer.
-func newMoving(t *testing.T, provisioner string, served bool) *moving {
+// cells.
+func newMoving(t *testing.T, provisioner string, cells ...string) *moving {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Fatal("KUBEBUILDER_ASSETS is not set: run the tests with make test")
@@ -99,9 +99,8 @@ func newMoving(t *testing.T, provisioner string, served bool) *moving {
 	if err := registerPool(ctx, registering, pool, provider.Name); err != nil {
 		t.Fatal(err)
 	}
-	m.cells = append(m.cells, m.newCell("cell-a", 1, served))
-	if served {
-		m.cells = append(m.cells, m.newCell("cell-b", 2, served))
+	for i, name := range cells {
+		m.cells = append(m.cells, m.newCell(name, i+1))
 	}
 
 	ceph := cephtest.Shared(t)
@@ -125,7 +124,7 @@ func newMoving(t *testing.T, provisioner string, served bool) *moving {
 	// No CA of the test's API servers is the providers': each has a certificate of its own.
 	cfg.cells.Wrap = func(cell string, to *rest.Config) {
 		for _, s := range m.cells {
-			if s.ref.Name == cell && s.cfg != nil {
+			if s.ref.Name == cell {
 				to.CertFile, to.KeyFile, to.CertData, to.KeyData = "", "", s.cfg.CertData, s.cfg.KeyData
 			}
 		}
@@ -170,9 +169,7 @@ func newMoving(t *testing.T, provisioner string, served bool) *moving {
 	m.create(m, nsObj)
 	m.ns = nsObj.Name
 	for _, s := range m.cells {
-		if s.Client != nil {
-			m.create(s, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: m.ns}})
-		}
+		m.create(s, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: m.ns}})
 	}
 	class := &storagev1alpha1.VolumeClass{ObjectMeta: metav1.ObjectMeta{Name: "live"}, Spec: storagev1alpha1.VolumeClassSpec{Provisioner: provisioner, LiveMigration: true}}
 	m.create(m, class)
@@ -195,18 +192,14 @@ func newMoving(t *testing.T, provisioner string, served bool) *moving {
 	return m
 }
 
-// newCell registers a cell in central, with what its broker publishes. If it is not served,
-// nothing is at its address.
-func (m *moving) newCell(name string, n int, served bool) *movingCell {
+// newCell starts the API of a cell and registers it in central, with what its broker publishes.
+func (m *moving) newCell(name string, n int) *movingCell {
 	m.t.Helper()
 	cc := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{fmt.Sprintf("192.0.2.%d/32", n)}}}
 	m.create(m, cc)
 	s := &movingCell{ref: runtimev1alpha1.CellObjectReference{Name: name, UID: cc.UID}, ca: eritest.NewCell(m.t), address: fmt.Sprintf("192.0.2.%d", n)}
-	cc.Status.Endpoint = &computev1alpha1.CellEndpoint{Server: "https://192.0.2.250:6443", CABundle: s.ca.CA()}
-	if served {
-		s.Client, s.cfg = centraltest.StartSite(m.t, s.ref)
-		cc.Status.Endpoint.Server, cc.Status.Endpoint.CABundle = strings.TrimSuffix(s.cfg.Host, "/"), slices.Concat(s.cfg.CAData, s.ca.CA())
-	}
+	s.Client, s.cfg = centraltest.StartSite(m.t, s.ref)
+	cc.Status.Endpoint = &computev1alpha1.CellEndpoint{Server: strings.TrimSuffix(s.cfg.Host, "/"), CABundle: slices.Concat(s.cfg.CAData, s.ca.CA())}
 	if err := m.Status().Update(m.t.Context(), cc); err != nil {
 		m.t.Fatal(err)
 	}
@@ -233,12 +226,12 @@ func (m *moving) eventually(c client.Client, va *runtimev1alpha1.VolumeAttachmen
 	})
 }
 
-// authorized creates va, a grant for host of cell s, in the API of c, and returns once the
+// authorized creates va, the grant of an execution of cell s on host, and returns once the
 // host has its credential.
-func (m *moving) authorized(c client.Client, s *movingCell, va *runtimev1alpha1.VolumeAttachment, host string) *runtimev1alpha1.VolumeAttachment {
+func (m *moving) authorized(s *movingCell, va *runtimev1alpha1.VolumeAttachment, host string) *runtimev1alpha1.VolumeAttachment {
 	m.t.Helper()
 	ref := runtimev1alpha1.HostReference{Name: host, UID: types.UID(host + "-uid"), Generation: host + "-generation"}
-	m.create(c, &runtimev1alpha1.HostProviderStatus{
+	m.create(s, &runtimev1alpha1.HostProviderStatus{
 		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(s.ref.UID, ref.UID, runtimev1alpha1.ProviderVolumePool, m.pool.UID),
 			Labels: map[string]string{storagev1alpha1.LabelVolumePool: m.pool.Name, runtimev1alpha1.LabelCell: s.ref.Name}},
 		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: ref, Addresses: []string{s.address},
@@ -249,16 +242,20 @@ func (m *moving) authorized(c client.Client, s *movingCell, va *runtimev1alpha1.
 	metav1.SetMetaDataLabel(&va.ObjectMeta, storagev1alpha1.LabelVolumeUID, string(m.vol.UID))
 	metav1.SetMetaDataLabel(&va.ObjectMeta, runtimev1alpha1.LabelMachine, "web")
 	metav1.SetMetaDataLabel(&va.ObjectMeta, runtimev1alpha1.LabelMachineUID, "m-web")
-	m.create(c, va)
-	m.eventually(c, va, "the readiness", func() bool { return va.Status.Phase == runtimev1alpha1.GrantPhaseReady })
-	if err := c.Status().Apply(m.t.Context(), runtimeac.VolumeAttachment(va.Name, m.ns).WithUID(va.UID).WithStatus(
+	m.create(s, va)
+	m.eventually(s, va, "the readiness", func() bool { return va.Status.Phase == runtimev1alpha1.GrantPhaseReady })
+	// Prepared, not permitted: no credential before the cell binds a host.
+	if va.Status.Authorization != nil {
+		m.t.Fatal("the grant has an authorization before a host binding")
+	}
+	if err := s.Status().Apply(m.t.Context(), runtimeac.VolumeAttachment(va.Name, m.ns).WithUID(va.UID).WithStatus(
 		runtimeac.VolumeAttachmentStatus().WithHostBinding(runtimeac.HostBinding().WithRevision(1).
 			WithHostRef(runtimeac.HostReference().WithName(ref.Name).WithUID(ref.UID).WithGeneration(ref.Generation)).
 			WithInstanceUID(va.Spec.InstanceUID).WithMachineEpoch(va.Spec.Epoch))),
 		client.FieldOwner("test-broker"), client.ForceOwnership); err != nil {
 		m.t.Fatal(err)
 	}
-	m.eventually(c, va, "the credential", func() bool { return va.Status.Authorization != nil && len(va.Status.Authorization.Credential) > 0 })
+	m.eventually(s, va, "the credential", func() bool { return va.Status.Authorization != nil && len(va.Status.Authorization.Credential) > 0 })
 	return va
 }
 
@@ -340,42 +337,33 @@ func (m *moving) handsOver(source, target *runtimev1alpha1.VolumeAttachment, at 
 // RELEASE_UNSURE, and the volumeprovider asks for the Fence again until it is in effect.
 // The deadline of the handover, which leads to a Fence too, is far off.
 func TestAHandoverRepeatsAFenceThatFailed(t *testing.T) {
-	m := newMoving(t, "ceph-handover", false)
+	m := newMoving(t, "ceph-handover", "cell-a")
 	cell := m.cells[0]
-	grant := func(epoch int64, mode runtimev1alpha1.GrantMode, host string) *runtimev1alpha1.VolumeAttachment {
-		t.Helper()
-		instance := fmt.Sprintf("web.e%d", epoch)
-		uid, err := centraltest.EnsureInstance(t.Context(), m, m.ns, instance, &cell.ref)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return m.authorized(m, cell, &runtimev1alpha1.VolumeAttachment{ObjectMeta: metav1.ObjectMeta{Name: instance + ".root"},
-			Spec: runtimev1alpha1.VolumeAttachmentSpec{InstanceName: instance, InstanceUID: uid, Epoch: epoch, Mode: mode}}, host)
-	}
-	source := grant(1, runtimev1alpha1.GrantModeActive, "h1")
-	target := grant(2, runtimev1alpha1.GrantModeMigrationTarget, "h2")
-	m.handsOver(source, target, m, func() { m.unsure(m, cell, source) })
+	base := m.assign(cell, 5, nil)
+	source := m.execute(cell, base, 6, runtimev1alpha1.GrantModeActive, "h1")
+	target := m.execute(cell, base, 7, runtimev1alpha1.GrantModeMigrationTarget, "h2")
+	m.handsOver(source, target, cell, func() { m.unsure(cell, source) })
 }
 
 // TestAHandoverToAnotherCellRepeatsAFenceThatFailed: the same for a Machine that moves live
-// from cell-a to cell-b, both of which have it from central by delegation. Here the
+// from cell-a to cell-b. Here the
 // target's side fences nobody: the source may still go on in its cell. cell-a makes the
 // Fence, once its volumeprovider says that the host is not sure. It fails at first, and
 // cell-b's Promote is refused until it is in effect.
 func TestAHandoverToAnotherCellRepeatsAFenceThatFailed(t *testing.T) {
-	m := newMoving(t, "ceph-between-cells", true)
+	m := newMoving(t, "ceph-between-cells", "cell-a", "cell-b")
 	a, b := m.cells[0], m.cells[1]
 	from := m.assign(a, 5, nil)
 	to := m.assign(b, from.Spec.Delegation.UpToEpoch+1, from)
-	source := m.execute(a, from, runtimev1alpha1.GrantModeActive, "h1")
-	target := m.execute(b, to, runtimev1alpha1.GrantModeMigrationTarget, "h2")
+	source := m.execute(a, from, from.Spec.Epoch+1, runtimev1alpha1.GrantModeActive, "h1")
+	target := m.execute(b, to, to.Spec.Epoch+1, runtimev1alpha1.GrantModeMigrationTarget, "h2")
 	fence := &runtimev1alpha1.Fence{ObjectMeta: metav1.ObjectMeta{Namespace: m.ns, Name: source.Spec.InstanceName},
 		Spec: runtimev1alpha1.FenceSpec{MachineRef: runtimev1alpha1.MachineReference{Name: "web", UID: "m-web"}, Epoch: source.Spec.Epoch, Reason: runtimev1alpha1.FenceReasonReleaseUnsure,
 			AssignmentRef: &runtimev1alpha1.AssignmentReference{Name: from.Spec.InstanceName, UID: from.Spec.InstanceUID},
 			Volumes:       []runtimev1alpha1.FenceVolume{{VolumeUID: m.vol.UID, Pool: m.pool.Name, UpToEpoch: source.Spec.Epoch}},
 			Enforcers:     []string{runtimev1alpha1.VolumePoolEnforcer(m.pool.Name)}}}
 	m.handsOver(source, target, b, func() {
-		m.unsure(a, a, source)
+		m.unsure(a, source)
 		if err := a.Delete(t.Context(), source); err != nil {
 			t.Fatal(err)
 		}
@@ -433,17 +421,16 @@ func (m *moving) assign(s *movingCell, epoch int64, from *runtimev1alpha1.Volume
 	return va
 }
 
-// execute has cell s run the first epoch of what base gave it on host, and returns its
+// execute has cell s run epoch, one of those that base gave it, on host, and returns its
 // grant.
-func (m *moving) execute(s *movingCell, base *runtimev1alpha1.VolumeAttachment, mode runtimev1alpha1.GrantMode, host string) *runtimev1alpha1.VolumeAttachment {
+func (m *moving) execute(s *movingCell, base *runtimev1alpha1.VolumeAttachment, epoch int64, mode runtimev1alpha1.GrantMode, host string) *runtimev1alpha1.VolumeAttachment {
 	m.t.Helper()
-	epoch := base.Spec.Epoch + 1
 	instance := fmt.Sprintf("web.e%d", epoch)
 	ref := &runtimev1alpha1.GrantAssignmentReference{Name: base.Spec.InstanceName, UID: base.Spec.InstanceUID, GrantUID: base.UID}
 	if from := base.Spec.Delegation.From; from != nil {
 		ref.FromGrantUID = from.GrantUID
 	}
-	return m.authorized(s, s, &runtimev1alpha1.VolumeAttachment{
+	return m.authorized(s, &runtimev1alpha1.VolumeAttachment{
 		ObjectMeta: metav1.ObjectMeta{Name: instance + ".root", Finalizers: []string{storagev1alpha1.FinalizerVolumeProvider, runtimev1alpha1.FinalizerComputelet, runtimev1alpha1.FinalizerDelegation},
 			Labels: map[string]string{runtimev1alpha1.LabelHost: host}, Annotations: map[string]string{runtimev1alpha1.AnnotationHostUID: host + "-uid"}},
 		Spec: runtimev1alpha1.VolumeAttachmentSpec{InstanceName: instance, InstanceUID: types.UID("i-" + instance), Epoch: epoch, Mode: mode, AssignmentRef: ref,
@@ -451,10 +438,10 @@ func (m *moving) execute(s *movingCell, base *runtimev1alpha1.VolumeAttachment, 
 }
 
 // unsure has the host of va, in cell s, say that it let go and is not sure of its writes.
-func (m *moving) unsure(c client.Client, s *movingCell, va *runtimev1alpha1.VolumeAttachment) {
+func (m *moving) unsure(s *movingCell, va *runtimev1alpha1.VolumeAttachment) {
 	m.t.Helper()
 	certFile, keyFile := s.ca.IssuePlugin(m.t, va.Status.HostBinding.HostRef.Name, m.t.TempDir())
-	say(m.t, c, va, certFile, keyFile, corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE)
+	say(m.t, s, va, certFile, keyFile, corev1alpha1.ReleaseOutcome_RELEASE_OUTCOME_UNSURE)
 }
 
 // fromLoopback has each host connect from 127.0.0.1, where the OSDs see the clients of

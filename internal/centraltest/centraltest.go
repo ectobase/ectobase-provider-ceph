@@ -10,7 +10,6 @@
 package centraltest
 
 import (
-	"context"
 	"embed"
 	"fmt"
 	"io"
@@ -19,16 +18,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 
 	utilsenvtest "github.com/ironcore-dev/ironcore/utils/envtest"
 	utilapiserver "github.com/ironcore-dev/ironcore/utils/envtest/apiserver"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
@@ -186,43 +181,4 @@ func centralKinds(s *runtime.Scheme) *runtime.Scheme {
 		r.AddKnownTypeWithName(gvk, obj)
 	}
 	return r
-}
-
-// EnsureInstance returns the UID of the instance namespace/name on c,
-// creating it (Active, class "small", its Machine the name before ".e")
-// if there is none, and committing it to cell unless cell is nil or it is
-// committed already: central creates a grant only for an existing
-// instance (spec.instanceUID) and assigns it only to the cell its
-// instance is committed to. Core's testenv.EnsureInstance, for plain Go
-// tests.
-func EnsureInstance(ctx context.Context, c client.Client, namespace, name string, cell *runtimev1alpha1.CellObjectReference) (types.UID, error) {
-	inst := &runtimev1alpha1.MachineInstance{}
-	err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, inst)
-	if apierrors.IsNotFound(err) {
-		machine, _, _ := strings.Cut(name, ".e")
-		inst = &runtimev1alpha1.MachineInstance{
-			ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name},
-			Spec: runtimev1alpha1.MachineInstanceSpec{
-				MachineRef: runtimev1alpha1.MachineReference{Name: machine},
-				Epoch:      1,
-				Role:       runtimev1alpha1.RoleActive,
-				Class:      runtimev1alpha1.InstanceClass{Name: "small"},
-			},
-		}
-		inst.Spec.CellRef = cell
-		if err := c.Create(ctx, inst); err != nil {
-			return "", fmt.Errorf("creating the instance %s/%s: %w", namespace, name, err)
-		}
-		return inst.UID, nil
-	}
-	if err != nil {
-		return "", err
-	}
-	if cell != nil && inst.Spec.CellRef == nil {
-		inst.Spec.CellRef = cell
-		if err := c.Update(ctx, inst); err != nil {
-			return "", fmt.Errorf("committing the instance %s/%s to %s: %w", namespace, name, cell.Name, err)
-		}
-	}
-	return inst.UID, nil
 }

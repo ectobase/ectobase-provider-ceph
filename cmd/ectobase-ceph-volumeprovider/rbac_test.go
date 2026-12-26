@@ -15,8 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -26,13 +24,13 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 	runtimeac "github.com/ectobase/ectobase/client-go/applyconfigurations/runtime/v1alpha1"
 	storageac "github.com/ectobase/ectobase/client-go/applyconfigurations/storage/v1alpha1"
-	volumeruntimev1alpha1 "github.com/ectobase/ectobase/eri/gen/ectobase/eri/volumeruntime/v1alpha1"
 	"github.com/ectobase/ectobase/pkg/providercell"
 	"github.com/ectobase/ectobase/pkg/volumeprovider"
 
@@ -361,28 +359,24 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		}
 		return vol
 	}
-	// cellA is the ComputeCell the instance and its grants are committed to.
-	cellA := &runtimev1alpha1.CellObjectReference{Name: "cell-a", UID: "cell-a-uid"}
-	newGrant := func(vol *storagev1alpha1.Volume, name string) *runtimev1alpha1.VolumeAttachment {
+	// ended has central let go of a grant that it gave a cell, once the cell has nothing
+	// of it any more.
+	ended := func(va *runtimev1alpha1.VolumeAttachment) {
 		t.Helper()
-		instance, err := centraltest.EnsureInstance(ctx, c, ns, "web.e1", cellA)
-		if err != nil {
+		if err := c.Delete(ctx, va); err != nil {
 			t.Fatal(err)
 		}
-		va := &runtimev1alpha1.VolumeAttachment{
-			ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Labels: map[string]string{
-				storagev1alpha1.LabelVolumePool: pool, storagev1alpha1.LabelVolumeUID: string(vol.UID),
-				runtimev1alpha1.LabelMachine: "web", runtimev1alpha1.LabelMachineUID: "m-web",
-			}},
-			Spec: runtimev1alpha1.VolumeAttachmentSpec{
-				VolumeRef: runtimev1alpha1.LocalObjectReference{Name: vol.Name}, InstanceName: "web.e1", InstanceUID: instance, Volume: "root",
-				Epoch: 1, Mode: runtimev1alpha1.GrantModeActive, CellRef: cellA,
-			},
-		}
-		if err := c.Create(ctx, va); err != nil {
-			t.Fatal(err)
-		}
-		return va
+		eventually(t, va.Name+" gone", func() bool {
+			running()
+			now := &runtimev1alpha1.VolumeAttachment{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(va), now); err != nil {
+				return apierrors.IsNotFound(err)
+			}
+			if !controllerutil.ContainsFinalizer(now, storagev1alpha1.FinalizerVolumeProvider) && controllerutil.RemoveFinalizer(now, runtimev1alpha1.FinalizerDelegation) {
+				_ = c.Update(ctx, now)
+			}
+			return false
+		})
 	}
 
 	vol := newVolume("data")
@@ -390,24 +384,17 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		running()
 		return c.Get(ctx, client.ObjectKeyFromObject(vol), vol) == nil && vol.Status.Phase == storagev1alpha1.VolumePhaseAvailable
 	})
-	va := newGrant(vol, "web.e1.root")
-	eventually(t, "the grant Ready", func() bool {
-		running()
-		return c.Get(ctx, client.ObjectKeyFromObject(va), va) == nil && va.Status.Phase == runtimev1alpha1.GrantPhaseReady
-	})
-	// Prepared, not permitted: no credential before the cell binds a host.
-	if va.Status.Authorization != nil {
-		t.Fatal("the grant has an authorization before a host binding")
-	}
 	if err := c.Get(ctx, client.ObjectKey{Name: pool}, vp); err != nil {
 		t.Fatal(err)
 	}
-	// What central and the cell's broker write: the pool's report of the
-	// host, and the grant's binding to it.
+	// What the cell does with it is in TestAHandoverRepeatsAFenceThatFailed.
+	cellA := &movingCell{ref: runtimev1alpha1.CellObjectReference{Name: "cell-a", UID: "cell-a-uid"}}
+	va := (&moving{Client: c, t: t, ns: ns, vol: vol, pool: vp}).assign(cellA, 5, nil)
+	// What central writes: the pool's report of the host.
 	host := runtimev1alpha1.HostReference{Name: "h1", UID: "h1-uid", Generation: "h1-generation"}
 	report := &runtimev1alpha1.HostProviderStatus{
-		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(cellA.UID, host.UID, runtimev1alpha1.ProviderVolumePool, vp.UID),
-			Labels: map[string]string{storagev1alpha1.LabelVolumePool: pool, runtimev1alpha1.LabelCell: cellA.Name}},
+		ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(cellA.ref.UID, host.UID, runtimev1alpha1.ProviderVolumePool, vp.UID),
+			Labels: map[string]string{storagev1alpha1.LabelVolumePool: pool, runtimev1alpha1.LabelCell: cellA.ref.Name}},
 		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: host, Addresses: []string{"192.0.2.1"},
 			ProviderRef: runtimev1alpha1.ProviderReference{Kind: runtimev1alpha1.ProviderVolumePool, Name: pool, UID: vp.UID}},
 	}
@@ -418,39 +405,11 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		running()
 		return c.Get(ctx, client.ObjectKeyFromObject(report), report) == nil && meta.IsStatusConditionTrue(report.Status.Conditions, runtimev1alpha1.ConditionReady)
 	})
-	if err := c.Status().Apply(ctx, runtimeac.VolumeAttachment(va.Name, ns).WithUID(va.UID).WithStatus(
-		runtimeac.VolumeAttachmentStatus().WithHostBinding(runtimeac.HostBinding().WithRevision(1).
-			WithHostRef(runtimeac.HostReference().WithName(host.Name).WithUID(host.UID).WithGeneration(host.Generation)).
-			WithInstanceUID(va.Spec.InstanceUID).WithMachineEpoch(5))),
-		client.FieldOwner("test-broker"), client.ForceOwnership); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, "the host's authorization", func() bool {
-		running()
-		a := va.Status.Authorization
-		return c.Get(ctx, client.ObjectKeyFromObject(va), va) == nil && a != nil && a.BindingRevision == 1 && a.HostRef == host && len(a.Credential) > 0
-	})
 	lease := &coordinationv1.Lease{}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: runtimev1alpha1.DefaultProviderLeaseNamespace, Name: runtimev1alpha1.VolumeProviderLeaseName(pool)}, lease); err != nil {
 		t.Fatalf("the provider Lease: %v", err)
 	}
-	// The host has a credential, and nobody carries its statement here: a Fence
-	// ends the attachment.
-	conn, err := grpc.NewClient("unix://"+filepath.Join(dir, "rt.sock"), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := volumeruntimev1alpha1.NewVolumeRuntimeClient(conn).Fence(ctx, &volumeruntimev1alpha1.FenceRequest{VolumeId: string(vol.UID), UpToEpoch: 1, Reason: "Manual"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Delete(ctx, va); err != nil {
-		t.Fatal(err)
-	}
-	eventually(t, "the grant gone", func() bool {
-		running()
-		return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(va), &runtimev1alpha1.VolumeAttachment{}))
-	})
+	ended(va)
 	if err := c.Delete(ctx, vol); err != nil {
 		t.Fatal(err)
 	}
@@ -470,15 +429,17 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	deleted := newVolume("deleted")
-	deletedVA := newGrant(deleted, "web.e1.deleted")
-	for _, o := range []client.Object{deletedVA, deleted} {
-		if err := c.Delete(ctx, o); err != nil {
-			t.Fatal(err)
-		}
-		eventually(t, o.GetName()+" gone", func() bool {
-			return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(o), o.DeepCopyObject().(client.Object)))
-		})
+	eventually(t, "the other Volume Available", func() bool {
+		return c.Get(ctx, client.ObjectKeyFromObject(deleted), deleted) == nil && deleted.Status.Phase == storagev1alpha1.VolumePhaseAvailable
+	})
+	deletedVA := (&moving{Client: c, t: t, ns: ns, vol: deleted, pool: vp}).assign(cellA, va.Spec.Delegation.UpToEpoch+1, nil)
+	ended(deletedVA)
+	if err := c.Delete(ctx, deleted); err != nil {
+		t.Fatal(err)
 	}
+	eventually(t, "the other Volume gone", func() bool {
+		return apierrors.IsNotFound(c.Get(ctx, client.ObjectKeyFromObject(deleted), &storagev1alpha1.Volume{}))
+	})
 	applies := map[string]func() error{
 		"Volume": func() error {
 			return sa.Apply(ctx, storageac.Volume(deleted.Name, ns).WithUID(deleted.UID).WithResourceVersion(deleted.ResourceVersion).
