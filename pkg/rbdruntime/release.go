@@ -54,7 +54,10 @@ type FenceObligation struct {
 	Holder string
 	Reason string
 	UpTo   int64
-	Since  time.Time
+	// Assignment is the UID of the assignment of the cell whose Fence it is; empty for
+	// central's, and for what is no Fence.
+	Assignment string
+	Since      time.Time
 	// Entry is its blocklist entry ("addr ip:port/nonce", "range
 	// ip/bits"); SharedWith the other obligations that owe it.
 	Entry      string
@@ -99,7 +102,7 @@ func (r *Runtime) FenceObligations(ctx context.Context) ([]FenceObligation, uint
 			}
 			for id, ref := range e.Refs {
 				o := FenceObligation{ID: id, Seq: ref.Seq, Pool: ref.Pool, Volume: ref.Volume, Cell: ref.Cell, Holder: ref.Holder, Reason: ref.Reason,
-					UpTo: ref.UpTo, Since: ref.Since, Entry: key, Until: until, Installed: e.Installed, OpenIncidents: open, Ends: ref.ends(e, secrets, serr)}
+					UpTo: ref.UpTo, Assignment: ref.Assignment, Since: ref.Since, Entry: key, Until: until, Installed: e.Installed, OpenIncidents: open, Ends: ref.ends(e, secrets, serr)}
 				for other := range e.Refs {
 					if other != id {
 						o.SharedWith = append(o.SharedWith, other)

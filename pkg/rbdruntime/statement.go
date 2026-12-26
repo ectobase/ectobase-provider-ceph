@@ -171,7 +171,7 @@ func (r *Runtime) unsure(ctx context.Context, l *locked, rec *record, id, att st
 		}
 		return false, nil
 	}
-	if err := r.cut(ctx, l, rec, id, []string{att}, reason, 0, false); err != nil {
+	if err := r.cut(ctx, l, rec, id, []string{att}, cause{reason: reason}, false); err != nil {
 		// Not refused: the call repeated goes on.
 		r.recoverFrom(err)
 		return false, status.Errorf(codes.Unavailable, "releasing attachment %s: %v", att, err)

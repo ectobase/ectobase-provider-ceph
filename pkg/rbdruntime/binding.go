@@ -684,7 +684,7 @@ func (r *Runtime) revokeUnused(ctx context.Context) error {
 				if err := l.save(rec); err != nil {
 					return err
 				}
-				if err := r.cut(ctx, l, rec, id, []string{att}, reasonIncident, 0, false); err != nil {
+				if err := r.cut(ctx, l, rec, id, []string{att}, cause{reason: reasonIncident}, false); err != nil {
 					return err
 				}
 				if err := l.save(rec); err != nil {

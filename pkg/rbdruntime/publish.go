@@ -183,7 +183,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 			return err
 		}
 		if req.GetEndsDelegation() != nil {
-			if err := r.cut(ctx, l, rec, id, rec.raisedUnder(rc.State()), reasonDelegationEnded, 0, true); err != nil {
+			if err := r.cut(ctx, l, rec, id, rec.raisedUnder(rc.State()), cause{reason: reasonDelegationEnded}, true); err != nil {
 				return err
 			}
 		}

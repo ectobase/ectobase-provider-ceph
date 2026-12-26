@@ -129,9 +129,13 @@ type fenceRef struct {
 	Holder string `json:"holder"`
 	// Reason is the Fence's reason, or the verb (Unpublish, DeleteVolume);
 	// UpTo the Fence's up_to_epoch (0 for the verbs).
-	Reason string    `json:"reason,omitempty"`
-	UpTo   int64     `json:"upTo,omitempty"`
-	Since  time.Time `json:"since"`
+	Reason string `json:"reason,omitempty"`
+	UpTo   int64  `json:"upTo,omitempty"`
+	// Assignment is the UID of the assignment of the cell whose Fence it is, empty for
+	// central's and for the verbs. With UpTo it names the Fence: the volume's record knows
+	// the assignment only until the next delegation.
+	Assignment string    `json:"assignment,omitempty"`
+	Since      time.Time `json:"since"`
 	// Serial is the attachment's when it was cut off (attachment.Serial): the clients
 	// that the entry is for were of the users 1 to Serial. 0: nobody recorded it, and
 	// only an operator releases the obligation.
@@ -144,7 +148,7 @@ type fenceRef struct {
 // same reports whether f and o are the same fence of the same holder: a
 // repeated call records its obligation once.
 func (f *fenceRef) same(o *fenceRef) bool {
-	return f.Pool == o.Pool && f.Volume == o.Volume && f.Holder == o.Holder && f.Reason == o.Reason && f.UpTo == o.UpTo
+	return f.Pool == o.Pool && f.Volume == o.Volume && f.Holder == o.Holder && f.Reason == o.Reason && f.UpTo == o.UpTo && f.Assignment == o.Assignment
 }
 
 // incidentRecord is one data-integrity incident, open until acknowledged.
@@ -458,6 +462,8 @@ type fenceBatch struct {
 	volume string
 	reason string
 	upTo   int64
+	// assignment is fenceRef.Assignment.
+	assignment string
 	// keys are the entries the batch obliged.
 	keys map[string]bool
 	// rec is the volume's record, which names the cells (record.cellOf).
@@ -477,7 +483,7 @@ type exclusion struct {
 
 // ref is the obligation of holder for b's fence.
 func (b *fenceBatch) ref(holder string) *fenceRef {
-	ref := &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Cell: b.rec.cellOf(holder), Holder: holder, Reason: b.reason, UpTo: b.upTo}
+	ref := &fenceRef{Pool: b.r.cfg.Pool, Volume: b.volume, Cell: b.rec.cellOf(holder), Holder: holder, Reason: b.reason, UpTo: b.upTo, Assignment: b.assignment}
 	if att, ok := strings.CutPrefix(holder, attachmentHolder("")); ok && b.rec != nil && b.rec.Attachments[att] != nil {
 		ref.Serial = b.rec.Attachments[att].Serial
 	}

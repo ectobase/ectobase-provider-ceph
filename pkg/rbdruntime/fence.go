@@ -64,7 +64,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 			ends[att] = true
 		}
 		fenced = slices.Sorted(maps.Keys(ends))
-		if err := r.cut(ctx, l, rec, id, fenced, req.GetReason(), upTo, true); err != nil {
+		if err := r.cut(ctx, l, rec, id, fenced, cause{reason: req.GetReason(), upTo: upTo, assignment: req.GetDelegation().GetAssignmentUid()}, true); err != nil {
 			return err
 		}
 		rec.setSubject(rc)
@@ -91,6 +91,15 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 	return &volumeruntimev1alpha1.FenceResponse{}, nil
 }
 
+// cause is why clients are cut off, for their obligations (fenceRef).
+type cause struct {
+	reason string
+	// upTo and assignment name the Fence: its up_to_epoch, and the assignment of the cell
+	// that called it. Empty for a verb, and the assignment also for central's Fence.
+	upTo       int64
+	assignment string
+}
+
 // cut cuts off every client of the attachments atts of volume id, and marks them so
 // in rec (attachment.Cut), which the caller saves before it relies on that. In this
 // order:
@@ -113,7 +122,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 // waits for that: an entry in effect owes nothing (limit.go).
 //
 // Those marked before are left alone: their entries may have gone since.
-func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, atts []string, reason string, upTo int64, keep bool) error {
+func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, atts []string, why cause, keep bool) error {
 	atts = slices.DeleteFunc(slices.Clone(atts), func(att string) bool {
 		a := rec.Attachments[att]
 		return a == nil || a.Cut || a.Serial == 0 // without a serial it never had a user
@@ -137,7 +146,7 @@ func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, at
 			}
 		}
 	}
-	if err := r.block(ctx, rec, id, atts, reason, upTo); err != nil {
+	if err := r.block(ctx, rec, id, atts, why); err != nil {
 		return err
 	}
 	if err := faults.Hit("rbdruntime.cut.blocked"); err != nil {
@@ -174,8 +183,9 @@ func (r *Runtime) cut(ctx context.Context, l *locked, rec *record, id string, at
 // and returns once each entry was read back, and the OSD map with it is here: the
 // provider's next operation, and the next holder's, carry its epoch, so no OSD
 // serves them before it refuses the clients that are blocked.
-func (r *Runtime) block(ctx context.Context, rec *record, id string, atts []string, reason string, upTo int64) error {
-	b := r.newFenceBatch(ctx, rec, id, reason, upTo)
+func (r *Runtime) block(ctx context.Context, rec *record, id string, atts []string, why cause) error {
+	b := r.newFenceBatch(ctx, rec, id, why.reason, why.upTo)
+	b.assignment = why.assignment
 	var es []exclusion
 	for _, att := range atts {
 		for _, ip := range rec.Attachments[att].Addresses {
@@ -193,7 +203,7 @@ func (r *Runtime) block(ctx context.Context, rec *record, id string, atts []stri
 	}
 	for _, e := range es {
 		r.log.Warn("blocked an address: every client that states it is cut off for good. A disk of another volume that happens to have the same one gets I/O errors, until its Machine starts anew or its volume is fenced",
-			"volume", id, "holder", e.holder, "entry", e.addr, "reason", reason)
+			"volume", id, "holder", e.holder, "entry", e.addr, "reason", why.reason)
 	}
 	return r.cluster.blocklisted(len(es))
 }
