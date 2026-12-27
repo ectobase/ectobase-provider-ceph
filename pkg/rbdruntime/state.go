@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -241,6 +242,16 @@ func (a *attachment) readOnlyCaps() bool {
 // target a reader's caps too (reissue).
 func (a *attachment) neverRaised() bool {
 	return a != nil && a.Mode == subject.MigrationTarget && !a.Promoted && !a.UpgradeBegun
+}
+
+// writers are the attachments with a client that may write to the volume: one that has, or
+// had, a user with write access, and was neither released nor cut off.
+func (r *record) writers() []string {
+	atts := slices.DeleteFunc(slices.Sorted(maps.Keys(r.Attachments)), func(att string) bool {
+		a := r.Attachments[att]
+		return a.Released || !a.couldWrite()
+	})
+	return r.uncut(atts)
 }
 
 // halfPromoted are the migration targets that a Promote began to give write access,

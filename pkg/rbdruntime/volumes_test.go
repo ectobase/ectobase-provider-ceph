@@ -267,6 +267,62 @@ func TestExpandVolume(t *testing.T) {
 	}
 }
 
+// TestExpandVolumeOfAHolder: the record says whether a volume may grow, whatever the image's
+// lock and watchers say. Nobody has the image open here, so librbd would grow it each time.
+func TestExpandVolumeOfAHolder(t *testing.T) {
+	rt := newRuntime(t)
+	id := newReadyVolume(t, rt)
+	size := int64(16 << 20)
+	grow := func(to int64) error {
+		_, err := rt.ExpandVolume(t.Context(), &volumeruntimev1alpha1.ExpandVolumeRequest{VolumeId: id, SizeBytes: to})
+		return err
+	}
+	grows := func(when string) {
+		t.Helper()
+		size += 16 << 20
+		if err := grow(size); err != nil {
+			t.Fatalf("ExpandVolume %s: %v", when, err)
+		}
+	}
+	refused := func(when string) {
+		t.Helper()
+		expectReason(t, grow(size+16<<20), eristatus.ReasonConflict, "ExpandVolume "+when)
+		if err := grow(size); err != nil {
+			t.Fatalf("ExpandVolume to the size it has, %s: %v", when, err)
+		}
+		if got := imageSize(t, id); got != size {
+			t.Fatalf("the image is %d bytes %s, want %d", got, when, size)
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	grows("while delegated to a cell, without a holder")
+	reader := publishReq(id, 11, active)
+	reader.ReadOnly = true
+	_, err := publish(t, rt, reader)
+	must(err)
+	grows("beside a reader")
+	must(unpublish(rt, attachmentOf(id, 11), id))
+	_, err = publish(t, rt, publishReq(id, 12, active))
+	must(err)
+	refused("while a holder may write")
+	_, err = publish(t, rt, publishReq(id, 13, target))
+	must(err)
+	refused("during a migration")
+	must(unpublish(rt, attachmentOf(id, 12), id))
+	_, err = rt.Promote(t.Context(), promoteReq(id, 13))
+	must(err)
+	refused("after the Promote of a migration target")
+	_, err = rt.Fence(t.Context(), fenceReq(id, 13, "Manual"))
+	must(err)
+	grows("once its holder is cut off")
+}
+
 func TestExpandVolumeDuringAnImport(t *testing.T) {
 	f, err := registry.PushDisk(t.Context(), "disks/expand", ocidisktest.Pattern(1<<20, 22), "raw", "")
 	if err != nil {

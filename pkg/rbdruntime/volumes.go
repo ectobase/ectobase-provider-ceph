@@ -6,6 +6,7 @@ package rbdruntime
 import (
 	"context"
 	"errors"
+	"strings"
 	"syscall"
 	"time"
 
@@ -134,7 +135,11 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 	return &volumeruntimev1alpha1.CreateVolumeResponse{Volume: info}, nil
 }
 
-// ExpandVolume grows a READY volume.
+// ExpandVolume grows a READY volume that nobody may write to. The volume's record says
+// who may (record.writers), and is asked before librbd: that needs the image's exclusive
+// lock, and takes an owner without a watch for dead. It would put a running guest's client
+// on the blocklist and break its lock, and krbd has no watch for minutes after its host's
+// link was away.
 func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.ExpandVolumeRequest) (*volumeruntimev1alpha1.ExpandVolumeResponse, error) {
 	ctx, end, ok := r.calls.enter(ctx)
 	if !ok {
@@ -158,6 +163,9 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 			return status.Errorf(codes.InvalidArgument, "volume %s is %d bytes and cannot shrink to %d", id, rec.Size, size)
 		}
 		if size > rec.Size {
+			if atts := rec.writers(); len(atts) > 0 {
+				return eristatus.Conflict("volume %s is mapped read-write, or may be, by attachment %s: it grows once nobody holds it read-write", id, strings.Join(atts, ", "))
+			}
 			was, err := resizeImage(l.ioctx, size)
 			if errno(err) == int(syscall.EROFS) {
 				// A read-write mapping is exclusive (krbd's exclusive

@@ -196,11 +196,10 @@ func TestKrbdManyExclusiveVolumes(t *testing.T) {
 	}
 }
 
-// TestKrbdExpandWhileMapped: an exclusive read-write mapping never gives
-// its lock up, and librbd grows an image only under it: ExpandVolume of a
-// mapped volume is CONFLICT (core retries it after its resync interval),
-// the mapping writing on; once unstaged it grows, and a new mapping has
-// the new size and the data.
+// TestKrbdExpandWhileMapped: ExpandVolume of a volume that is mapped read-write
+// is CONFLICT (core retries it after its resync interval), the mapping writing on;
+// once its attachment is released it grows, and a new mapping has the new size and
+// the data.
 func TestKrbdExpandWhileMapped(t *testing.T) {
 	f, _, vr := newProvidedFixture(t)
 	c, ctx, n, vol, req := cephtest.Shared(t), t.Context(), f.n, f.vol, f.req
@@ -231,11 +230,11 @@ func TestKrbdExpandWhileMapped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := grow(); err != nil {
-		t.Fatalf("ExpandVolume once unstaged: %v", err)
-	}
 	if _, err := vr.Unpublish(ctx, eritest.Unpublish(vol, 11, signed)); err != nil {
 		t.Fatal(err)
+	}
+	if err := grow(); err != nil {
+		t.Fatalf("ExpandVolume once released: %v", err)
 	}
 	pub, err := eritest.PublishBound(ctx, vr, eritest.Publish(vol, 12, active), "h", eritest.HostAddr(t, c.MonHost))
 	if err != nil {
@@ -258,5 +257,36 @@ func TestKrbdExpandWhileMapped(t *testing.T) {
 	}
 	if _, err := d.WriteAt(pattern(3), 20<<20); err != nil {
 		t.Fatalf("a write past the old size: %v", err)
+	}
+}
+
+// TestKrbdExpandWithoutAWatch: a host whose link was away has no watch on its images for a
+// while, and librbd takes the owner of the exclusive lock for dead then: it would put it on
+// the blocklist to grow the image. ExpandVolume is CONFLICT all the same, and the mapping
+// writes on once the link is back.
+func TestKrbdExpandWithoutAWatch(t *testing.T) {
+	f, _, vr := newProvidedFixture(t)
+	unstageLater(t, f.n, f.req)
+	resp, err := f.n.Stage(t.Context(), f.req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := openDev(t, device(t, resp), false)
+	if _, err := d.WriteAt(pattern(1), 0); err != nil {
+		t.Fatal(err)
+	}
+	heal := cutKernel(t)
+	for start := time.Now(); watchersOf(t, f.vol) > 0; time.Sleep(time.Second) {
+		if time.Since(start) > 2*time.Minute {
+			t.Fatal("the image still has its watcher, 2 minutes after its host's link went")
+		}
+	}
+	_, err = vr.ExpandVolume(t.Context(), &volumeruntimev1alpha1.ExpandVolumeRequest{VolumeId: f.vol, SizeBytes: 32 << 20})
+	if eristatus.Reason(err) != eristatus.ReasonConflict {
+		t.Errorf("ExpandVolume while mapped read-write, without a watch: %v, want CONFLICT", err)
+	}
+	heal()
+	if _, err := d.WriteAt(pattern(2), 64<<10); err != nil {
+		t.Fatalf("the mapping's write once the link is back: %v", err)
 	}
 }
