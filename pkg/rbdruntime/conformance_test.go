@@ -157,8 +157,8 @@ func TestConformance(t *testing.T) {
 			Connect: func(t *testing.T, req *volumeruntimev1alpha1.AuthorizeHostRequest, credential []byte) string {
 				return clients.connect(t, rt, string(credential), req.GetVolumeId())
 			},
-			ExcludesCredentials: true,
-			Exclusions:          func(t *testing.T, volumeID string) []string { return clients.excluded(t, rt, volumeID) },
+			ExcludesCredentials: true, KeepsExclusions: true,
+			Exclusions: func(t *testing.T, volumeID string) []string { return clients.excluded(t, rt, volumeID) },
 			// A Fence records the epoch only once the exclusion is in effect, so
 			// here it stops before both (TestNobodyWritesBesideAnUnfinishedFence
 			// has the other steps).
