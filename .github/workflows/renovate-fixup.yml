@@ -1,0 +1,64 @@
+# Adds to Renovate's pull requests what Renovate cannot make: the vendor hash of the Nix build
+# (nix/vendor-hash), after a change of go.mod or go.sum. It runs for Renovate's own pushes alone, and
+# commits as the bot of the release GitHub App, so that GitHub signs the commit and CI runs on it.
+name: renovate-fixup
+
+on:
+  push:
+    branches: ["renovate/**"]
+
+permissions: {}
+
+jobs:
+  fixup:
+    if: github.repository_owner == 'ectobase' && !github.event.deleted && github.event.head_commit.author.email == '29139614+renovate[bot]@users.noreply.github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # On the job, so that the skipped run of the bot's own push cancels nothing.
+    concurrency:
+      group: renovate-fixup-${{ github.ref }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Look for a change of the Go modules
+        id: check
+        env:
+          APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        run: |
+          if git diff --quiet origin/main...HEAD -- go.mod go.sum; then
+            echo "go.mod and go.sum are those of main"
+          elif [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "update=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice title=No vendor hash::the secrets RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY are not set; run make vendor-hash on this branch and commit it"
+          fi
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.check.outputs.update == 'true'
+        id: app
+        with:
+          client-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        if: steps.check.outputs.update == 'true'
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Set the vendor hash
+        if: steps.check.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          make vendor-hash
+          if git diff --quiet; then exit 0; fi
+          .github/scripts/app-identity.sh "$SLUG"
+          git commit -s -am "build(deps): update the vendor hash"
+          .github/scripts/push-signed.sh "$BRANCH" "$GITHUB_SHA"

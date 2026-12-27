@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A vulnerability
+    url: https://github.com/ectobase/ectobase-provider-ceph/security/advisories/new
+    about: Report it privately, never in an issue.

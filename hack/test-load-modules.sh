@@ -58,7 +58,7 @@ if [ -d "$nixos" ]; then
   links() { find "$@" -type l -printf '%l\n' | grep -o '^/nix/store/[^/]*' | sort -u; }
   paths=$(links "$tree")
   while :; do
-    # shellcheck disable=SC2086
+    # shellcheck disable=SC2086,SC2046 # one path a word
     more=$(printf '%s\n' $paths $(links $paths) | sort -u)
     [ "$more" = "$paths" ] && break
     paths=$more

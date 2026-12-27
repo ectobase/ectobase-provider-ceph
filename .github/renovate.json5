@@ -1,0 +1,109 @@
+// Renovate: the Mend Renovate App opens the pull requests, each Monday morning.
+// https://ectobase.dev/contribute/dependencies/ describes the groups and what works beside it:
+// renovate-fixup.yml sets the vendor hash after a change of the Go modules, update-flake.yml updates
+// flake.lock, from which Go, the linters and the other tools come, and bump-core.yml moves core.
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: ['config:recommended', 'helpers:pinGitHubActionDigests'],
+  enabledManagers: ['gomod', 'github-actions'],
+  timezone: 'Europe/Berlin',
+  schedule: ['before 6am on monday'],
+  prHourlyLimit: 0,
+  labels: ['dependencies'],
+  semanticCommits: 'enabled',
+  // deps makes a patch release: it is for what ectobase ships. Updates of CI are ci(deps).
+  semanticCommitType: 'deps',
+  semanticCommitScope: null,
+  // Branches do not have to be up to date with main, so only a conflict needs a rebase.
+  rebaseWhen: 'conflicted',
+  // The bot of renovate-fixup.yml: with its commits a branch is still Renovate's. The number is the
+  // user ID of the bot, from https://api.github.com/users/ectobase-releaser%5Bbot%5D.
+  gitIgnoredAuthors: ['0+ectobase-releaser[bot]@users.noreply.github.com'],
+  postUpdateOptions: ['gomodTidy'],
+  // A fix of a known vulnerability comes at once, with a pull request of its own.
+  vulnerabilityAlerts: {
+    addLabels: ['security'],
+    schedule: ['at any time'],
+    minimumReleaseAge: null,
+  },
+  osvVulnerabilityAlerts: true,
+  automergeType: 'pr',
+  platformAutomerge: true,
+  automergeStrategy: 'squash',
+  packageRules: [
+    {
+      // Instead of fix and chore from config:recommended. A new release waits for seven days, so
+      // that a compromised one can be found.
+      matchPackageNames: ['*'],
+      semanticCommitType: 'deps',
+      minimumReleaseAge: '7 days',
+    },
+    {
+      // The workflow bump-core moves core and its module eri. The apiserver kit is core's fork, moved
+      // by hand.
+      matchManagers: ['gomod'],
+      matchPackageNames: ['github.com/ectobase/**', 'go.opendefense.cloud/kit', 'github.com/trevex/apiserver-kit'],
+      enabled: false,
+    },
+    {
+      // Go comes from nixpkgs. A higher go directive than its version would stop the build.
+      matchManagers: ['gomod'],
+      matchDepTypes: ['golang', 'toolchain'],
+      enabled: false,
+    },
+    {
+      // The Kubernetes modules belong together, and have one release for each minor version.
+      matchManagers: ['gomod'],
+      matchPackageNames: ['k8s.io/**', 'sigs.k8s.io/**'],
+      groupName: 'the Kubernetes modules',
+      groupSlug: 'go-kubernetes',
+    },
+    {
+      matchManagers: ['gomod'],
+      matchPackageNames: ['!k8s.io/**', '!sigs.k8s.io/**'],
+      matchUpdateTypes: ['minor', 'patch', 'digest'],
+      groupName: 'the Go modules',
+      groupSlug: 'go-modules',
+    },
+    {
+      // A major release usually needs changes in the code: it waits on the Dependency Dashboard.
+      matchManagers: ['gomod'],
+      matchUpdateTypes: ['major'],
+      dependencyDashboardApproval: true,
+    },
+    {
+      matchManagers: ['github-actions'],
+      semanticCommitType: 'ci',
+      semanticCommitScope: 'deps',
+    },
+    {
+      // Merged by itself once CI has passed. A major release is merged by hand.
+      matchManagers: ['github-actions'],
+      matchUpdateTypes: ['minor', 'patch', 'digest', 'pin', 'pinDigest'],
+      groupName: 'the GitHub Actions',
+      groupSlug: 'github-actions',
+      automerge: true,
+    },
+    {
+      // The actions in jobs that can sign as the release workflow (id-token: write) or that hold
+      // the key of the release GitHub App. A maintainer reads the diff and merges it. Add every
+      // action that such a job starts to use.
+      matchManagers: ['github-actions'],
+      matchDepNames: [
+        'cachix/install-nix-action',
+        'actions/checkout',
+        'actions/upload-artifact',
+        'actions/download-artifact',
+        'actions/attest',
+        'actions/create-github-app-token',
+        'googleapis/release-please-action',
+        'ossf/scorecard-action',
+        'github/codeql-action',
+      ],
+      matchUpdateTypes: ['minor', 'patch', 'digest', 'pin', 'pinDigest'],
+      groupName: "the release jobs' actions",
+      groupSlug: 'github-actions-release',
+      automerge: false,
+    },
+  ],
+}

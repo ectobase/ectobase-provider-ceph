@@ -1,0 +1,48 @@
+# Builds the documentation site and publishes it on GitHub Pages on every push to main. Pull requests run
+# the same strict build in the group nix of ci.yml. The actions are pinned to commits, so a moved tag
+# cannot change what runs with the Pages token.
+name: docs
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Let a running deployment finish before the next one starts.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Build the site
+        run: cp -r --no-preserve=mode "$(nix build --no-link --print-out-paths --print-build-logs .#docs)" site
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

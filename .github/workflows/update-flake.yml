@@ -1,0 +1,88 @@
+# Opens a pull request each Monday that updates flake.lock: nixpkgs, and with it Go, the linters and the
+# tools in the images. Core is pinned in flake.nix, and bump-core.yml moves it. Renovate does not touch
+# flake.lock. By hand with dry-run it only lists what would change.
+name: update-flake
+
+on:
+  schedule:
+    # Monday, 04:00 UTC.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: List the changes without opening a pull request
+        type: boolean
+        default: false
+
+concurrency:
+  group: update-flake
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  update:
+    if: github.repository_owner == 'ectobase' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Update flake.lock and the vendor hash
+        id: update
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+          APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          cp flake.lock "$RUNNER_TEMP/old.lock"
+          nix flake update
+          if git diff --quiet -- flake.lock; then
+            echo "flake.lock is up to date" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          make vendor-hash
+          {
+            echo "Updates flake.lock, and the vendor hash with it."
+            echo
+            echo "| Input | Old | New |"
+            echo "| --- | --- | --- |"
+            jq -rn --slurpfile old "$RUNNER_TEMP/old.lock" --slurpfile new flake.lock '
+              def inputs: .nodes | with_entries(select(.value.locked.rev != null) | .value = .value.locked);
+              def link: "[\(.rev[:12])](https://github.com/\(.owner)/\(.repo)/commit/\(.rev)) (\(.lastModified | strftime("%Y-%m-%d")))";
+              ($old[0] | inputs) as $o | ($new[0] | inputs) as $n
+              | $n | keys[] | select($o[.].rev != $n[.].rev)
+              | "| \(.) | \($o[.] | if . then link else "none" end) | \($n[.] | link) |"'
+          } | tee "$RUNNER_TEMP/body.md" >>"$GITHUB_STEP_SUMMARY"
+          if [ "$DRY_RUN" = true ]; then exit 0; fi
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "changed=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice title=No pull request::the secrets RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY are not set; run nix flake update and make vendor-hash and open it by hand"
+          fi
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.update.outputs.changed == 'true'
+        id: app
+        with:
+          client-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open or update the pull request
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          title="deps: update the flake inputs"
+          .github/scripts/app-identity.sh "$SLUG"
+          git commit -s -am "$title"
+          .github/scripts/open-pull-request.sh bot/update-flake "$GITHUB_SHA" "$title" "$RUNNER_TEMP/body.md" dependencies

@@ -1,0 +1,345 @@
+# Releases this repository, as https://ectobase.dev/contribute/releasing/ describes it for ectobase.
+# The file is the same in the repository of every provider: the images are those of the flake, and the
+# chart has the name of the repository.
+#
+# On every push to main, release-please opens or updates the draft release pull request from the
+# Conventional Commits since the last release. When a maintainer merges it, release-please makes
+# the tag and the GitHub release, and the same run publishes from the tagged commit:
+#
+# - every image of the flake, to ghcr.io/ectobase/<name>:v<version>,
+# - the chart, to oci://ghcr.io/ectobase/charts/<name>, version <version>,
+# - the digests of both and how to verify them, in the release notes.
+#
+# Each is signed by digest with cosign, keyless, and has a provenance attestation; an image also
+# has one of its SBOM.
+#
+# release-please uses the token of a GitHub App (secrets RELEASE_APP_ID and
+# RELEASE_APP_PRIVATE_KEY): what the workflow's own token does starts no workflows, so CI would not
+# run on the release pull request, and a tag would not start a workflow either. While the secrets
+# are missing, a push ends here with a notice.
+#
+# By hand:
+#
+# - with dry-run (the default) it builds and lists everything and publishes nothing,
+# - on main without dry-run it does what a push does,
+# - with tag, such as v0.1.0, it publishes the existing release of that tag again, for a run that
+#   failed after the tag was made; with dry-run it only builds it.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Build and list the release without publishing it
+        type: boolean
+        default: true
+      tag:
+        description: The tag of an existing release, such as v0.1.0, to publish again
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  # A newer push cancels this job, as only the newest one matters for the release pull request. If
+  # that hits the run of a merged one before its tag exists, the next push makes the release.
+  release-please:
+    if: github.repository_owner == 'ectobase' && (github.event_name == 'push' || (!inputs.dry-run && inputs.tag == ''))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-please
+      cancel-in-progress: true
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - name: Look for the App's secrets
+        id: secrets
+        env:
+          REF: ${{ github.ref }}
+          APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        run: |
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error title=Not main::a release is made from main, not from $REF; use a dry run"
+            exit 1
+          fi
+          if [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            echo "present=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice title=No release::the secrets RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY are not set, so there is no release pull request; https://ectobase.dev/contribute/releasing/#settings says how to set them"
+          fi
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.secrets.outputs.present == 'true'
+        id: app
+        with:
+          client-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+      # release-please-config.json and .release-please-manifest.json configure it.
+      - uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
+        if: steps.secrets.outputs.present == 'true'
+        id: release
+        with:
+          token: ${{ steps.app.outputs.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      # release-please leaves a ready pull request ready when it rebuilds it. As a draft it runs
+      # only lint until a maintainer marks it ready again, which runs everything on the new content.
+      - name: Make the release pull request a draft again
+        if: steps.release.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+          PRS: ${{ steps.release.outputs.prs }}
+        run: |
+          for number in $(jq -r '.[].number' <<<"$PRS"); do
+            gh pr ready --undo "$number"
+          done
+
+  # Decides what to build and whether to publish it. Publishing runs one at a time and is never
+  # cancelled.
+  plan:
+    needs: release-please
+    if: ${{ !cancelled() && (needs.release-please.outputs.created == 'true' || (needs.release-please.result == 'skipped' && github.event_name == 'workflow_dispatch')) }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ github.event_name == 'workflow_dispatch' && inputs.dry-run && github.ref || 'publish' }}
+      cancel-in-progress: false
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      tag: ${{ steps.plan.outputs.tag }}
+      publish: ${{ steps.plan.outputs.publish }}
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha || (inputs.tag != '' && format('refs/tags/{0}', inputs.tag)) || github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Check the commit and list its images
+        id: plan
+        env:
+          CREATED: ${{ needs.release-please.outputs.created }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag }}
+          INPUT_TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          error() { echo "::error title=$1::$2"; exit 1; }
+          tag=v$(cat version.txt)
+          publish=false
+          if [ "$CREATED" = true ]; then
+            publish=true
+            [ "$tag" = "$RELEASE_TAG" ] || error "Wrong tag" "version.txt says $tag, but release-please made $RELEASE_TAG"
+          elif [ -n "$INPUT_TAG" ]; then
+            [ "$tag" = "$INPUT_TAG" ] || error "Wrong tag" "version.txt at $INPUT_TAG says $tag"
+            if [ "$DRY_RUN" != true ]; then
+              publish=true
+              # The signatures name the ref of this workflow, and whoever verifies expects main.
+              [ "$REF" = refs/heads/main ] || error "Not main" "start the run on main, not on $REF"
+              gh release view "$INPUT_TAG" --json tagName >/dev/null || error "No release" "$INPUT_TAG has no GitHub release"
+            fi
+          fi
+          if [ "$publish" = true ]; then
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main || error "Not on main" "$(git rev-parse HEAD) is no commit of main"
+          fi
+          images=$(nix eval --json .#packages.x86_64-linux --apply builtins.attrNames | jq -c 'map(select(startswith("image-")) | ltrimstr("image-"))')
+          echo "$tag of $(git rev-parse HEAD), publish: $publish, images: $images" | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "tag=$tag"
+            echo "publish=$publish"
+            echo "images=$images"
+          } >>"$GITHUB_OUTPUT"
+
+  image:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    name: image ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(needs.plan.outputs.images) }}
+    env:
+      NAME: ${{ matrix.name }}
+      REPOSITORY: ghcr.io/ectobase/${{ matrix.name }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Build the image and its SBOM
+        id: build
+        run: |
+          set -euo pipefail
+          digest=$(.github/scripts/release.sh image "$NAME" "$TAG" out | tail -n 1)
+          mkdir published
+          jq -n --arg kind image --arg reference "$REPOSITORY:$TAG" --arg subject "$REPOSITORY@$digest" '{$kind, $reference, $subject}' >"published/$NAME.json"
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "- \`$REPOSITORY:$TAG@$digest\`, $(jq '.packages | length' out/sbom.spdx.json) packages in the SBOM" >>"$GITHUB_STEP_SUMMARY"
+      - name: Push and sign it
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker login ghcr.io --username "$ACTOR" --password-stdin <<<"$GH_TOKEN"
+          .github/scripts/release.sh push-image out "$REPOSITORY" "$TAG"
+          nix shell --inputs-from . nixpkgs#cosign --command cosign sign --yes "$REPOSITORY@$DIGEST"
+      - name: Attest its provenance
+        if: needs.plan.outputs.publish == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Attest its SBOM
+        if: needs.plan.outputs.publish == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: out/sbom.spdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-${{ matrix.name }}
+          path: published/
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-${{ matrix.name }}
+          path: out/sbom.spdx.json
+          retention-days: 7
+
+  # After the images, so that a published chart never names one that does not exist.
+  chart:
+    needs: [plan, image]
+    if: ${{ !cancelled() && needs.image.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      REGISTRY: ghcr.io/ectobase/charts
+      CHART: ghcr.io/ectobase/charts/${{ github.event.repository.name }}
+      TAG: ${{ needs.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Package the chart
+        run: |
+          .github/scripts/release.sh chart "$TAG" out
+          echo "- \`$(cd out && echo *.tgz)\`" >>"$GITHUB_STEP_SUMMARY"
+      - name: Push and sign it
+        if: needs.plan.outputs.publish == 'true'
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$ACTOR" --password-stdin <<<"$GH_TOKEN"
+          digest=$(.github/scripts/release.sh push-chart out "oci://$REGISTRY" | tail -n 1)
+          nix shell --inputs-from . nixpkgs#cosign --command cosign sign --yes "$CHART@$digest"
+          mkdir published
+          jq -n --arg kind chart --arg reference "oci://$CHART --version ${TAG#v}" --arg subject "$CHART@$digest" '{$kind, $reference, $subject}' >published/chart.json
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+      - name: Attest its provenance
+        if: needs.plan.outputs.publish == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.CHART }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.plan.outputs.publish == 'true'
+        with:
+          name: published-chart
+          path: published/
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chart
+          path: out/*.tgz
+          retention-days: 7
+
+  # What was published, with the digests and how to verify them: in the summary of the run and, for
+  # a release, at the end of its notes.
+  notes:
+    needs: [plan, image, chart]
+    if: ${{ !cancelled() && needs.chart.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: published-*
+          path: published
+          merge-multiple: true
+      - name: Write the section
+        env:
+          IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@refs/heads/main
+        run: |
+          .github/scripts/release-notes.sh published "$IDENTITY" "$GITHUB_REPOSITORY" >section.md
+          cat section.md >>"$GITHUB_STEP_SUMMARY"
+      # Publishing again replaces the section of before.
+      - name: Add it to the release notes
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          marker=$(head -n 1 section.md)
+          gh release view "$TAG" --json body --jq .body | tr -d '\r' | sed "/^$marker\$/,\$d" >notes.md
+          { echo; cat section.md; } >>notes.md
+          gh release edit "$TAG" --notes-file notes.md

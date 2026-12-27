@@ -1,0 +1,86 @@
+# Opens a pull request each Monday that moves core, https://github.com/ectobase/ectobase, to the newest
+# commit of its main: go.mod for the code, and flake.nix for the theme of the documentation. By hand it
+# takes any commit. Renovate leaves core alone.
+#
+# The commit and the pull request are made with the token of the release GitHub App, so that CI runs
+# on them. While the App's secrets are missing, it ends with a notice.
+name: bump-core
+
+on:
+  schedule:
+    # Monday, 05:00 UTC.
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: The full hash of a commit of core; empty for the newest one of its main
+        type: string
+        default: ""
+
+concurrency:
+  group: bump-core
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  bump:
+    if: github.repository_owner == 'ectobase' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the pinned core with the wanted one
+        id: check
+        env:
+          WANTED: ${{ inputs.rev }}
+          APP_ID: ${{ secrets.RELEASE_APP_ID }}
+          APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          old=$(sed -n 's#.*"github:ectobase/ectobase/\([0-9a-f]\{40\}\)".*#\1#p' flake.nix)
+          new=${WANTED:-$(git ls-remote https://github.com/ectobase/ectobase refs/heads/main | cut -f 1)}
+          if ! [[ $new =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=No commit::'$new' is not the full hash of a commit"
+            exit 1
+          fi
+          if [ "$new" = "$old" ]; then
+            echo "core is at $new already" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
+            printf 'old=%s\nnew=%s\n' "$old" "$new" >>"$GITHUB_OUTPUT"
+          else
+            echo "::notice title=No pull request::the secrets RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY are not set; run make bump-core generated REV=$new and open it by hand"
+          fi
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        if: steps.check.outputs.new
+        id: app
+        with:
+          client-id: ${{ secrets.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        if: steps.check.outputs.new
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Open or update the pull request
+        if: steps.check.outputs.new
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+          OLD: ${{ steps.check.outputs.old }}
+          NEW: ${{ steps.check.outputs.new }}
+        run: |
+          set -euo pipefail
+          nix develop --command make bump-core generated REV="$NEW"
+          title="deps: move core to ${NEW:0:12}"
+          echo "Moves core to $NEW: [what changed](https://github.com/ectobase/ectobase/compare/$OLD...$NEW). Made by the workflow bump-core with \`make bump-core generated\`." >"$RUNNER_TEMP/body.md"
+          .github/scripts/app-identity.sh "$SLUG"
+          git add -A
+          git commit -s -m "$title"
+          .github/scripts/open-pull-request.sh bot/bump-core "$GITHUB_SHA" "$title" "$RUNNER_TEMP/body.md" dependencies

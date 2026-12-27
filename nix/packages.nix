@@ -14,6 +14,11 @@ let
     # make test runs the tests (Docker, the Ceph test image).
     doCheck = false;
   } // args);
+  # The registry shows them, and links the image to its repository.
+  labels = {
+    "org.opencontainers.image.source" = "https://github.com/ectobase/ectobase-provider-ceph";
+    "org.opencontainers.image.revision" = rev;
+  };
   # go-ceph links librados and librbd through cgo.
   volumeprovider = goModule {
     pname = "ectobase-ceph-volumeprovider";
@@ -44,6 +49,7 @@ in
     config = {
       Entrypoint = [ "${volumeprovider}/bin/ectobase-ceph-volumeprovider" ];
       User = "65532:65532";
+      Labels = labels;
       Env = [
         "PATH=${lib.makeBinPath [ volumeprovider qemuImg pkgs.util-linux.bin ]}"
         "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
@@ -67,6 +73,7 @@ in
     config = {
       Entrypoint = [ "${volumeplugin}/bin/ectobase-ceph-volumeplugin" ];
       User = "0:0";
+      Labels = labels;
       # The binary by name too: the chart's exec probes.
       Env = [ "PATH=/opt/ectobase/bin:${volumeplugin}/bin" ];
     };

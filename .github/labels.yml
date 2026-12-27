@@ -1,0 +1,20 @@
+# The labels that the workflows use. The workflow labels creates or updates them on a push to main.
+- name: ci-failure
+  color: "b60205"
+  description: CI failed on main
+- name: flaky
+  color: "fbca04"
+  description: A test failed on main and passed when run again
+- name: dependencies
+  color: "0366d6"
+  description: Updates a dependency
+- name: security
+  color: "d93f0b"
+  description: Fixes a known vulnerability
+# release-please finds its pull request by the first and sets the second after the release.
+- name: "autorelease: pending"
+  color: "ededed"
+  description: The release pull request
+- name: "autorelease: tagged"
+  color: "ededed"
+  description: A merged release pull request whose release exists

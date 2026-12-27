@@ -37,6 +37,10 @@ docs-reference: ## Write the help of each command to docs/reference, for the sit
 .PHONY: generated
 generated: generate docs-reference tidy vendor-hash ## Bring every generated file up to date (CI checks it)
 
+.PHONY: ci
+ci: ## Run a group of CI, GROUP=NAME, or list the groups
+	hack/ci.sh $(if $(GROUP),run $(GROUP),list)
+
 .PHONY: fmt
 fmt: ## Format the sources
 	$(GO) fmt ./...
