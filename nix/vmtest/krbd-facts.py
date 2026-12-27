@@ -162,7 +162,7 @@ out = hostA.succeed(
     f"id=$(printf %s {keys['ecto-ro']} | base64 -d | keyctl padd ceph ectobase:ecto-ro:1 @s) && "
     f"echo \"{roadd}\" > /sys/bus/rbd/add_single_major && keyctl invalidate $id' && "
     "d=$(grep -l 'name=ecto-ro,' /sys/bus/rbd/devices/*/config_info | head -1 | cut -d/ -f6) && "
-    "cat /sys/bus/rbd/devices/$d/config_info && echo getro=$(blockdev --getro /dev/rbd$d) && echo $d > /sys/bus/rbd/remove_single_major")
+    "cat /sys/bus/rbd/devices/$d/config_info && echo getro=$(blockdev --getro /dev/rbd$d) && udevadm settle && echo $d > /sys/bus/rbd/remove_single_major")
 fact("config_info of krbdplugin's read-only add", out)
 st, out = hostA.execute("k=$(ceph auth print-key client.admin) && t0=$(date +%s%N) && rc=0 && { echo \"192.0.2.1:3300 name=admin,secret=$k,noshare,ms_mode=prefer-crc,mount_timeout=3 rbd disk -\" > /sys/bus/rbd/add_single_major; } 2>&1 || rc=$?; echo \"rc=$rc the add took $(( ($(date +%s%N)-t0)/1000000 ))ms\"")
 fact("add with mount_timeout=3 and no monitor answering", out + " / dmesg: " + hostA.succeed("dmesg | grep -i 'libceph\\|rbd' | tail -2"))
