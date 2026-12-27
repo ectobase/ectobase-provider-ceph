@@ -99,12 +99,13 @@ Ceph comes from the flake's nixpkgs. When its version changes there:
 
 ## Follow core { #follow-core }
 
-Each Monday the workflow `bump-core` opens a pull request that moves [core](https://github.com/ectobase/ectobase) to its
-newest commit. By hand:
+The workflow `bump-core` opens a pull request that moves [core](https://github.com/ectobase/ectobase), at once when core is
+released, and each Monday to its newest commit. There is one such pull request, and a newer run updates it. By hand:
 
 ```sh
 make bump-core generated REV=<a commit of core>
 ```
 
-This changes `go.mod` and the flake's input together. To build against a checkout of core beside this one, run
+This changes `go.mod` and the flake's input together. `go.mod` names a commit of core, also for a release.
+To build against a checkout of core beside this one, run
 `make dev-workspace` ([Work across the repositories](https://ectobase.dev/contribute/repositories/)).

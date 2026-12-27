@@ -1,19 +1,27 @@
-# Opens a pull request each Monday that moves core, https://github.com/ectobase/ectobase, to the newest
-# commit of its main: go.mod for the code, and flake.nix for the theme of the documentation. By hand it
-# takes any commit. Renovate leaves core alone.
+# Opens a pull request that moves core, https://github.com/ectobase/ectobase: go.mod for the code, and
+# flake.nix for the theme of the documentation. Renovate leaves core alone.
+#
+# - When core is released, its workflow release sends the repository dispatch upstream-release with
+#   the tag. go.mod gets the commit of the tag, as always (hack/bump-core.sh).
+# - Each Monday it takes the newest commit of core's main.
+# - By hand it takes any release or commit.
+#
+# There is one pull request: a newer run updates it.
 #
 # The commit and the pull request are made with the token of the release GitHub App, so that CI runs
 # on them. While the App's secrets are missing, it ends with a notice.
 name: bump-core
 
 on:
+  repository_dispatch:
+    types: [upstream-release]
   schedule:
     # Monday, 05:00 UTC.
     - cron: "0 5 * * 1"
   workflow_dispatch:
     inputs:
       rev:
-        description: The full hash of a commit of core; empty for the newest one of its main
+        description: A release of core, such as v0.1.0, or the full hash of a commit; empty for the newest commit of main
         type: string
         default: ""
 
@@ -37,21 +45,29 @@ jobs:
       - name: Compare the pinned core with the wanted one
         id: check
         env:
-          WANTED: ${{ inputs.rev }}
+          WANTED: ${{ github.event.client_payload.tag || inputs.rev }}
           APP_ID: ${{ secrets.RELEASE_APP_ID }}
           APP_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
         run: |
           set -euo pipefail
+          core=https://github.com/ectobase/ectobase
           old=$(sed -n 's#.*"github:ectobase/ectobase/\([0-9a-f]\{40\}\)".*#\1#p' flake.nix)
-          new=${WANTED:-$(git ls-remote https://github.com/ectobase/ectobase refs/heads/main | cut -f 1)}
+          if [[ $WANTED =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # The last line is the commit, also for an annotated tag.
+            new=$(git ls-remote "$core" "refs/tags/$WANTED" "refs/tags/$WANTED^{}" | tail -n 1 | cut -f 1)
+            name=$WANTED link=$core/releases/tag/$WANTED
+          else
+            new=${WANTED:-$(git ls-remote "$core" refs/heads/main | cut -f 1)}
+            name=${new:0:12} link=$core/commit/$new
+          fi
           if ! [[ $new =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error title=No commit::'$new' is not the full hash of a commit"
+            echo "::error title=No commit::'$WANTED' is neither a release of core nor the full hash of a commit"
             exit 1
           fi
           if [ "$new" = "$old" ]; then
-            echo "core is at $new already" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "core is at $name already" | tee -a "$GITHUB_STEP_SUMMARY"
           elif [ -n "$APP_ID" ] && [ -n "$APP_KEY" ]; then
-            printf 'old=%s\nnew=%s\n' "$old" "$new" >>"$GITHUB_OUTPUT"
+            printf '%s\n' "old=$old" "new=$new" "name=$name" "link=$link" >>"$GITHUB_OUTPUT"
           else
             echo "::notice title=No pull request::the secrets RELEASE_APP_ID and RELEASE_APP_PRIVATE_KEY are not set; run make bump-core generated REV=$new and open it by hand"
           fi
@@ -75,11 +91,13 @@ jobs:
           SLUG: ${{ steps.app.outputs.app-slug }}
           OLD: ${{ steps.check.outputs.old }}
           NEW: ${{ steps.check.outputs.new }}
+          NAME: ${{ steps.check.outputs.name }}
+          LINK: ${{ steps.check.outputs.link }}
         run: |
           set -euo pipefail
           nix develop --command make bump-core generated REV="$NEW"
-          title="deps: move core to ${NEW:0:12}"
-          echo "Moves core to $NEW: [what changed](https://github.com/ectobase/ectobase/compare/$OLD...$NEW). Made by the workflow bump-core with \`make bump-core generated\`." >"$RUNNER_TEMP/body.md"
+          title="deps: move core to $NAME"
+          echo "Moves core to [$NAME]($LINK), commit $NEW: [what changed](https://github.com/ectobase/ectobase/compare/$OLD...$NEW). Made by the workflow bump-core with \`make bump-core generated\`." >"$RUNNER_TEMP/body.md"
           .github/scripts/app-identity.sh "$SLUG"
           git add -A
           git commit -s -m "$title"
