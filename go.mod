@@ -4,8 +4,8 @@ go 1.27.4
 
 require (
 	github.com/ceph/go-ceph v0.42.1
-	github.com/ectobase/ectobase v0.0.0-20261227144930-b01020969d9e
-	github.com/ectobase/ectobase/eri v0.0.0-20261227144930-b01020969d9e
+	github.com/ectobase/ectobase v0.0.0-20261227182545-90ea9f3415ba
+	github.com/ectobase/ectobase/eri v0.0.0-20261227182545-90ea9f3415ba
 	github.com/go-logr/logr v1.4.4
 	github.com/ironcore-dev/ironcore v0.9.0
 	github.com/prometheus/client_golang v1.24.0

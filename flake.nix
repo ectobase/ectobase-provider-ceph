@@ -8,7 +8,7 @@
     flake-utils.url = "github:numtide/flake-utils";
     # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
     ectobase = {
-      url = "github:ectobase/ectobase/b01020969d9eaf7f12b470a1c67f40188440ab85";
+      url = "github:ectobase/ectobase/90ea9f3415baad1c86c3d52997718e7b6d92a3b7";
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.flake-utils.follows = "flake-utils";
     };
@@ -33,7 +33,7 @@
         vmtest = import ./nix/vmtest { inherit pkgs; };
         k8sSchemas = pkgs.callPackage ./nix/k8s-schemas.nix { };
         # What core's simulator runs of Kubernetes (make test-simulator).
-        simKubernetes = pkgs.runCommand "ectobase-sim-kubernetes" { } ''
+        simKubernetes = pkgs.runCommand "ectoctl-sim-kubernetes" { } ''
           mkdir $out
           ln -s ${pkgs.etcd}/bin/etcd ${pkgs.kubernetes}/bin/kube-{apiserver,controller-manager} $out
         '';
@@ -144,6 +144,8 @@
             docker-client
             kubernetes-helm
             kubeconform
+            # ectoctl of the core above, built when it is first called.
+            (writeShellScriptBin "ectoctl" ''exec nix run "path:${ectobase}#ectoctl" -- "$@"'')
           ];
           # go-ceph links librados and librbd through cgo.
           buildInputs = [ ceph.dev ceph.lib ];

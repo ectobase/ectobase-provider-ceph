@@ -73,8 +73,8 @@ test: image ## Run every test (needs Docker; the Ceph tests start the test image
 # A process stands in for each mapping of the kernel client (pkg/krbdplugin/sim_client_test.go).
 .PHONY: test-simulator
 test-simulator: image ## Run the provider and the volume plugin in core's simulator, against the Ceph test image (needs Docker; no root, no VM)
-	$(GO) build -o $(LOCALBIN)/ectobase-sim github.com/ectobase/ectobase/cmd/ectobase-sim
-	ECTOBASE_SIM_BINARY=$(LOCALBIN)/ectobase-sim ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) \
+	$(GO) build -o $(LOCALBIN)/ectoctl-sim github.com/ectobase/ectobase/cmd/ectoctl-sim
+	ECTOBASE_SIM_BINARY=$(LOCALBIN)/ectoctl-sim ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) \
 		$(GO) test -tags $(GOTAGS),simtest -timeout $(TEST_TIMEOUT) -count=1 -v -run '^TestSim(Client|ulator)$$' ./pkg/krbdplugin $(testargs)
 
 # The NixOS VM tests: the test binaries are built here, in the dev shell,
