@@ -118,26 +118,21 @@ func TestVolumeproviderReadsSecretsInTheListedNamespaces(t *testing.T) {
 	}
 }
 
-func TestVolumeproviderSecretAccessCluster(t *testing.T) {
-	got := secretScopes(t, pool(t, "--set", "volumeprovider.secretAccess=cluster"))
-	if want := []string{"*"}; !slices.Equal(got, want) {
-		t.Fatalf("the volumeprovider may get Secrets in %v, want %v", got, want)
+// The role is there without a list: who makes the namespace of a tenant binds it there.
+func TestVolumeproviderSecretsRoleIsAlwaysThere(t *testing.T) {
+	role := charttest.Find(t, pool(t), "ClusterRole", charttest.Release+"-volumeprovider-secrets")
+	if !grants(rules(t, role), "", "secrets", "get") {
+		t.Fatalf("%s does not allow to get Secrets", role.GetName())
 	}
 }
 
-func TestVolumeproviderSecretAccessNone(t *testing.T) {
-	got := secretScopes(t, pool(t, "--set", "volumeprovider.secretAccess=none",
-		"--set-json", `volumeprovider.secretNamespaces=["tenant-a"]`))
-	if len(got) != 0 {
-		t.Fatalf("the volumeprovider may get Secrets in %v, want nowhere", got)
-	}
-}
-
-func TestVolumeproviderSecretAccessInvalid(t *testing.T) {
+// The key of the providers' CA is in the namespace of the providers.
+func TestVolumeproviderNeverReadsTheProvidersSecrets(t *testing.T) {
 	out := charttest.RenderError(t, chart, "--set-json",
-		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k"}]`, "--set", "volumeprovider.secretAccess=all")
-	if !strings.Contains(out, "volumeprovider.secretAccess") {
-		t.Fatalf("the render's error does not name volumeprovider.secretAccess: %s", out)
+		`volumePools=[{"name":"a","cephConfSecret":"c","keyringSecret":"k","flags":{"pool":"a"}}]`,
+		"--set-json", `volumeprovider.secretNamespaces=["tenant-a","`+providerNamespace+`"]`)
+	if !strings.Contains(out, "must not contain "+providerNamespace) {
+		t.Fatalf("the render's error does not name %s: %s", providerNamespace, out)
 	}
 }
 

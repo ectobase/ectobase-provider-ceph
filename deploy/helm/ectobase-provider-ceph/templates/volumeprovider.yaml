@@ -1,8 +1,4 @@
 {{- if .Values.volumePools }}
-{{- $access := .Values.volumeprovider.secretAccess }}
-{{- if not (has $access (list "cluster" "namespaces" "none")) }}
-{{- fail (printf "volumeprovider.secretAccess must be cluster, namespaces or none, not %q" (toString $access)) }}
-{{- end }}
 {{- range $.Values.volumePools }}
 ---
 # The pool's provider identity: central admits the pool's facts only from
@@ -81,11 +77,10 @@ subjects:
 {{- range .Values.volumePools }}{{ $accounts = append $accounts (include "ectobase-ceph.serviceAccount" (list $ .name)) }}{{ end }}
 # The cells that the release's volumeproviders know, one record for all its pools.
 {{ include "ectobase.knownCells" (list . "volumeprovider" $accounts) }}
-{{- if or (eq $access "cluster") (and (eq $access "namespaces") .Values.volumeprovider.secretNamespaces) }}
 ---
-# The pull Secrets of sourced Volumes (spec.source.image.pullSecretRef),
-# read in the Volume's namespace when an import starts: in every namespace
-# (secretAccess: cluster) or in those of secretNamespaces (namespaces).
+# The right to read the pull Secrets of sourced Volumes (spec.source.image.pullSecretRef),
+# in the namespace of the Volume when its import starts. It counts only where a RoleBinding
+# gives it: here for secretNamespaces, elsewhere by whoever makes the namespace of a tenant.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -96,22 +91,10 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get"]
-{{- if eq $access "cluster" }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: {{ .Release.Name }}-volumeprovider-secrets
-  labels:
-    {{- include "ectobase.labels" (list . "volumeprovider") | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: {{ .Release.Name }}-volumeprovider-secrets
-subjects:
-  {{- include "ectobase-ceph.serviceAccountSubjects" . | trim | nindent 2 }}
-{{- else }}
 {{- range .Values.volumeprovider.secretNamespaces }}
+{{- if eq . (include "ectobase-ceph.providerNamespace" $) }}
+{{- fail (printf "volumeprovider.secretNamespaces must not contain %s: the key of the providers' CA is there" .) }}
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -126,8 +109,6 @@ roleRef:
   name: {{ $.Release.Name }}-volumeprovider-secrets
 subjects:
   {{- include "ectobase-ceph.serviceAccountSubjects" $ | trim | nindent 2 }}
-{{- end }}
-{{- end }}
 {{- end }}
 {{- end }}
 {{- range .Values.volumePools }}

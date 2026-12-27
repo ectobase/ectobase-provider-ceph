@@ -13,16 +13,42 @@ The settings go into the values of the volumeprovider. Its flags are under `flag
 
 ## Private registries { #pull-secrets }
 
-The provider reads the pull Secret that a Volume names, in the namespace of that Volume. At first it may read none. Allow it for the
-namespaces that need it:
+The provider reads the pull Secret that a Volume names, in the namespace of that Volume. At first it may read none.
+There are two ways to allow it.
+
+**With each namespace.** Whoever makes the namespace of a tenant, such as the layer in front of ectobase, also binds the
+role that the chart made. Nothing changes at the provider:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ceph-pull-secrets
+  namespace: team-a
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ceph-volumeprovider-secrets       # <release>-volumeprovider-secrets
+subjects:
+  - kind: ServiceAccount
+    name: ceph-volumeprovider-ceph-a      # <release>-volumeprovider-<pool>, one for each pool
+    namespace: ectobase-providers
+```
+
+**With a list**, if there are few namespaces and they rarely change:
 
 ```yaml
 volumeprovider:
   secretNamespaces: [team-a, team-b]
 ```
 
-`secretAccess: cluster` allows it everywhere, also for the Secrets of central itself. `none` allows it nowhere. Prefer the list. A Volume
-in another namespace waits with `SourcePullFailed` and "the provider may not read it", and goes on once you add the namespace.
+A Volume in another namespace waits with `SourcePullFailed` and "the provider may not read it", and goes on once the right
+is there.
+
+!!! danger "Never allow it in all namespaces"
+
+    A ClusterRoleBinding of this role also opens the Secrets of central, with the key of the providers' CA. Whoever takes
+    over the provider could then be any provider in any cell.
 
 The credentials are never stored in Ceph or logged.
 

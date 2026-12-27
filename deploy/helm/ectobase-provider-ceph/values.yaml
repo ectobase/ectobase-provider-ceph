@@ -43,17 +43,11 @@ certManager:
 volumePools: []
 volumeprovider:
   image: ectobase-ceph-volumeprovider
-  # Where the volumeprovider may read Secrets: the pull Secret a sourced
-  # Volume names (spec.source.image.pullSecretRef), read in the Volume's
-  # namespace when its import starts. Nothing else reads Secrets.
-  #   namespaces: in those of secretNamespaces (a RoleBinding each);
-  #   cluster:    in every namespace, the Secrets of central's own
-  #               components too;
-  #   none:       nowhere: a Volume with a pull Secret waits
-  #               (SourcePullFailed).
-  # The default, namespaces with none listed, reads no Secret: list the
-  # tenant namespaces whose Volumes import from a private registry.
-  secretAccess: namespaces
+  # The namespaces of tenants in which the volumeprovider may read Secrets: the pull Secret
+  # that a sourced Volume names (spec.source.image.pullSecretRef), when its import starts.
+  # Nothing else reads Secrets. It is also enough to bind the ClusterRole
+  # <release>-volumeprovider-secrets in the namespace. Without the right, a Volume with a
+  # pull Secret waits (SourcePullFailed).
   secretNamespaces: []
   # Requests, and a memory limit: the qcow2 imports' qemu-img processes
   # (--max-concurrent-imports) run in the container.

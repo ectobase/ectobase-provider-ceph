@@ -72,6 +72,26 @@ rules:
     verbs: ["create"]
 
 ---
+# Source: ectobase-provider-ceph/templates/volumeprovider.yaml
+# The right to read the pull Secrets of sourced Volumes (spec.source.image.pullSecretRef),
+# in the namespace of the Volume when its import starts. It counts only where a RoleBinding
+# gives it: here for secretNamespaces, elsewhere by whoever makes the namespace of a tenant.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ectobase-provider-ceph-volumeprovider-secrets
+  labels:
+    app.kubernetes.io/instance: ectobase-provider-ceph
+    app.kubernetes.io/component: volumeprovider
+    app.kubernetes.io/name: ectobase-provider-ceph
+    app.kubernetes.io/version: "e2e"
+    app.kubernetes.io/managed-by: Helm
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+
+---
 # Source: ectobase-provider-ceph/templates/register.yaml
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
