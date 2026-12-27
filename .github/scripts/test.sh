@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests the scripts that CI and the workflows depend on, with commits, titles and stand-ins made for
-# it: dco.sh, pr-title.sh, release-notes.sh, release-pull-request.sh and hack/ci.sh. The CI group lint
+# it: dco.sh, pr-title.sh, release-notes.sh, old-images.sh, release-pull-request.sh and hack/ci.sh. The CI group lint
 # runs it.
 set -euo pipefail
 
@@ -206,6 +206,61 @@ release fail "someone else's commit" AUTHOR=ada@example.com
 release fail "a merge commit" PARENTS='["tip", "other"]'
 release fail "an older main" PARENTS='["other"]'
 release fail "the release workflow still runs" STATUS=in_progress
+
+# old-images.sh deletes the old images of main and nothing else. gh is a stand-in that has the versions
+# of a package in two pages, and writes down what it is told to delete.
+registry=$repo/registry
+mkdir "$registry"
+# version ID DAYS TAG... prints a version that is so many days old.
+version() {
+  local id=$1 days=$2
+  shift 2
+  jq -nc --argjson id "$id" --argjson days "$days" '{id: $id, created_at: (now - $days * 86400 | floor | todate), metadata: {container: {tags: $ARGS.positional}}}' --args "$@"
+}
+{
+  version 1 1 abcdef1
+  version 2 29 abcdef2
+  version 3 31 abcdef3
+  version 4 400 1234567
+  version 5 90 v0.1.0
+  version 6 90 sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.sig
+} | jq -s . >"$registry/broker"
+{
+  version 7 90
+  version 8 90 abcdef8 v0.2.0
+  version 9 90 main
+  version 10 90 abcdef10
+  version 11 90 abcdef1-dirty
+} | jq -s . >>"$registry/broker"
+{ version 21 90 abcdef1; version 22 60 abcdef2; version 23 50 v0.1.0; } | jq -s . >"$registry/quiet"
+version 31 90 v0.1.0 | jq -s . >"$registry/released"
+{ version 22 90 abcdef2; version 24 80 abcdef4; version 25 1 abcdef5; } | jq -s . >"$registry/stuck"
+echo '[]' >"$registry/empty"
+cat >"$registry/gh" <<'GH'
+#!/usr/bin/env bash
+dir=$(dirname "$0")
+case "$*" in
+  "api --paginate orgs/ectobase/packages/container/"*"/versions?per_page=100") name=${3#*container/}; cat "$dir/${name%%/*}" ;;
+  "api -X DELETE orgs/ectobase/packages/container/"*) [ "${4##*/}" != 22 ] && echo "${4#*container/}" >>"$dir/deleted" ;;
+  *) exit 1 ;;
+esac
+GH
+chmod +x "$registry/gh"
+# old COMMAND... runs the script with this registry, and deleted WANT compares what it deleted.
+old() { rm -f "$registry/deleted"; env PATH="$registry:$PATH" GITHUB_REPOSITORY_OWNER=ectobase "$@" >"$registry/log" 2>&1; }
+deleted() { [ "$(cat "$registry/deleted" 2>/dev/null | tr '\n' ' ')" = "$1" ]; }
+expect pass "old images of main are deleted" old "$scripts/old-images.sh" delete broker released empty
+expect pass "but no other version" deleted "broker/versions/4 broker/versions/3 "
+expect pass "with another limit" old DAYS=20 "$scripts/old-images.sh" delete broker
+expect pass "it deletes those older than that" deleted "broker/versions/4 broker/versions/3 broker/versions/2 "
+expect pass "the newest image of main stays, however old" old "$scripts/old-images.sh" delete quiet
+expect pass "and the one before it goes" deleted "quiet/versions/21 "
+expect pass "list deletes nothing" old "$scripts/old-images.sh" list broker quiet
+expect pass "it deleted nothing" deleted ""
+expect fail "a package whose versions GitHub does not list" old "$scripts/old-images.sh" delete missing broker
+expect pass "the others are done all the same" deleted "broker/versions/4 broker/versions/3 "
+expect fail "a version that GitHub does not delete" old "$scripts/old-images.sh" delete stuck
+expect pass "the next one is deleted all the same" deleted "stuck/versions/24 "
 
 if [ "$failures" != 0 ]; then
   echo "$failures cases failed" >&2

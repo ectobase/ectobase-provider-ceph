@@ -1,0 +1,82 @@
+# Publishes the images of the newest commit of main, and deletes the old ones.
+#
+# The end-to-end tests (ectobase-e2e) pull them instead of building them. Each has the name and the
+# tag of the flake: ghcr.io/ectobase/<name>:<short hash of the commit>. There is no tag that moves.
+#
+# - It does not wait for CI: that tests the same commit, and a red one can still be of use in a test.
+# - One job builds them all, so that the Go code is built once.
+# - Of several pushes in a short time, only the last gets images. The tests build what is not there.
+# - They are not signed and have no attestations. A release has them (release.yml).
+#
+# Each week the images of main older than 30 days are deleted, but never a release
+# (.github/scripts/old-images.sh). By hand it publishes again, or lists or deletes the old ones.
+name: images
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    # Sunday, 03:29 UTC.
+    - cron: "29 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      do:
+        description: What to do
+        type: choice
+        options: [publish, list-old, delete-old]
+        default: list-old
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository_owner == 'ectobase' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.do == 'publish')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    concurrency:
+      group: images-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: Build and push the images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io --username "$ACTOR" --password-stdin <<<"$GH_TOKEN"
+          .github/scripts/release.sh images | sed 's/^/- /' | tee -a "$GITHUB_STEP_SUMMARY"
+
+  old:
+    if: github.repository_owner == 'ectobase' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.do == 'list-old' || inputs.do == 'delete-old')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          # The download server refuses connections at times.
+          extra_nix_config: download-attempts = 10
+      - name: List or delete the old images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DO: ${{ inputs.do == 'list-old' && 'list' || 'delete' }}
+        run: |
+          set -euo pipefail
+          mapfile -t names < <(nix eval --json .#packages.x86_64-linux --apply builtins.attrNames | jq -r '.[] | select(startswith("image-")) | ltrimstr("image-")')
+          [ ${#names[@]} -gt 0 ]
+          .github/scripts/old-images.sh "$DO" "${names[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

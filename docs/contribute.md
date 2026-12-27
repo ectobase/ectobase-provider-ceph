@@ -109,3 +109,9 @@ make bump-core generated REV=<a commit of core>
 This changes `go.mod` and the flake's input together. `go.mod` names a commit of core, also for a release.
 To build against a checkout of core beside this one, run
 `make dev-workspace` ([Work across the repositories](https://ectobase.dev/contribute/repositories/)).
+
+## Images of main { #images }
+
+The workflow `images` publishes the images of the newest commit of `main`, with its short hash as the tag. The
+[end-to-end tests](https://e2e.ectobase.dev) pull them. They are not releases, and are deleted after 30 days:
+[Images of main](https://ectobase.dev/contribute/ci/#images).

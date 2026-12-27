@@ -8,7 +8,11 @@
 #   release.sh chart TAG DIR             packages the chart for the images of TAG, DIR/<chart>.tgz
 #   release.sh push-chart DIR REGISTRY   pushes it, such as to oci://ghcr.io/ectobase/charts
 #
-# Each prints the digest last. The pushes use the login of docker login. PLAIN_HTTP=true is for a
+#   release.sh images [REGISTRY]         builds all images of the commit, for the workflow images, and
+#                                        pushes them with the names and the tag that the flake gives
+#                                        them, or to REGISTRY. Prints their references
+#
+# The others print the digest last. The pushes use the login of docker login. PLAIN_HTTP=true is for a
 # registry on this machine.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -54,6 +58,26 @@ push-chart)
     exit 1
   fi
   echo "$digest"
+  ;;
+images)
+  # The flake has the names and the tag, which is the short hash of the commit.
+  # shellcheck disable=SC2016 # Nix expands it
+  images=$(nix eval --json .#packages.x86_64-linux --apply 'p: map (attr: { inherit attr; reference = "${p.${attr}.imageName}:${p.${attr}.imageTag}"; })
+    (builtins.filter (attr: builtins.substring 0 6 attr == "image-") (builtins.attrNames p))')
+  if jq -e 'any(.reference | test(":[0-9a-f]{7}$") | not)' <<<"$images" >/dev/null; then
+    echo "no commit: $(jq -r '.[0].reference' <<<"$images"). Commit your changes first" >&2
+    exit 1
+  fi
+  mapfile -t outputs < <(jq -r '.[] | ".#" + .attr' <<<"$images")
+  nix build --no-link --print-build-logs "${outputs[@]}"
+  flags=()
+  if [ "${PLAIN_HTTP:-}" = true ]; then flags=(--dest-tls-verify=false); fi
+  while read -r attr reference; do
+    if [ -n "${2:-}" ]; then reference=$2/${reference##*/}; fi
+    archive=$(nix build --no-link --print-out-paths ".#$attr")
+    tool skopeo skopeo --insecure-policy copy --quiet --retry-times 3 "${flags[@]}" "docker-archive:$archive" "docker://$reference" </dev/null
+    echo "$reference"
+  done < <(jq -r '.[] | "\(.attr) \(.reference)"' <<<"$images")
   ;;
 *)
   sed -n '2,/^set /{/^set /d;s/^# \{0,1\}//;p}' "$0" >&2
