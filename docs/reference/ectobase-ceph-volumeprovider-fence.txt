@@ -1,0 +1,52 @@
+usage: ectobase-ceph-volumeprovider fence list --ceph-keyring=PATH --ceph-pool=POOL
+[--ceph-conf=PATH] [--ceph-user=NAME] [--fence-record-pool=POOL]
+       ectobase-ceph-volumeprovider fence audit (the same flags)
+       ectobase-ceph-volumeprovider fence incidents (the same flags)
+       ectobase-ceph-volumeprovider fence release (the same flags)
+       --obligation=ID... --as-of=SEQ --evidence=EVIDENCE --note=TEXT
+       ectobase-ceph-volumeprovider fence acknowledge (the same flags)
+       --incident=ID... --note=TEXT
+       ectobase-ceph-volumeprovider fence reestablish-record (the same flags)
+       --note=TEXT
+
+A fence obligation keeps a fenced client's OSD blocklist entry until 2106
+(2106-02-07T06:28:15Z, the latest expiry Ceph represents): a krbd client
+writes again once its entry is gone. The record is the Ceph cluster's, shared
+by every VolumePool's provider on it.
+
+The provider ends an obligation by itself once every OSD shows that it takes no
+ticket of the client any more and has no connection of it: about 3 to 4 h after
+the fence with Ceph's default ticket lifetime. It needs Ceph 20.2.4 or later.
+With --end-fence-blocks=false it ends none by itself.
+
+list shows every obligation, by id, the record's seq ("as of"), and what each
+waits for (ENDS). audit
+checks every entry and adds a missing one. release removes the named
+obligations on the evidence you verified, and every entry no other
+obligation needs; it is refused when an entry of one of them gained an
+obligation after --as-of (list again, and verify that fence too).
+EVIDENCE: unmapped (the attachment's device was unmapped and nothing of it
+is outstanding), rebooted (its host rebooted), physically-fenced (its host
+was fenced at the power or network and restarts under control), or forced:
+you know none of that, and take the risk. A fenced client that lives then
+writes again, beside the next holder, and destroys the volume. list shows what
+was forced. A deleted user or Host, an expired Lease, elapsed time or a Ready
+Host are not evidence.
+
+An entry of a standing obligation found missing or shortened is a
+data-integrity incident: FenceIntegrityHealthy is False until you
+acknowledge its fence, which is refused until the entry is listed until
+2106 again. incidents shows them; acknowledge confirms the exclusion is
+restored. It resolves no volume: each volume the incident implicates stays
+refused new access until you investigated its data and resolved it
+(ectobase-ceph-volumeprovider volume --help).
+
+The record lost (deleted, emptied or unreadable while
+client.ectobase-fence-record claims its pool) is never written anew by a
+provider: FenceIntegrityHealthy is False (FenceRecordLost), every Fence
+fails and every new access is refused. reestablish-record writes it anew
+once you followed the procedure in
+https://ceph.ectobase.dev/operate/incidents/#lost-record: it adopts every
+entry listed until 2106 as an obligation (holder "recovered") and opens a
+record-lost incident, which you acknowledge once every fenced client is
+verified cut off; it implicates every volume of the cluster.

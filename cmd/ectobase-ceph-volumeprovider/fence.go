@@ -61,7 +61,8 @@ The record lost (deleted, emptied or unreadable while
 client.ectobase-fence-record claims its pool) is never written anew by a
 provider: FenceIntegrityHealthy is False (FenceRecordLost), every Fence
 fails and every new access is refused. reestablish-record writes it anew
-once you followed the procedure in docs/operations.md: it adopts every
+once you followed the procedure in
+https://ceph.ectobase.dev/operate/incidents/#lost-record: it adopts every
 entry listed until 2106 as an obligation (holder "recovered") and opens a
 record-lost incident, which you acknowledge once every fenced client is
 verified cut off; it implicates every volume of the cluster.`

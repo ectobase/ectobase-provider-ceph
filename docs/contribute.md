@@ -1,0 +1,110 @@
+---
+title: "Contribute"
+description: "Build and test the provider, what each test shows, and where the rules for a change are"
+---
+
+# Contribute
+
+The rules are those of ectobase: [Conventions](https://ectobase.dev/contribute/conventions/),
+[Testing](https://ectobase.dev/contribute/testing/), [Continuous integration](https://ectobase.dev/contribute/ci/),
+[Dependencies](https://ectobase.dev/contribute/dependencies/) and [Release](https://ectobase.dev/contribute/releasing/).
+This page has what is different here.
+
+## Build and test
+
+[Nix](https://nixos.org/download/) brings every tool, Ceph's libraries too. The tests start a small Ceph in Docker, or in VMs that need
+`/dev/kvm`. None needs root.
+
+```sh
+nix develop
+make build lint
+make test              # every Go test, against a real Ceph in Docker. 25 minutes
+make test-simulator    # hosts that are lost, reboot and return, in core's simulator with a real Ceph
+make test-vm           # everything that maps a disk, in VMs
+```
+
+**The build tag.** go-ceph needs the name of the Ceph release: `tentacle` for Ceph 20. The Makefile sets it. For a `go` command of your
+own:
+
+```sh
+make image             # once: the test's Ceph, for Docker
+go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
+```
+
+Most of the time of `make test` goes into this package, as its tests wait for Ceph. With `-run` you run only those that you need.
+
+`make ci` lists what CI runs, and `make ci GROUP=<name>` runs a group as CI does.
+
+| You changed | Run |
+|---|---|
+| a flag or `go.mod` | `make generated` |
+| the chart | `make chart-golden`, and read the diff |
+| a page | `nix run .#docs-serve` to see it, and `nix build .#docs` to check the links |
+| the volumeplugin, or anything that maps a disk | `make test-vm` |
+| how a client is blocked, or how a block ends | `make test-vm-block-ends test-vm-fence-forced` |
+
+## What each test shows { #tests }
+
+| Command | What it runs | What it shows | CI |
+|---|---|---|---|
+| `make test` | every Go test, with Ceph in Docker, a registry and an API server | both halves, imports, the chart, the rights in central. No disk is mapped | group `unit` |
+| `make test-simulator` | the provider in core's simulator, with Ceph in Docker | hosts that are lost, reboot and return, and that no old holder writes ([below](#simulator)) | `simulator` |
+| `make test-vm` | a VM with Ceph and one with the volumeplugin | the kernel's RBD client: connecting, letting go, live migration, a client that lost its network | `vm` |
+| `make test-vm-6.12` | the same with Linux 6.12 | that kernel refuses `aes256k` keys, and works with `aes` | `vm` |
+| `make test-vm-block-ends` | VMs with a Ceph whose tickets live a minute | a client that was cut off writes nothing, neither before nor after its block has ended by itself. Two controls show that its writes land if a pass is told something wrong | `block-ends` |
+| `make test-vm-fence-forced` | the same VMs | what [ending a Fence by force](operate/blocks.md#force) lets through: the old client writes over the new one's data | `fence-forced` |
+| `nix build .#checks.x86_64-linux.vm-krbd-facts` | VMs | prints what the plugin relies on in the kernel. It fails only if a step fails | `vm` |
+
+- The Go tests run core's conformance suites for both halves. Those for the volumeplugin run on a kernel that is played by the test, and in
+  `make test-vm` on a real one.
+- `cmd/ectobase-ceph-volumeprovider` runs central with exactly the rights that the chart gives, and fails if one is missing.
+- `pkg/rbdruntime` checks that the rights of [the provider's user](install/ceph.md#user) are enough, and those of a host's user not too many.
+- `ECTOBASE_HANDOVER_TIMES=<n> make test-vm` measures the steps of a live migration.
+
+### In the simulator { #simulator }
+
+`make test-simulator` runs both halves in [core's simulator](https://ectobase.dev/providers/simulator/). Only the kernel of the
+hosts is replaced: for each disk that is connected, a process with the disk's key writes numbered blocks. The test reads the disks all the time. It fails if a block of an
+older holder lies over one of a newer, or if a write that Ceph had confirmed is gone.
+
+| It does not show | Where that is |
+|---|---|
+| the kernel's RBD client: connecting, flushing, a disk that hangs, what it does after a block | `make test-vm`, `test-vm-6.12`, `test-vm-block-ends` |
+| a guest that boots, and its file system after its host was lost | [ectobase-e2e](https://github.com/ectobase/ectobase-e2e) |
+| a real loss of power | ectobase-e2e |
+| several OSDs and copies | `test-vm-block-ends`, which has two OSDs |
+| live migration | `make test-vm` |
+| load, many hosts, and an OSD that is marked down but runs on | nowhere |
+
+## Where things are
+
+| Path | What is in it |
+|---|---|
+| `pkg/rbdruntime` | the volumeprovider's side: disks, users, records, Fences and blocks. `VolumeRuntime` of ERI |
+| `pkg/krbdplugin` | the volumeplugin: connecting disks and letting go. `VolumePlugin` of ERI |
+| `pkg/rbdconn` | the connection that one half gives to the other |
+| `cmd/` | the two programs |
+| `internal/cephtest`, `hack/ceph-test` | the Ceph of the tests |
+| `test/endtoend` | both halves together, on a real kernel |
+| `nix/vmtest` | the VMs of the tests |
+
+## Update Ceph { #update-ceph }
+
+Ceph comes from the flake's nixpkgs. When its version changes there:
+
+1. Set `CEPH_TEST_IMAGE` in the Makefile and `DefaultImage` in `internal/cephtest` to the new version. They have to be the same.
+2. For another release of Ceph, change the build tag in the Makefile, `.golangci.yml` and `hack/ci-groups.sh`, and add the release to
+   `QualifiedCephReleases` in `pkg/rbdruntime` once its live migration is tested.
+3. Run all tests, also those that CI runs only once a week.
+
+## Follow core { #follow-core }
+
+Each Monday the workflow `bump-core` opens a pull request that moves [core](https://github.com/ectobase/ectobase) to its
+newest commit. By hand:
+
+```sh
+make bump-core generated REV=<a commit of core>
+```
+
+This changes `go.mod` and the flake's input together. To build against a checkout of core beside this one, run
+`make dev-workspace` ([Work across the repositories](https://ectobase.dev/contribute/repositories/)).

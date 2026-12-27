@@ -1,0 +1,9 @@
+Usage of register:
+  -kubeconfig string
+        Kubeconfig of central; empty uses the in-cluster config or $KUBECONFIG.
+  -pool string
+        The VolumePool to register the provider on (required); created if there is
+        none.
+  -service-account string
+        The provider's ServiceAccount, of the namespace ectobase-providers
+        (required).

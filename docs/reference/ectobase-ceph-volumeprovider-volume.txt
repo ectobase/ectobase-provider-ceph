@@ -1,0 +1,21 @@
+usage: ectobase-ceph-volumeprovider volume integrity --ceph-keyring=PATH
+--ceph-pool=POOL [--ceph-conf=PATH] [--ceph-user=NAME] [--fence-record-pool=POOL]
+       ectobase-ceph-volumeprovider volume resolve-integrity (the same flags)
+       --incident=ID --volume=VOLUME... --by=WHO --note=TEXT
+
+A fence incident (fence incidents) implicates volumes: those of its
+entry's obligations, or, for a record-lost incident or an entry of an
+adopted ("recovered") obligation, every volume of the cluster's pools.
+Each stays restricted, new access to it (Publish, Promote) refused on
+every host, until you resolve it for that incident: a fence
+acknowledgement restores the exclusion, never a volume's data.
+
+integrity lists every volume an incident implicates, resolved or not
+(exit status 3 while one is not). A deleted volume's restriction is
+retired by the provider (disposition Deleted) once its RBD image is
+verified permanently gone. resolve-integrity records that you
+investigated the volumes' data and accept it, for the incident: who
+(--by), what was checked (--note), and when. It is refused until the
+incident's fence is acknowledged (fence acknowledge), and for a volume the
+incident does not implicate. For a record-lost incident, run it with the
+volume's own --ceph-pool.

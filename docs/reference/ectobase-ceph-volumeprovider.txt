@@ -1,0 +1,179 @@
+usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE
+--ceph-pool=RADOSPOOL --ceph-keyring=PATH --cell-certificate-dir=DIR
+--known-cells=DIR --known-cells-configmap=NS/NAME [--ceph-conf=PATH]
+[--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...]
+[--leader-elect=false]
+       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live]
+       [--timeout=5s]
+       ectobase-ceph-volumeprovider register --pool=POOL --service-account=NAME
+       [--kubeconfig=PATH]
+       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)
+       ectobase-ceph-volumeprovider volume integrity|resolve-integrity ... (volume
+       --help)
+
+  -allowed-registry value
+        A host (any port) or host:port an import may reach: the registries, their
+        token services and blob stores; repeatable. None: every host (filter the
+        egress then).
+  -attachment-key-type string
+        cephx key type of the attachments' users (client.ecto-*): aes or aes256k;
+        empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel
+        cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must
+        allow it (auth_allowed_ciphers).
+  -blocklist-duration duration
+        The least time a revoked import user's qemu-img (a librbd client) stays on
+        the OSD blocklist; the time is read from the cluster: the OSDs'
+        ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl,
+        plus 30m (logged at startup as "blocklist expiry"). A Fence blocklists an
+        attachment's (krbd) client until 2106, the latest expiry Ceph represents,
+        until its host says it is gone or an operator releases it (fence release).
+        (default 2h30m0s)
+  -call-timeout duration
+        How long one ERI call may take. (default 30s)
+  -capacity string
+        Total size the pool offers, e.g. 10Ti (required).
+  -cell-api-burst int
+        Requests this process's clients of each cell may send in a burst above
+        --cell-api-qps. (default 100)
+  -cell-api-qps float
+        Requests per second this process's clients of each cell sustain (client-side
+        rate limit). (default 50)
+  -cell-certificate-dir string
+        Directory with the provider's client certificate for the cells (tls.crt,
+        tls.key), of the CA for providers; it is read again while the provider runs.
+        With it the provider serves every cell that central knows also directly, and
+        goes on, or starts, while central is unreachable. Empty: it connects to no
+        cell.
+  -ceph-conf string
+        ceph.conf of the cluster. (default "/etc/ceph/ceph.conf")
+  -ceph-keyring string
+        Keyring of --ceph-user (required).
+  -ceph-pool string
+        RADOS pool of the VolumePool's volumes, with the rbd application (required).
+  -ceph-user string
+        cephx user the provider acts as, without "client." (its rights:
+        https://ceph.ectobase.dev/install/ceph/#user). (default "admin")
+  -client-range value
+        The network that the addresses made up for the clients of disks are drawn
+        from, the same for every VolumePool of the Ceph cluster: no host, storage
+        network or Ceph daemon may have an address in it. Empty: 100::/64 or
+        240.0.0.0/4, by the address family of the monitors.
+  -end-fence-blocks
+        End the block of a cut-off client once every OSD shows that it can write no
+        more. For that the provider makes, for each pass, a cephx user with the
+        right to every OSD (osd 'allow *'), and deletes it. Off: it makes no such
+        user, and a block stays until an operator releases it
+        (https://ceph.ectobase.dev/operate/blocks/#switch). (default true)
+  -experimental-volume-writer-handoff
+        Advertise live migration (eri.ectobase.dev/volume-writer-handoff),
+        experimental: only on a Ceph release it was qualified on (20.2), with the
+        hosts' kernels https://ceph.ectobase.dev/operate/live-migration/ names. Off:
+        core migrates no volume of the pool live.
+  -fence-obligation-limit int
+        How many fence obligations may be outstanding for one cell, over every pool
+        of the Ceph cluster, before the cell gets no new authority
+        (https://ceph.ectobase.dev/operate/troubleshoot/#limit). (default 1000)
+  -fence-record-pool string
+        RADOS pool of the Ceph cluster's one fence record, shared by every
+        VolumePool's provider of the cluster; the first provider claims it, and one
+        configured with another refuses to start. Empty: --ceph-pool.
+  -fence-session-grace duration
+        How long the provider waits, while a fence incident is open, before it looks
+        again whether a credential that was used before is in use: its client may be
+        between monitors. (default 10s)
+  -handover-deadline duration
+        How long a live migration's target waits for the source's host to let go of
+        a volume before the source is fenced. (default 5s)
+  -import-min-throughput int
+        Bytes per second a layer download must average over each
+        --import-throughput-window after --import-throughput-grace; negative: no
+        floor. (default 1048576)
+  -import-retry-backoff duration
+        How long after a failed import attempt the next may start; doubled per
+        failed attempt, up to 32 times. (default 30s)
+  -import-throughput-grace duration
+        How long after a download's start the throughput floor applies. (default
+        1m0s)
+  -import-throughput-window duration
+        The window --import-min-throughput is averaged over. (default 1m0s)
+  -import-timeout duration
+        How long one import attempt may take. (default 6h0m0s)
+  -known-cells string
+        Directory in which the ConfigMap of --known-cells-configmap is mounted: the
+        cells the provider knows when it starts.
+  -known-cells-configmap value
+        ConfigMap in central's Kubernetes, <namespace>/<name>, in which the provider
+        keeps the cells it knows. It has to exist.
+  -kubeconfig string
+        Kubeconfig of central; empty uses the in-cluster config or $KUBECONFIG.
+  -leader-elect
+        Enable leader election in central, so one volumeprovider per pool is active.
+        (default true)
+  -leader-election-namespace string
+        Namespace of the leader-election Lease in central: the providers' namespace,
+        which the provider runs in. (default "ectobase-providers")
+  -lock-timeout duration
+        How long a call waits for a volume's record lock. (default 30s)
+  -max-concurrent-imports int
+        How many imports run at once; more wait. (default 4)
+  -max-import-attempts int
+        How many import attempts may fail before the volume FAILS. (default 5)
+  -metrics-bind-address string
+        Address the metrics endpoint binds to; 0 disables it. (default "0")
+  -plain-http-registry value
+        A registry (host:port) reached over plain HTTP; repeatable.
+  -pool string
+        VolumePool this volumeprovider serves (required).
+  -pool-labels string
+        Topology labels of the VolumePool, as k=v,k2=v2.
+  -prlimit string
+        util-linux prlimit, which runs qemu-img under resource limits. (default
+        "prlimit")
+  -provider-lease-namespace string
+        Namespace of the provider Lease in central (volume-pool.<pool>), which the
+        provider renews while it assesses the hosts. (default "ectobase-system")
+  -provisioner string
+        Provisioner of the VolumeClasses the pool serves (required).
+  -purge-budget duration
+        How long one DeleteVolume purges before it answers Unavailable and leaves
+        the rest to the next call. (default 20s)
+  -qemu-img string
+        qemu-img binary with the rbd driver. (default "qemu-img")
+  -reachable-from string
+        Label selector over ComputeCell labels from which the pool's volumes can be
+        attached; empty means every cell.
+  -registry-idle-timeout duration
+        How long a layer download may receive nothing, and a source's resolution may
+        take, before the import attempt fails. (default 2m0s)
+  -resync-interval duration
+        How often the endpoint is checked and the pool reported. (default 10s)
+  -runtime-endpoint string
+        Unix socket the in-process VolumeRuntime listens on; the volumeprovider
+        dials it. (default "unix:///run/ectobase/ceph-volume-runtime.sock")
+  -snapshot-reap-interval duration
+        How often every volume's snapshots (a holder's: ectobase makes none) are
+        removed; negative: only at Publish, Unpublish and Fence. (default 10m0s)
+  -state-dir string
+        Scratch space for imports: needs room for the largest qcow2 layer. (default
+        "/var/lib/ectobase-ceph")
+  -storage-cidr value
+        A storage network (CIDR) of the hosts; repeatable. When set, a credential is
+        good only from its host's addresses inside one, and a host without any gets
+        none. None: any single address.
+  -zap-devel
+        Development Mode
+        defaults(encoder=consoleEncoder,logLevel=Debug,stackTraceLevel=Warn).
+        Production Mode
+        defaults(encoder=jsonEncoder,logLevel=Info,stackTraceLevel=Error)
+  -zap-encoder value
+        Zap log encoding (one of 'json' or 'console')
+  -zap-log-level value
+        Zap Level to configure the verbosity of logging. Can be one of 'debug',
+        'info', 'error', 'panic' or any integer value > 0 which corresponds to
+        custom debug levels of increasing verbosity
+  -zap-stacktrace-level value
+        Zap Level at and above which stacktraces are captured (one of 'info',
+        'error', 'panic').
+  -zap-time-encoding value
+        Zap time encoding (one of 'epoch', 'millis', 'nano', 'iso8601', 'rfc3339' or
+        'rfc3339nano'). Defaults to 'epoch'.

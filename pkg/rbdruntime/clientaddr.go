@@ -37,7 +37,7 @@ import (
 //
 // Two disks in use may still get the same address, as nobody compares them. If one is
 // cut off then, so is the other. With the 64 bits of the IPv6 range that does not
-// happen. With the 28 of the IPv4 range it is rare (docs/operations.md has the
+// happen. With the 28 of the IPv4 range it is rare (https://ceph.ectobase.dev/install/ceph/#monitors has the
 // figures). Nobody writes who may not: the disk that is cut off by mistake gets I/O
 // errors, and its next credential has another address.
 

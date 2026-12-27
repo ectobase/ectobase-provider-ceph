@@ -6,9 +6,15 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
+    ectobase = {
+      url = "github:ectobase/ectobase/57ae35e5f03ece7585efe43a0472d81544206f1a";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "flake-utils";
+    };
   };
 
-  outputs = { self, nixpkgs, flake-utils, ... }:
+  outputs = { self, nixpkgs, flake-utils, ectobase, ... }:
     # Ceph is Linux only.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -75,13 +81,25 @@
           golden = "e2e";
         };
 
+        checks.docs = self.packages.${system}.docs;
+
         # The binaries and their images (nix/packages.nix), x86_64-linux
         # only, tagged with the revision; a dirty tree's ends in -dirty.
         packages = lib.optionalAttrs (system == "x86_64-linux") (import ./nix/packages.nix {
           inherit pkgs;
           rev = self.shortRev or self.dirtyShortRev or "unknown";
         }) // {
-          # The single-node Ceph cluster the tests run against (spec §6).
+          # The documentation site, with core's theme.
+          docs = ectobase.lib.docs.mkSite {
+            inherit pkgs;
+            name = "ectobase-provider-ceph-docs";
+            src = lib.fileset.toSource {
+              root = ./.;
+              # docs/reference shows the chart's values.
+              fileset = lib.fileset.unions [ ./zensical.toml ./docs ./deploy/helm/ectobase-provider-ceph/values.yaml ];
+            };
+          };
+          # The single-node Ceph cluster the tests run against.
           # Load it with `make image`. /var/lib/ceph is a volume: BlueStore
           # needs O_DIRECT, which tmpfs lacks, and `docker run --rm`
           # removes it.
@@ -103,6 +121,12 @@
               Volumes = { "/var/lib/ceph" = { }; };
             };
           };
+        };
+
+        # Serves the site while you edit it.
+        apps.docs-serve = {
+          type = "app";
+          program = lib.getExe (ectobase.lib.docs.serve { inherit pkgs; });
         };
 
         devShells.default = pkgs.mkShell {

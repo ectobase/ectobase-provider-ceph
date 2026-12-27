@@ -136,7 +136,7 @@ func New(opts Options) (*Plugin, error) {
 		return nil, err
 	}
 	if n.incomplete {
-		n.log.Error("the plugin's state of this boot is lost: nothing is staged, and no release is clean, until the host restarts (docs/operations.md)", "stateDir", opts.StateDir)
+		n.log.Error("the plugin's state of this boot is lost: nothing is staged, and no release is clean, until the host restarts (https://ceph.ectobase.dev/operate/troubleshoot/#lost-state)", "stateDir", opts.StateDir)
 	}
 	for att, rec := range n.records {
 		if rec.Flush == flushStarted && !rec.Drained {
@@ -152,7 +152,7 @@ func New(opts Options) (*Plugin, error) {
 		return nil, fmt.Errorf("listing the rbd mappings: %w", err)
 	}
 	if _, err := n.k.ClientUsers(); err != nil {
-		n.log.Warn("the kernel's ceph clients cannot be read (is debugfs mounted at /sys/kernel/debug, and libceph loaded?): releases are signed all the same, but one after a mapping that failed may need a Fence (docs/operations.md, no_client_left)", "error", err)
+		n.log.Warn("the kernel's ceph clients cannot be read (is debugfs mounted at /sys/kernel/debug, and libceph loaded?): releases are signed all the same, but one after a mapping that failed may need a Fence (https://ceph.ectobase.dev/install/hosts/#good-to-know, no_client_left)", "error", err)
 	}
 	for att, s := range n.stagings {
 		spec, err := specOf(s.req)
@@ -626,7 +626,7 @@ func (n *Plugin) update(change func()) error {
 }
 
 // errNoState: the plugin does not know what was here before.
-var errNoState = errors.New("the host's volume plugin lost its state of this boot: the host has to restart (docs/operations.md)")
+var errNoState = errors.New("the host's volume plugin lost its state of this boot: the host has to restart (https://ceph.ectobase.dev/operate/troubleshoot/#lost-state)")
 
 // needState refuses to go on with attachment att while the plugin has no state.
 func (n *Plugin) needState(doing, att string) error {

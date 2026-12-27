@@ -1,0 +1,82 @@
+# The documentation site of this provider, built with Zensical and core's theme. nix build .#docs builds
+# it, and nix run .#docs-serve serves it while you edit.
+[project]
+site_name = "ectobase-provider-ceph"
+site_description = "Persistent disks for ectobase's VMs, in a Ceph cluster."
+site_url = "https://ceph.ectobase.dev/"
+repo_url = "https://github.com/ectobase/ectobase-provider-ceph"
+repo_name = "provider-ceph"
+docs_dir = "docs"
+site_dir = "site"
+nav = [
+  { "Home" = "index.md" },
+  { "Install" = [
+    { "Overview" = "install/index.md" },
+    { "Prepare Ceph" = "install/ceph.md" },
+    { "Prepare the hosts" = "install/hosts.md" },
+    { "Install both halves" = "install/helm.md" },
+    { "Without the chart" = "install/manual.md" },
+  ] },
+  { "Use" = [
+    { "Use a disk" = "use/index.md" },
+    { "Grow and delete" = "use/grow-delete.md" },
+  ] },
+  { "How it works" = [
+    { "Overview" = "how-it-works/index.md" },
+    { "Fences and blocks" = "how-it-works/fencing.md" },
+  ] },
+  { "Operate" = [
+    { "Monitor, update, remove" = "operate/index.md" },
+    { "Image imports" = "operate/imports.md" },
+    { "Live migration" = "operate/live-migration.md" },
+    { "A lost host" = "operate/lost-host.md" },
+    { "End a block by hand" = "operate/blocks.md" },
+    { "Incidents" = "operate/incidents.md" },
+    { "When something is wrong" = "operate/troubleshoot.md" },
+  ] },
+  { "Reference" = [
+    { "Chart values" = "reference/chart.md" },
+    { "Commands" = "reference/commands.md" },
+    { "Ceph users, objects and metrics" = "reference/ceph.md" },
+  ] },
+  { "Contribute" = "contribute.md" },
+]
+
+# The theme of every ectobase site, from the flake input ectobase. site_name marks this site in the
+# switcher of its header.
+[project.theme]
+custom_dir = "ectobase-theme"
+
+# Zensical's default Markdown extensions must be listed here, because setting any extension replaces
+# them.
+[project.markdown_extensions]
+abbr = {}
+admonition = {}
+attr_list = {}
+def_list = {}
+footnotes = {}
+md_in_html = {}
+toc.permalink = true
+pymdownx.arithmatex.generic = true
+pymdownx.betterem = {}
+pymdownx.caret = {}
+pymdownx.details = {}
+pymdownx.emoji.emoji_generator = "zensical.extensions.emoji.to_svg"
+pymdownx.emoji.emoji_index = "zensical.extensions.emoji.twemoji"
+pymdownx.highlight.anchor_linenums = true
+pymdownx.highlight.line_spans = "__span"
+pymdownx.highlight.pygments_lang_class = true
+pymdownx.inlinehilite = {}
+pymdownx.keys = {}
+pymdownx.magiclink = {}
+pymdownx.mark = {}
+pymdownx.smartsymbols = {}
+# docs/reference shows files with it.
+pymdownx.snippets.check_paths = true
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true
+pymdownx.tasklist.custom_checkbox = true
+pymdownx.tilde = {}

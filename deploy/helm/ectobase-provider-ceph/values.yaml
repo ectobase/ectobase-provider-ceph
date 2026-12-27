@@ -36,10 +36,10 @@ certManager:
 #       ceph-user: ectobase
 #
 # The volumeproviders serve every cell directly, besides central, so that a cell recovers
-# its Machines on its own (core's docs/deployment.md, "A provider that serves cells
-# directly"). Which cells there are they read in central, from the ComputeCells: their
-# addresses, host ranges and CAs. A cell's hosts sign with its CA that they let go of a
-# volume. They keep the cells in the ConfigMap <release>-known-cells of ectobase-providers.
+# its Machines on its own (https://ectobase.dev/operate/providers/#a-provider-that-serves-cells-directly).
+# Which cells there are they read in central, from the ComputeCells: their addresses, host
+# ranges and CAs. A cell's hosts sign with its CA that they let go of a volume. They keep
+# the cells in the ConfigMap <release>-known-cells of ectobase-providers.
 volumePools: []
 volumeprovider:
   image: ectobase-ceph-volumeprovider
@@ -79,8 +79,8 @@ volumeprovider:
     ceph-user: admin
     client-range: ""
     # false: the block of a cut-off client stays until an operator releases it, and
-    # the provider never makes the powerful Ceph user that it needs to end one by
-    # itself (docs/operations.md).
+    # the provider never makes the powerful Ceph user that it needs to end one by itself
+    # (https://ceph.ectobase.dev/operate/blocks/#switch).
     end-fence-blocks: true
     experimental-volume-writer-handoff: false
     # How many fence obligations of one cell may stand before it gets no new
@@ -135,11 +135,11 @@ volumeplugin:
   # The hosts, as in core's cell.hosts. Each mounts only the Secret
   # ectobase-volumeplugin-<name> of the release's namespace (tls.crt, tls.key):
   # the certificate of the host's volume plugin, issued by the cell's CA (CN
-  # system:volumeplugin:<name>, O ectobase:volume-plugins, extended key usage
-  # code signing; core's docs/deployment.md). It signs what the host says when it
-  # lets go of a volume, so whoever has its key can free the host's volumes for
-  # another writer. It is required: without one of the Secrets the install fails
-  # and says so. A renewed certificate needs no restart.
+  # system:volumeplugin:<name>, O ectobase:volume-plugins, extended key usage code
+  # signing; https://ectobase.dev/operate/certificates/#release-statements).
+  # It signs what the host says when it lets go of a volume, so whoever has its key can free
+  # the host's volumes for another writer. It is required: without one of the Secrets
+  # the install fails and says so. A renewed certificate needs no restart.
   hosts: []
   # - name: host-1
   #   node: worker-1

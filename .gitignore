@@ -9,3 +9,7 @@ result-*
 # make dev-workspace writes ../go.work (outside the repository); never one here.
 go.work
 go.work.sum
+# The documentation site, as docs-serve and a local build leave it.
+/site/
+/.cache/
+/ectobase-theme

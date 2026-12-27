@@ -18,10 +18,10 @@
 #
 # The state directory is of one boot of the host, and the plugin begins it by
 # itself. Do not delete it while the host runs: the plugin then stages nothing until
-# the host restarts (docs/operations.md).
+# the host restarts (https://ceph.ectobase.dev/operate/troubleshoot/#lost-state).
 #
-# The certificate is the host's volume plugin's, issued by the cell's CA (core's
-# docs/deployment.md). Only root may read its key.
+# The certificate is the host's volume plugin's, issued by the cell's CA
+# (https://ectobase.dev/operate/certificates/#release-statements). Only root may read its key.
 
 [Unit]
 Description=ectobase Ceph VolumePlugin

@@ -65,7 +65,7 @@ type Config struct {
 	// KeyringPath is User's keyring. Required.
 	KeyringPath string
 	// User is the cephx user the provider acts as, without "client.".
-	// Default "admin". Its caps: see the README.
+	// Default "admin". Its caps: https://ceph.ectobase.dev/install/ceph/#user.
 	User string
 	// Pool is the RADOS pool of the VolumePool's volumes; it must exist and
 	// have the rbd application. Required.
@@ -171,7 +171,7 @@ type Config struct {
 	// ExperimentalWriterHandoff advertises live migration
 	// (eri.ectobase.dev/volume-writer-handoff) when every daemon of the cluster
 	// runs a Ceph release it was qualified on (QualifiedCephReleases).
-	// Experimental: qualified by a reduced run only (docs/operations.md), with
+	// Experimental: qualified by a reduced run only (https://ceph.ectobase.dev/operate/live-migration/), with
 	// the krbd kernels documented there. Off: a target's Promote works all the
 	// same, but core migrates no volume of the pool live.
 	ExperimentalWriterHandoff bool

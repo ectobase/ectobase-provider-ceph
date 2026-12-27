@@ -159,7 +159,7 @@ func loadState(dir, bootID string, begun bool) (*nodeState, error) {
 		return empty, nil
 	}
 	if st.Version != stateVersion {
-		return nil, fmt.Errorf("%s has version %d, want %d: it is of another release of the plugin (docs/operations.md)", stateFile, st.Version, stateVersion)
+		return nil, fmt.Errorf("%s has version %d, want %d: it is of another release of the plugin (https://ceph.ectobase.dev/operate/#update)", stateFile, st.Version, stateVersion)
 	}
 	return &st, nil
 }

@@ -72,7 +72,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	// The Ceph backend.
 	fs.StringVar(&c.ceph.ConfPath, "ceph-conf", "/etc/ceph/ceph.conf", "ceph.conf of the cluster.")
 	fs.StringVar(&c.ceph.KeyringPath, "ceph-keyring", "", "Keyring of --ceph-user (required).")
-	fs.StringVar(&c.ceph.User, "ceph-user", "admin", "cephx user the provider acts as, without \"client.\" (caps: see the README).")
+	fs.StringVar(&c.ceph.User, "ceph-user", "admin", "cephx user the provider acts as, without \"client.\" (its rights: https://ceph.ectobase.dev/install/ceph/#user).")
 	fs.StringVar(&c.ceph.Pool, "ceph-pool", "", "RADOS pool of the VolumePool's volumes, with the rbd application (required).")
 	fs.StringVar(&c.ceph.FenceRecordPool, "fence-record-pool", "", "RADOS pool of the Ceph cluster's one fence record, shared by every VolumePool's provider of the cluster; the first provider claims it, and one configured with another refuses to start. Empty: --ceph-pool.")
 	fs.StringVar(&c.ceph.StateDir, "state-dir", "/var/lib/ectobase-ceph", "Scratch space for imports: needs room for the largest qcow2 layer.")
@@ -119,9 +119,9 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		return nil
 	})
 	fs.StringVar(&c.ceph.AttachmentKeyType, "attachment-key-type", "", "cephx key type of the attachments' users (client.ecto-*): aes or aes256k; empty: the monitors' auth_preferred_cipher. aes for hosts whose kernel cannot use aes256k keys (before Linux 7.0 and 6.18.66); the monitors must allow it (auth_allowed_ciphers).")
-	fs.BoolVar(&c.ceph.ExperimentalWriterHandoff, "experimental-volume-writer-handoff", false, "Advertise live migration (eri.ectobase.dev/volume-writer-handoff), experimental: only on a Ceph release it was qualified on (20.2), with the hosts' kernels docs/operations.md lists. Off: core migrates no volume of the pool live.")
-	endBlocks := fs.Bool("end-fence-blocks", true, "End the block of a cut-off client once every OSD shows that it can write no more. For that the provider makes, for each pass, a cephx user with the right to every OSD (osd 'allow *'), and deletes it. Off: it makes no such user, and a block stays until an operator releases it (docs/operations.md).")
-	fs.IntVar(&c.ceph.FenceObligationLimit, "fence-obligation-limit", rbdruntime.DefaultFenceObligationLimit, "How many fence obligations may be outstanding for one cell, over every pool of the Ceph cluster, before the cell gets no new authority (docs/operations.md).")
+	fs.BoolVar(&c.ceph.ExperimentalWriterHandoff, "experimental-volume-writer-handoff", false, "Advertise live migration (eri.ectobase.dev/volume-writer-handoff), experimental: only on a Ceph release it was qualified on (20.2), with the hosts' kernels https://ceph.ectobase.dev/operate/live-migration/ names. Off: core migrates no volume of the pool live.")
+	endBlocks := fs.Bool("end-fence-blocks", true, "End the block of a cut-off client once every OSD shows that it can write no more. For that the provider makes, for each pass, a cephx user with the right to every OSD (osd 'allow *'), and deletes it. Off: it makes no such user, and a block stays until an operator releases it (https://ceph.ectobase.dev/operate/blocks/#switch).")
+	fs.IntVar(&c.ceph.FenceObligationLimit, "fence-obligation-limit", rbdruntime.DefaultFenceObligationLimit, "How many fence obligations may be outstanding for one cell, over every pool of the Ceph cluster, before the cell gets no new authority (https://ceph.ectobase.dev/operate/troubleshoot/#limit).")
 	fs.StringVar(&c.runtimeEndpoint, "runtime-endpoint", defaultRuntimeEndpoint, "Unix socket the in-process VolumeRuntime listens on; the volumeprovider dials it.")
 	c.zap.BindFlags(fs)
 	return fs, func() (*config, error) {

@@ -19,8 +19,8 @@ import (
 	"github.com/ectobase/ectobase/pkg/ocidisk/ocidisktest"
 )
 
-// providerCaps are the caps the README and docs/operations.md give the
-// provider's cephx user, for pool.
+// providerCaps are the caps that docs/install/ceph.md gives the provider's cephx
+// user, for pool.
 func providerCaps(pool string) []string {
 	return []string{
 		"mon", "allow *",

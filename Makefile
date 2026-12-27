@@ -29,6 +29,14 @@ binaries: ## Build the binaries into bin/
 generate: ## Run go generate (nothing is generated yet)
 	$(GO) generate -tags $(GOTAGS) ./...
 
+.PHONY: docs-reference
+docs-reference: export GOFLAGS := -tags=$(GOTAGS)
+docs-reference: ## Write the help of each command to docs/reference, for the site
+	hack/docs-reference.sh
+
+.PHONY: generated
+generated: generate docs-reference tidy vendor-hash ## Bring every generated file up to date (CI checks it)
+
 .PHONY: fmt
 fmt: ## Format the sources
 	$(GO) fmt ./...
@@ -43,8 +51,8 @@ lint: ## Run golangci-lint (the build tags come from .golangci.yml)
 	golangci-lint run --build-tags $(GOTAGS),simtest ./...
 
 .PHONY: tidy
-tidy: ## Tidy go.mod
-	GOWORK=off $(GO) mod tidy
+tidy: ## Tidy go.mod (never prompts for git credentials)
+	GOWORK=off GIT_TERMINAL_PROMPT=0 $(GO) mod tidy
 
 .PHONY: image
 image: ## Build the Ceph test image with Nix and load it into Docker
@@ -172,6 +180,6 @@ dev-workspace: ## Write ../go.work using the sibling checkouts, for local multi-
 	hack/dev-workspace.sh $(WORKSPACE_MODULES)
 
 .PHONY: bump-core
-bump-core: ## Require core and its ERI module at REV, a pushed core commit: go.mod, go.sum and nix/vendor-hash
+bump-core: ## Require core and its ERI module at REV, a pushed core commit: go.mod, go.sum, flake.nix, flake.lock and nix/vendor-hash
 	@test -n "$(REV)" || { echo "usage: make bump-core REV=<core commit>"; exit 2; }
 	hack/bump-core.sh $(REV) $(VENDOR_PACKAGE)
