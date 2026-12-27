@@ -74,3 +74,14 @@ ectobase-providers
   namespace: {{ include "ectobase-ceph.providerNamespace" $ }}
 {{- end }}
 {{- end -}}
+
+{{/* The volumeprovider's metrics port, from its --metrics-bind-address
+("[host]:port"): $flags. Nothing when the address has no port ("0": off). */}}
+{{- define "ectobase-ceph.metricsPort" -}}
+{{- $addr := toString (get . "metrics-bind-address") -}}
+{{- if contains ":" $addr -}}
+ports:
+  - name: metrics
+    containerPort: {{ splitList ":" $addr | last | int }}
+{{- end -}}
+{{- end -}}

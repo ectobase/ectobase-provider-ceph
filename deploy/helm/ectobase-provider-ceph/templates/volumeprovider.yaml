@@ -202,6 +202,9 @@ spec:
             {{- with $.Values.volumeprovider.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- with include "ectobase-ceph.metricsPort" $flags }}
+          {{- . | nindent 10 }}
+          {{- end }}
           # Readiness: the in-process VolumeRuntime's Identity Probe, an OSD
           # operation the server bounds to 2 s (not ready when Ceph is slow
           # or out of reach). Liveness (--live): GetInfo, which never

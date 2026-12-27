@@ -11,7 +11,9 @@ This page is for the days when all is well. For the others there are [A lost hos
 ## Watch these { #metrics }
 
 The volumeprovider serves metrics only if you set the flag `metrics-bind-address`, for example to `":8080"`
-([Install](../install/helm.md#central)). They are then at `/metrics` of its pod. The chart makes no Service for them.
+([Install](../install/helm.md#central)). They are then at `/metrics` of its pod, at the container port `metrics`.
+The chart makes no Service for them: scrape the pods with the label `app.kubernetes.io/component: volumeprovider` in the
+namespace `ectobase-providers`, for example with a `PodMonitor`.
 
 | Metric | Alert if | What to do |
 |---|---|---|

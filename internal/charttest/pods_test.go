@@ -4,6 +4,7 @@
 package charttest_test
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -53,6 +54,23 @@ func TestVolumeproviderPod(t *testing.T) {
 	c := charttest.Container(t, d, "volumeprovider")
 	requireResources(t, c)
 	requireProbes(t, c, "ectobase-ceph-volumeprovider", "unix:///run/ectobase/a.sock")
+}
+
+// The port of the metrics has a name for what scrapes them, once they are on.
+func TestMetricsPort(t *testing.T) {
+	ports := func(args ...string) any {
+		d := charttest.Find(t, pool(t, args...), "Deployment", deployment)
+		return charttest.Container(t, d, "volumeprovider")["ports"]
+	}
+	if got := ports(); got != nil {
+		t.Errorf("by default: ports %v, want none", got)
+	}
+	for _, addr := range []string{":8080", "[::]:8080"} {
+		got := fmt.Sprint(ports("--set-string", "volumeprovider.flags.metrics-bind-address="+addr))
+		if want := "[map[containerPort:8080 name:metrics]]"; got != want {
+			t.Errorf("%s: ports %s, want %s", addr, got, want)
+		}
+	}
 }
 
 // The volumeplugin is privileged, which runs Unconfined whatever the
