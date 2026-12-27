@@ -18,7 +18,7 @@
   rebaseWhen: 'conflicted',
   // The bot of renovate-fixup.yml: with its commits a branch is still Renovate's. The number is the
   // user ID of the bot, from https://api.github.com/users/ectobase-releaser%5Bbot%5D.
-  gitIgnoredAuthors: ['0+ectobase-releaser[bot]@users.noreply.github.com'],
+  gitIgnoredAuthors: ['374316590+ectobase-releaser[bot]@users.noreply.github.com'],
   postUpdateOptions: ['gomodTidy'],
   // A fix of a known vulnerability comes at once, with a pull request of its own.
   vulnerabilityAlerts: {
