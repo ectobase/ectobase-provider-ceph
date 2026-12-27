@@ -43,7 +43,7 @@ func run(args []string) int {
 	if len(args) > 0 && args[0] == "register" {
 		return runRegister(args[1:], os.Stdout, os.Stderr)
 	}
-	// fence list|audit|release: an operator's fence obligations.
+	// fence: an operator's fence obligations and incidents.
 	if len(args) > 0 && args[0] == "fence" {
 		return runFence(args[1:], os.Stdout, os.Stderr)
 	}
@@ -57,8 +57,9 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SIZE --ceph-pool=RADOSPOOL --ceph-keyring=PATH --cell-certificate-dir=DIR --known-cells=DIR --known-cells-configmap=NS/NAME [--ceph-conf=PATH] [--ceph-user=NAME] [--state-dir=DIR] [--runtime-endpoint=unix:///...] [--leader-elect=false]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider probe [--endpoint=RUNTIME-ENDPOINT] [--live] [--timeout=5s]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider register --pool=POOL --service-account=NAME [--kubeconfig=PATH]")
-		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)")
+		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider fence list|audit|incidents|release|acknowledge|reestablish-record ... (fence --help)")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeprovider volume integrity|resolve-integrity ... (volume --help)")
+		fmt.Fprintln(os.Stderr, err)
 		return 0
 	}
 	if err != nil {

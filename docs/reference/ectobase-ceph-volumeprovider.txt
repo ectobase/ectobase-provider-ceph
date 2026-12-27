@@ -7,10 +7,13 @@ usage: ectobase-ceph-volumeprovider --pool=POOL --provisioner=NAME --capacity=SI
        [--timeout=5s]
        ectobase-ceph-volumeprovider register --pool=POOL --service-account=NAME
        [--kubeconfig=PATH]
-       ectobase-ceph-volumeprovider fence list|audit|release ... (fence --help)
+       ectobase-ceph-volumeprovider fence
+       list|audit|incidents|release|acknowledge|reestablish-record ... (fence
+       --help)
        ectobase-ceph-volumeprovider volume integrity|resolve-integrity ... (volume
        --help)
 
+Flags:
   -allowed-registry value
         A host (any port) or host:port an import may reach: the registries, their
         token services and blob stores; repeatable. None: every host (filter the

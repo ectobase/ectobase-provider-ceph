@@ -15,6 +15,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/flaghelp"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/rbdruntime"
 )
 
@@ -161,7 +162,7 @@ func parseAdminFlags(cmd string, verbs, args []string) (*fenceCommand, error) {
 		fs.StringVar(&c.resolve.By, "by", "", "Who investigated the volumes' data and accepts it (required; recorded).")
 		fs.StringVar(&c.resolve.Note, "note", "", "What was checked of the volumes' data, and the outcome (required; recorded).")
 	}
-	if err := fs.Parse(args[1:]); err != nil {
+	if err := flaghelp.Parse(fs, args[1:]); err != nil {
 		return nil, err
 	}
 	if fs.NArg() > 0 {
@@ -211,6 +212,9 @@ func runVolume(args []string, out, errOut io.Writer) int {
 func runAdmin(c *fenceCommand, err error, usage string, out, errOut io.Writer) int {
 	if errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprintln(errOut, usage)
+		if err != flag.ErrHelp { // of one subcommand: it lists the flags
+			_, _ = fmt.Fprintln(errOut, err)
+		}
 		return 0
 	}
 	if err != nil {

@@ -4,6 +4,7 @@ usage: ectobase-ceph-volumeplugin --cert-file=FILE --key-file=FILE
        ectobase-ceph-volumeplugin probe [--endpoint=unix:///...] [--live]
        [--timeout=5s]
 
+Flags:
   -cert-file string
         PEM certificate of this host's volume plugin, issued by the cell's CA
         (core's cell volumeplugin certificate): it signs what the host says when it

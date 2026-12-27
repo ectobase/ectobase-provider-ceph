@@ -39,6 +39,7 @@ func runMain(args []string) int {
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(os.Stderr, "usage: ectobase-ceph-volumeplugin --cert-file=FILE --key-file=FILE [--endpoint=unix:///...] [--state-dir=DIR] [--device-group=GROUP] [--map-timeout=30s] [--log-level=info]")
 		fmt.Fprintln(os.Stderr, "       ectobase-ceph-volumeplugin probe [--endpoint=unix:///...] [--live] [--timeout=5s]")
+		fmt.Fprintln(os.Stderr, err)
 		return 0
 	}
 	if err != nil {

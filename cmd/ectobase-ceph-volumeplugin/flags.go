@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"strings"
 
+	"github.com/ectobase/ectobase-provider-ceph/internal/flaghelp"
 	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 )
 
@@ -24,7 +25,7 @@ type config struct {
 
 func parseFlags(args []string) (*config, error) {
 	fs, finish := newFlagSet()
-	if err := fs.Parse(args); err != nil {
+	if err := flaghelp.Parse(fs, args); err != nil {
 		return nil, err
 	}
 	return finish()

@@ -4,17 +4,19 @@
 #
 # hack/docs-reference.sh: writes the help of each command of cmd/ to
 # docs/reference/<command>.txt, which docs/reference/commands.md shows, and
-# that of the volumeprovider's subcommands to <command>-<subcommand>.txt.
-# --help prints no flags in this repository, so a test of each command adds
-# them. Long lines are wrapped.
+# that of the volumeprovider's subcommands to <command>-<subcommand>.txt. Long
+# lines are wrapped.
 set -euo pipefail
 
 bin=$(mktemp -d)
 trap 'rm -r "$bin"' EXIT
 
-# write FILE wraps its input into docs/reference/FILE.txt.
+# write FILE COMMAND... writes the help of COMMAND to docs/reference/FILE.txt.
 write() {
-  expand -t 4 | awk '
+  local file=$1 help
+  shift
+  help=$("$@" --help 2>&1)
+  expand -t 4 <<<"$help" | awk '
     {
       match($0, /^ */); indent = substr($0, 1, RLENGTH); line = indent
       for (i = 1; i <= NF; i++) {
@@ -22,16 +24,15 @@ write() {
         line = line $i " "
       }
       sub(/ $/, "", line); print line
-    }' > "docs/reference/$1.txt"
+    }' > "docs/reference/$file.txt"
 }
 
 for dir in cmd/*/; do
   name=$(basename "$dir")
   # Not with go run: it also prints what it downloads.
   go build -o "$bin/$name" "./$dir"
-  ECTOBASE_FLAG_REFERENCE=$bin/flags go test -count=1 -run '^TestFlagReference$' "./$dir" > /dev/null
-  { "$bin/$name" --help 2>&1; echo; cat "$bin/flags"; } | write "$name"
+  write "$name" "$bin/$name"
 done
 for sub in register fence volume; do
-  "$bin/ectobase-ceph-volumeprovider" "$sub" --help 2>&1 | write "ectobase-ceph-volumeprovider-$sub"
+  write "ectobase-ceph-volumeprovider-$sub" "$bin/ectobase-ceph-volumeprovider" "$sub"
 done
