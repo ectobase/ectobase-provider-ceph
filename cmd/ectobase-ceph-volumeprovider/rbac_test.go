@@ -324,7 +324,7 @@ func TestRunWithTheChartsRBAC(t *testing.T) {
 	}
 	eventually(t, "the host of the cell ready", func() bool {
 		running()
-		return inCell.Broker.Get(ctx, client.ObjectKeyFromObject(there), there) == nil && meta.IsStatusConditionTrue(there.Status.Conditions, runtimev1alpha1.ConditionProviderReady)
+		return inCell.CellAgent.Get(ctx, client.ObjectKeyFromObject(there), there) == nil && meta.IsStatusConditionTrue(there.Status.Conditions, runtimev1alpha1.ConditionProviderReady)
 	})
 	eventually(t, "the VolumePool's status", func() bool {
 		running()

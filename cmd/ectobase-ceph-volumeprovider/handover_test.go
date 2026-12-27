@@ -53,7 +53,7 @@ import (
 
 // moving is a volume of a Machine that moves live. Central and Ceph are real, and the
 // volumeprovider is core's library as the binary runs it. The test plays the hosts, with
-// librbd clients, and what central's controllers, the cells' and the brokers write.
+// librbd clients, and what central's controllers, the cells' and the cell agents write.
 type moving struct {
 	client.Client // central's
 	t             *testing.T
@@ -192,7 +192,7 @@ func newMoving(t *testing.T, provisioner string, cells ...string) *moving {
 	return m
 }
 
-// newCell starts the API of a cell and registers it in central, with what its broker publishes.
+// newCell starts the API of a cell and registers it in central, with what its agent publishes.
 func (m *moving) newCell(name string, n int) *movingCell {
 	m.t.Helper()
 	cc := &computev1alpha1.ComputeCell{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: computev1alpha1.ComputeCellSpec{HostRanges: []string{fmt.Sprintf("192.0.2.%d/32", n)}}}
@@ -252,7 +252,7 @@ func (m *moving) authorized(s *movingCell, va *runtimev1alpha1.VolumeAttachment,
 		runtimeac.VolumeAttachmentStatus().WithHostBinding(runtimeac.HostBinding().WithRevision(1).
 			WithHostRef(runtimeac.HostReference().WithName(ref.Name).WithUID(ref.UID).WithGeneration(ref.Generation)).
 			WithInstanceUID(va.Spec.InstanceUID).WithMachineEpoch(va.Spec.Epoch))),
-		client.FieldOwner("test-broker"), client.ForceOwnership); err != nil {
+		client.FieldOwner("test-cell-agent"), client.ForceOwnership); err != nil {
 		m.t.Fatal(err)
 	}
 	m.eventually(s, va, "the credential", func() bool { return va.Status.Authorization != nil && len(va.Status.Authorization.Credential) > 0 })
@@ -458,7 +458,7 @@ func (c fromLoopback) Invoke(ctx context.Context, method string, args, reply any
 	return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
 }
 
-// say puts what the host of va says of it on va, as the host does and the brokers
+// say puts what the host of va says of it on va, as the host does and the cell agents
 // carry it.
 func say(t *testing.T, c client.Client, va *runtimev1alpha1.VolumeAttachment, certFile, keyFile string, outcome corev1alpha1.ReleaseOutcome) {
 	t.Helper()

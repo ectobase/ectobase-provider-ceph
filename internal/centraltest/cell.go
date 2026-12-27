@@ -36,10 +36,10 @@ import (
 // Cell is a running cell-apiserver, core's, with a CA of its own. Another CA, the
 // providers', vouches for the providers there.
 type Cell struct {
-	Server   string
-	CA       []byte        // its own, PEM
-	Broker   client.Client // the cell's broker
-	Provider string        // a directory with the provider's tls.crt and tls.key
+	Server    string
+	CA        []byte        // its own, PEM
+	CellAgent client.Client // the cell's agent
+	Provider  string        // a directory with the provider's tls.crt and tls.key
 }
 
 // StartCell boots the API of cell, with a certificate for the provider that is called
@@ -57,9 +57,9 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 	})
 	own, providers := newAuthority(t, "cell-ca"), newAuthority(t, "provider-ca")
 	dir := t.TempDir()
-	serving, broker, provider := filepath.Join(dir, "serving"), filepath.Join(dir, "broker"), filepath.Join(dir, "provider")
+	serving, agent, provider := filepath.Join(dir, "serving"), filepath.Join(dir, "cell-agent"), filepath.Join(dir, "provider")
 	own.issue(t, serving, pkix.Name{CommonName: "ectobase-cell-apiserver"}, x509.ExtKeyUsageServerAuth)
-	own.issue(t, broker, pkix.Name{CommonName: "ectobase:cell-broker", Organization: []string{"ectobase:cell-broker"}}, x509.ExtKeyUsageClientAuth)
+	own.issue(t, agent, pkix.Name{CommonName: "ectobase:cell-agent", Organization: []string{"ectobase:cell-agent"}}, x509.ExtKeyUsageClientAuth)
 	providers.issue(t, provider, pkix.Name{CommonName: "system:provider:" + enforcer, Organization: []string{"ectobase:cell-providers"}}, x509.ExtKeyUsageClientAuth)
 	for name, ca := range map[string]*authority{"ca.crt": own, "provider-ca.crt": providers} {
 		if err := os.WriteFile(filepath.Join(dir, name), ca.pem, 0o600); err != nil {
@@ -124,12 +124,12 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 			t.Fatalf("the cell-apiserver is not ready: %v", err)
 		}
 	}
-	if c.Broker, err = client.New(&rest.Config{Host: c.Server, TLSClientConfig: rest.TLSClientConfig{CAData: own.pem,
-		CertFile: filepath.Join(broker, "tls.crt"), KeyFile: filepath.Join(broker, "tls.key")}}, client.Options{Scheme: Scheme()}); err != nil {
+	if c.CellAgent, err = client.New(&rest.Config{Host: c.Server, TLSClientConfig: rest.TLSClientConfig{CAData: own.pem,
+		CertFile: filepath.Join(agent, "tls.crt"), KeyFile: filepath.Join(agent, "tls.key")}}, client.Options{Scheme: Scheme()}); err != nil {
 		t.Fatal(err)
 	}
 	// What a provider asks a cell's API first: whose it is.
-	if err := c.Broker.Create(context.Background(), &runtimev1alpha1.CellIdentity{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.CellIdentityName},
+	if err := c.CellAgent.Create(context.Background(), &runtimev1alpha1.CellIdentity{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.CellIdentityName},
 		Spec: runtimev1alpha1.CellIdentitySpec{ComputeCellRef: cell,
 			Central: runtimev1alpha1.CentralEndpoint{Server: "https://central.example:6443", TrustAnchors: []string{strings.Repeat("a", 64)}}},
 		Status: runtimev1alpha1.CellIdentityStatus{Registration: runtimev1alpha1.CellRegistrationPending}}); err != nil {
@@ -138,11 +138,11 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 	return c
 }
 
-// Report has the broker deliver the report of the provider p on a host at address.
+// Report has the cell agent deliver the report of the provider p on a host at address.
 func (c *Cell) Report(ctx context.Context, cell types.UID, p runtimev1alpha1.ProviderReference, address string) (*runtimev1alpha1.HostProviderStatus, error) {
 	r := &runtimev1alpha1.HostProviderStatus{ObjectMeta: metav1.ObjectMeta{Name: runtimev1alpha1.HostProviderStatusName(cell, "h1-uid", p.Kind, p.UID)},
 		Spec: runtimev1alpha1.HostProviderStatusSpec{HostRef: runtimev1alpha1.HostReference{Name: "h1", UID: "h1-uid", Generation: "h1-uid-1"}, ProviderRef: p, Addresses: []string{address}}}
-	return r, c.Broker.Create(ctx, r)
+	return r, c.CellAgent.Create(ctx, r)
 }
 
 // authority is a certificate authority.

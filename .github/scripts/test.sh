@@ -102,10 +102,10 @@ for title in \
   "fix(computelet): check every node" \
   "chore(main): release 0.2.2" \
   "build(deps): update the flake inputs" \
-  "refactor(broker,computelet)!: rename the flag" \
+  "refactor(cell-agent,computelet)!: rename the flag" \
   "feat!: drop the old API" \
   "ci(release): rebuild the release pull request" \
-  "style(broker): wrap a doc comment" \
+  "style(cell-agent): wrap a doc comment" \
   "deps: update module golang.org/x/net to v0.62.0" \
   "revert: feat: add a kind"; do
   expect pass "the title '$title'" bash "$scripts/pr-title.sh" "$title"
@@ -224,14 +224,14 @@ version() {
   version 4 400 1234567
   version 5 90 v0.1.0
   version 6 90 sha256-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.sig
-} | jq -s . >"$registry/broker"
+} | jq -s . >"$registry/cell-agent"
 {
   version 7 90
   version 8 90 abcdef8 v0.2.0
   version 9 90 main
   version 10 90 abcdef10
   version 11 90 abcdef1-dirty
-} | jq -s . >>"$registry/broker"
+} | jq -s . >>"$registry/cell-agent"
 { version 21 90 abcdef1; version 22 60 abcdef2; version 23 50 v0.1.0; } | jq -s . >"$registry/quiet"
 version 31 90 v0.1.0 | jq -s . >"$registry/released"
 { version 22 90 abcdef2; version 24 80 abcdef4; version 25 1 abcdef5; } | jq -s . >"$registry/stuck"
@@ -249,16 +249,16 @@ chmod +x "$registry/gh"
 # old COMMAND... runs the script with this registry, and deleted WANT compares what it deleted.
 old() { rm -f "$registry/deleted"; env PATH="$registry:$PATH" GITHUB_REPOSITORY_OWNER=ectobase "$@" >"$registry/log" 2>&1; }
 deleted() { [ "$(cat "$registry/deleted" 2>/dev/null | tr '\n' ' ')" = "$1" ]; }
-expect pass "old images of main are deleted" old "$scripts/old-images.sh" delete broker released empty
-expect pass "but no other version" deleted "broker/versions/4 broker/versions/3 "
-expect pass "with another limit" old DAYS=20 "$scripts/old-images.sh" delete broker
-expect pass "it deletes those older than that" deleted "broker/versions/4 broker/versions/3 broker/versions/2 "
+expect pass "old images of main are deleted" old "$scripts/old-images.sh" delete cell-agent released empty
+expect pass "but no other version" deleted "cell-agent/versions/4 cell-agent/versions/3 "
+expect pass "with another limit" old DAYS=20 "$scripts/old-images.sh" delete cell-agent
+expect pass "it deletes those older than that" deleted "cell-agent/versions/4 cell-agent/versions/3 cell-agent/versions/2 "
 expect pass "the newest image of main stays, however old" old "$scripts/old-images.sh" delete quiet
 expect pass "and the one before it goes" deleted "quiet/versions/21 "
-expect pass "list deletes nothing" old "$scripts/old-images.sh" list broker quiet
+expect pass "list deletes nothing" old "$scripts/old-images.sh" list cell-agent quiet
 expect pass "it deleted nothing" deleted ""
-expect fail "a package whose versions GitHub does not list" old "$scripts/old-images.sh" delete missing broker
-expect pass "the others are done all the same" deleted "broker/versions/4 broker/versions/3 "
+expect fail "a package whose versions GitHub does not list" old "$scripts/old-images.sh" delete missing cell-agent
+expect pass "the others are done all the same" deleted "cell-agent/versions/4 cell-agent/versions/3 "
 expect fail "a version that GitHub does not delete" old "$scripts/old-images.sh" delete stuck
 expect pass "the next one is deleted all the same" deleted "stuck/versions/24 "
 
