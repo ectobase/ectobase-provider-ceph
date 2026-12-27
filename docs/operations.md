@@ -899,7 +899,8 @@ command for a user that exists.
 An entry goes in three cases only:
 - **by itself**, once Ceph shows that the client can write no more: no OSD takes a ticket
   of it, and none has a connection of it. No host is asked, and nobody has to do anything. It takes
-  about 3 to 4 h with Ceph's default ticket lifetime (`auth_service_ticket_ttl`, 1 h; computed), and needs
+  about 3 to 4 h with Ceph's default ticket lifetime (`auth_service_ticket_ttl`, 1 h), and up to 5 h in
+  a cluster that was only just made (measured): its first change of the secrets comes after 2 h. It needs
   Ceph 20.2.4 or later;
 - an operator releases it on evidence (*Releasing a fence*);
 - an operator forces the end of the Fence (*Ending a Fence by force*).
