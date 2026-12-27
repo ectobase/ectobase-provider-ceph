@@ -37,7 +37,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs := flag.NewFlagSet("ectobase-ceph-volumeplugin", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	c := &config{}
-	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the VolumePlugin listens on; the computelet's --volume-plugin-endpoint.")
+	fs.StringVar(&c.endpoint, "endpoint", defaultEndpoint, "Unix socket the VolumePlugin listens on, in the directory that the computelet's --plugin-dir names.")
 	fs.StringVar(&c.node.StateDir, "state-dir", krbdplugin.DefaultStateDir, "Directory of the plugin's record of what is and was staged since the host started.")
 	fs.StringVar(&c.node.CertFile, "cert-file", "", "PEM certificate of this host's volume plugin, issued by the cell's CA (core's cell volumeplugin certificate): it signs what the host says when it lets go of a volume, without which the volume is free only after a Fence. It is read at every use (required).")
 	fs.StringVar(&c.node.KeyFile, "key-file", "", "PEM private key of --cert-file (required).")

@@ -15,8 +15,8 @@ Flags:
         (/dev/mapper/ectobase-<attachment>): mode 0660 of that group. Empty: root's,
         0600; the hypervisor must then run as root.
   -endpoint string
-        Unix socket the VolumePlugin listens on; the computelet's
-        --volume-plugin-endpoint. (default
+        Unix socket the VolumePlugin listens on, in the directory that the
+        computelet's --plugin-dir names. (default
         "unix:///run/ectobase/plugins/ceph-volume-plugin.sock")
   -key-file string
         PEM private key of --cert-file (required).
