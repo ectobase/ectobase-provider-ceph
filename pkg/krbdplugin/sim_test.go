@@ -214,15 +214,16 @@ func (s *simulation) lostHostWritesLate(t *testing.T, blocked bool) *simClient {
 	if now.disk != old.disk || now.holder <= old.holder {
 		t.Fatalf("holder %d of %s followed holder %d of %s", now.holder, now.disk.name, old.holder, old.disk.name)
 	}
-	late := func() error {
-		if !blocked {
-			s.unblock(t, old.Addr)
-		}
-		return errors.Join(old.findNetwork(), old.ask(doLate, 30*time.Second))
+	late := func() error { return errors.Join(old.findNetwork(), old.ask(doLate, 30*time.Second)) }
+	if !blocked && s.unblock(t, old.Addr) == 0 {
+		t.Fatalf("the new holder writes, and Ceph has no block of the old one, %s", old.Addr)
 	}
 	err := late()
 	if !blocked && errors.Is(err, syscall.ESHUTDOWN) {
-		err = late() // the provider looks every minute, and may have blocked it again just then
+		// The provider looks every minute, and may have blocked it again just then. Or the
+		// answer was of the map before.
+		t.Logf("refused once more, with %d blocks to take away", s.unblock(t, old.Addr))
+		err = late()
 	}
 	t.Logf("the disk has holder %d, and Ceph answers the write of holder %d: %v", now.holder, old.holder, err)
 	if blocked && !errors.Is(err, syscall.ESHUTDOWN) {
@@ -257,7 +258,7 @@ func (s *simulation) lostHostWritesLate(t *testing.T, blocked bool) *simClient {
 }
 
 // unblock takes the client with address from Ceph's blocklist, and waits until the OSD knows it.
-func (s *simulation) unblock(t *testing.T, address string) {
+func (s *simulation) unblock(t *testing.T, address string) (n int) {
 	t.Helper()
 	ip, _, _ := strings.Cut(address, ":")
 	mon := func(cmd map[string]string) []byte {
@@ -271,7 +272,6 @@ func (s *simulation) unblock(t *testing.T, address string) {
 		}
 		return out
 	}
-	n := 0
 	for dec := json.NewDecoder(strings.NewReader(string(mon(map[string]string{"prefix": "osd blocklist ls", "format": "json"})))); ; {
 		var entries []struct{ Addr, Range string }
 		if err := dec.Decode(&entries); err == io.EOF {
@@ -292,9 +292,6 @@ func (s *simulation) unblock(t *testing.T, address string) {
 			}
 		}
 	}
-	if n == 0 {
-		t.Fatalf("INCONCLUSIVE: the blocklist has no entry of %s", ip)
-	}
 	var now struct{ Epoch int }
 	if err := json.Unmarshal(mon(map[string]string{"prefix": "osd stat", "format": "json"}), &now); err != nil {
 		t.Fatal(err)
@@ -312,6 +309,7 @@ func (s *simulation) unblock(t *testing.T, address string) {
 		}
 		return nil
 	})
+	return n
 }
 
 func (s *simulation) refusals() (n int64) {
