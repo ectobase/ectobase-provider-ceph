@@ -26,6 +26,11 @@
         };
         vmtest = import ./nix/vmtest { inherit pkgs; };
         k8sSchemas = pkgs.callPackage ./nix/k8s-schemas.nix { };
+        # What core's simulator runs of Kubernetes (make test-simulator).
+        simKubernetes = pkgs.runCommand "ectobase-sim-kubernetes" { } ''
+          mkdir $out
+          ln -s ${pkgs.etcd}/bin/etcd ${pkgs.kubernetes}/bin/kube-{apiserver,controller-manager} $out
+        '';
       in
       {
         # The NixOS VM tests (nix/vmtest); make test-vm runs the driver.
@@ -123,6 +128,7 @@
           CGO_LDFLAGS = "-L${ceph.lib}/lib -Wl,-rpath,${ceph.lib}/lib";
           # hack/test-chart.sh validates against these.
           ECTOBASE_K8S_SCHEMAS = k8sSchemas;
+          ECTOBASE_SIM_KUBERNETES_BINARIES = simKubernetes;
         };
       });
 }

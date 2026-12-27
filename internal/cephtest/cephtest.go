@@ -103,6 +103,9 @@ type Options struct {
 	// Mons is the number of monitors, named a, b, c, ...; default 1. Only
 	// mon.a must stay up: StopMon stops the others.
 	Mons int
+	// Preload, when set, is a library that every daemon loads first (LD_PRELOAD): the
+	// shim of testdata/hostaddr.c. The container needs to be this package's own.
+	Preload string
 }
 
 // Start starts a cluster with one monitor and waits until it is healthy.
@@ -111,6 +114,9 @@ func Start(ctx context.Context) (*Cluster, error) { return StartWith(ctx, Option
 // StartWith starts a cluster as o says and waits until it is healthy.
 func StartWith(ctx context.Context, o Options) (*Cluster, error) {
 	if conf := os.Getenv(ConfEnv); conf != "" {
+		if o.Preload != "" {
+			return nil, fmt.Errorf("cephtest: the cluster of %s takes no library to preload", ConfEnv)
+		}
 		return external(ctx, conf, os.Getenv(KeyringEnv))
 	}
 	if _, err := exec.LookPath("docker"); err != nil {
@@ -145,7 +151,11 @@ func StartWith(ctx context.Context, o Options) (*Cluster, error) {
 	}
 	args := []string{"run", "-d", "--rm", "--name", c.container, "--network", "host",
 		"-e", "MON_PORTS=" + strings.Join(ports, " "), "-e", "CEPH_POOL=" + Pool,
-		"-v", dir + ":/out", image}
+		"-v", dir + ":/out"}
+	if o.Preload != "" {
+		args = append(args, "-v", o.Preload+":/preload.so:ro", "-e", "LD_PRELOAD=/preload.so")
+	}
+	args = append(args, image)
 	if out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput(); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("cephtest: docker run: %w: %s", err, bytes.TrimSpace(out))

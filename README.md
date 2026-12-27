@@ -220,6 +220,7 @@ make binaries    # both binaries into bin/
 make lint        # golangci-lint
 make image       # build the Ceph test image with Nix and load it into Docker
 make test        # loads the image, then runs every test against real Ceph
+make test-simulator  # VMs that lose their host, in core's simulator, against real Ceph (no VM)
 make test-vm     # the krbd tests, as root in NixOS VMs (needs /dev/kvm only)
 make test-vm-6.12  # krbd on Linux 6.12, with aes attachment keys (no aes256k)
 make test-vm-block-ends  # a cut off client, before and after its block ends (8 min)
@@ -311,6 +312,30 @@ go test -tags tentacle -race -count=1 ./pkg/rbdruntime/
 - A Ceph version bump in nixpkgs changes the image tag: update
   `CEPH_TEST_IMAGE` in the Makefile and `cephtest.DefaultImage`, and the
   go-ceph build tag if the Ceph release name changes.
+
+#### In core's simulator
+
+`make test-simulator` runs this provider and its volume plugin in
+[core's simulator](https://github.com/ectobase/ectobase/blob/main/docs/simulator.md),
+against the Ceph test container: a VM starts, its host is lost, reboots or returns, and
+the VM starts again on its disk. It needs Docker, but no root and no VM. Only the kernel of
+the hosts is replaced: for each mapping, a process with the disk's credential, and with no
+other right, comes from the host's address, takes the image's lock and writes numbered blocks
+(`pkg/krbdplugin/sim_client_test.go`). All the time, the test reads the disks and
+fails if a block of an older holder lies over one of a newer holder, or if a write that
+Ceph acknowledged is gone. A last scenario takes a block away, and has to find just that.
+
+It shows that provider, plugin and core fit together over the loss, the reboot and the return
+of a host, and that Ceph refuses the old holder's writes. It does not show:
+
+| Not shown | Where it is |
+|---|---|
+| krbd itself: mapping, flush, unmap of a hung disk, what it does after a block | `make test-vm`, `test-vm-6.12`, `test-vm-block-ends` |
+| a guest that boots, and its file system after a host loss | the e2e tests |
+| a real loss of power, with what sits in a host's memory | the e2e tests |
+| several OSDs and copies, and an OSD that is marked down but runs on | the VM tests, as far as they go: `test-vm-block-ends` has two OSDs |
+| live migration, load, many hosts | live migration: `make test-vm`; the others nowhere |
+| what provider and plugin still hold after a scenario | nowhere yet (core's `Fixture.Holdings`) |
 
 ## Deployment
 

@@ -40,6 +40,7 @@ vet: ## Run go vet
 .PHONY: lint
 lint: ## Run golangci-lint (the build tags come from .golangci.yml)
 	golangci-lint run ./...
+	golangci-lint run --build-tags $(GOTAGS),simtest ./...
 
 .PHONY: tidy
 tidy: ## Tidy go.mod
@@ -56,6 +57,13 @@ envtest-assets: ## Download envtest's kube-apiserver and etcd into bin/k8s and p
 .PHONY: test
 test: image ## Run every test (needs Docker; the Ceph tests start the test image; envtest for central)
 	KUBEBUILDER_ASSETS="$$($(MAKE) -s envtest-assets)" ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) $(GO) test -tags $(GOTAGS) -timeout $(TEST_TIMEOUT) ./... $(testargs)
+
+# A process stands in for each mapping of the kernel client (pkg/krbdplugin/sim_client_test.go).
+.PHONY: test-simulator
+test-simulator: image ## Run the provider and the volume plugin in core's simulator, against the Ceph test image (needs Docker; no root, no VM)
+	$(GO) build -o $(LOCALBIN)/ectobase-sim github.com/ectobase/ectobase/cmd/ectobase-sim
+	ECTOBASE_SIM_BINARY=$(LOCALBIN)/ectobase-sim ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) \
+		$(GO) test -tags $(GOTAGS),simtest -timeout $(TEST_TIMEOUT) -count=1 -v -run '^TestSim(Client|ulator)$$' ./pkg/krbdplugin $(testargs)
 
 # The NixOS VM tests: the test binaries are built here, in the dev shell,
 # and run as root in VMs (nix/vmtest) that share this host's /nix/store.
