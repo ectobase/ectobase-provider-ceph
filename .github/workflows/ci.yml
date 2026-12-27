@@ -177,7 +177,10 @@ jobs:
             echo "The run $RUN of $GITHUB_SHA ($GITHUB_EVENT_NAME) failed." >body.md
             issue ci-failure "CI fails on main"
           fi
-          if compgen -G 'flaky/*/flaky.md' >/dev/null; then
-            { printf 'The run %s of %s passed these only when run again.\n\n' "$RUN" "$GITHUB_SHA"; cat flaky/*/flaky.md; } >body.md
+          # One artifact is unpacked into flaky/ itself, several into a directory each.
+          shopt -s globstar nullglob
+          flaky=(flaky/**/flaky.md)
+          if [ ${#flaky[@]} != 0 ]; then
+            { printf 'The run %s of %s passed these only when run again.\n\n' "$RUN" "$GITHUB_SHA"; cat "${flaky[@]}"; } >body.md
             issue flaky "Flaky tests"
           fi
