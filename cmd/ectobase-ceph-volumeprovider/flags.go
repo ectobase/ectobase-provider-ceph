@@ -88,7 +88,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 		c.ceph.AllowedRegistries = append(c.ceph.AllowedRegistries, v)
 		return nil
 	})
-	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "The least time a revoked import user's qemu-img (a librbd client) stays on the OSD blocklist; the time is read from the cluster: the OSDs' ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl, plus 30m (logged at startup as \"blocklist expiry\"). A Fence blocklists an attachment's (krbd) client until 2106, the latest expiry Ceph represents, until its host says it is gone or an operator releases it (fence release).")
+	fs.DurationVar(&c.ceph.BlocklistDuration, "blocklist-duration", rbdruntime.DefaultBlocklistDuration, "The least time a revoked import user's qemu-img (a librbd client) stays on the OSD blocklist; the time is read from the cluster: the OSDs' ms_connection_idle_timeout plus twice the monitors' auth_service_ticket_ttl, plus 30m (logged at startup as \"blocklist expiry\"). It is not for the block of a fenced attachment's (krbd) client: that one has no end in time (Ceph shows 2106). The provider ends it by itself once every OSD shows that the client can write no more (--end-fence-blocks), or an operator releases it (fence release).")
 	fs.Func("storage-cidr", "A storage network (CIDR) of the hosts; repeatable. When set, a credential is good only from its host's addresses inside one, and a host without any gets none. None: any single address.", func(v string) error {
 		p, err := parseNetwork(v)
 		if err != nil {
