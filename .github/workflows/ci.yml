@@ -24,9 +24,10 @@ on:
         type: string
         default: ready
 
-# A newer run of a pull request cancels the older one. On main every commit's run finishes.
+# A newer run of a pull request cancels the older one. On main a run that started finishes, and of
+# those that wait only the newest one stays.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref_name) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
