@@ -1,0 +1,54 @@
+# Keeps the cache of GitHub Actions small, which holds 10 GB. Every day it deletes the paths of the
+# binary cache that no branch's latest run used, after a grace period, and old copies of Go's build
+# cache. It has to run on main because main's cache is never removed with a branch.
+name: cache-gc
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Plan only; delete nothing.
+        type: boolean
+        default: false
+
+concurrency:
+  group: cache-gc
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  gc:
+    if: github.repository_owner == 'ectobase'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      # Needed to delete cache entries.
+      actions: write
+    steps:
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Read-only, because this job only needs the Hestia binary and the cache tokens.
+      - uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+        with:
+          version: v3.1.0
+          read-only: true
+      - name: Collect garbage
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry-run && '--dry-run' || '' }}
+        # Unused paths go after 3 days instead of 14, as Go's build cache needs room too.
+        run: |
+          # shellcheck disable=SC2086
+          "$HESTIA_BIN" gc --push-ttl 3 $DRY_RUN
+      # Each push to main saves all of it anew. A job takes the newest one.
+      - name: Delete old copies of Go's build cache
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh cache list --key go- --ref refs/heads/main --sort created_at --order desc --limit 100 --json id --jq '.[2:][].id' |
+            xargs -r -n 1 gh cache delete

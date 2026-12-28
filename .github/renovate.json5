@@ -30,6 +30,18 @@
   automergeType: 'pr',
   platformAutomerge: true,
   automergeStrategy: 'squash',
+  customManagers: [
+    {
+      customType: 'regex',
+      description: "Hestia's version beside its action",
+      managerFilePatterns: ['/^\\.github/(actions/nix/action|workflows/cache-gc)\\.yml$/'],
+      matchStrings: [
+        'uses: Mic92/hestia@[0-9a-f]+ # v\\S+\\n\\s+with:\\n\\s+version: (?<currentValue>v\\S+)',
+      ],
+      depNameTemplate: 'Mic92/hestia',
+      datasourceTemplate: 'github-releases',
+    },
+  ],
   packageRules: [
     {
       // Instead of fix and chore from config:recommended. A new release waits for seven days, so
@@ -72,7 +84,7 @@
       dependencyDashboardApproval: true,
     },
     {
-      matchManagers: ['github-actions'],
+      matchManagers: ['github-actions', 'custom.regex'],
       semanticCommitType: 'ci',
       semanticCommitScope: 'deps',
     },
@@ -88,9 +100,10 @@
       // The actions in jobs that can sign as the release workflow (id-token: write) or that hold
       // the key of the release GitHub App. A maintainer reads the diff and merges it. Add every
       // action that such a job starts to use.
-      matchManagers: ['github-actions'],
+      matchManagers: ['github-actions', 'custom.regex'],
       matchDepNames: [
         'cachix/install-nix-action',
+        'Mic92/hestia',
         'actions/checkout',
         'actions/upload-artifact',
         'actions/download-artifact',

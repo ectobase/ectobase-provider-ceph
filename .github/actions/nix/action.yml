@@ -1,0 +1,28 @@
+# Installs Nix and connects it to the binary cache. Run it after the checkout, in every job that
+# builds more than the documentation.
+name: nix
+description: Install Nix and the binary cache
+
+inputs:
+  read-only:
+    description: Whether the job only reads the cache and writes nothing to it
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # It also lets every user open /dev/kvm, for the tests in VMs.
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      with:
+        # The download server refuses connections at times.
+        extra_nix_config: download-attempts = 10
+    # The binary cache lives in the GitHub Actions cache. A job reads what main and earlier runs of
+    # its pull request built, and uploads its own builds at the end unless it is read-only. Paths
+    # signed by cache.nixos.org are not uploaded.
+    - uses: Mic92/hestia@dfed9ced335d28978ba74e513939a10db1f71025 # v3.1.0
+      with:
+        version: v3.1.0
+        upstream-cache-filter: true
+        drain-timeout: 900
+        read-only: ${{ inputs.read-only }}

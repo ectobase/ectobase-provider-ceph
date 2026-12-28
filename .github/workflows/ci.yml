@@ -68,6 +68,8 @@ jobs:
     timeout-minutes: ${{ matrix.minutes }}
     permissions:
       contents: read
+      # Hestia checks which cached packs GitHub has evicted.
+      actions: read
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
@@ -75,11 +77,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # It also lets every user open /dev/kvm, for the tests in VMs.
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-        with:
-          # The download server refuses connections at times.
-          extra_nix_config: download-attempts = 10
+      - uses: ./.github/actions/nix # zizmor: ignore[self-repository]
       # Go's modules and build cache. Only the group unit on main writes them.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

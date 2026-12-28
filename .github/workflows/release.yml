@@ -178,6 +178,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read
       packages: write
       id-token: write
       attestations: write
@@ -194,10 +195,9 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
-      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: ./.github/actions/nix # zizmor: ignore[self-repository]
         with:
-          # The download server refuses connections at times.
-          extra_nix_config: download-attempts = 10
+          read-only: true
       - name: Build the image and its SBOM
         id: build
         run: |
