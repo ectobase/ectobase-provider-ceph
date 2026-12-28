@@ -52,7 +52,7 @@ let
     virtualisation.diskSize = 2048;
     # rbd; device-mapper for the volumeplugin's devices; the others to break and to drop connections.
     boot.kernelModules = [ "rbd" "dm_mod" "tcp_diag" "nf_tables" ];
-    environment.systemPackages = with pkgs; [ ceph keyutils util-linux jq strace lvm2 nftables ];
+    environment.systemPackages = with pkgs; [ ceph keyutils util-linux e2fsprogs jq strace lvm2 nftables ];
   };
 in
 {
