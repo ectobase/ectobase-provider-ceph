@@ -17,6 +17,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/ectobase/ectobase-provider-ceph/deploy/udev"
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 )
 
@@ -203,4 +204,76 @@ func TestKrbdUdevLeavesTheDeviceAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.gone(t)
+}
+
+// TestKrbdTheHostKeepsOffTheGuestsDisks: with the rule of deploy/udev a host with LVM does
+// not start the volume group that a guest has on its disk. It would have the mapping
+// open for good.
+func TestKrbdTheHostKeepsOffTheGuestsDisks(t *testing.T) {
+	requireKrbd(t)
+	rule := "/run/udev/rules.d/" + udev.DisksFile
+	byUdev(t, udev.Disks, "sh", "-c", "mkdir -p /run/udev/rules.d && cat > "+rule+" && udevadm control --reload")
+	t.Cleanup(func() { byUdev(t, "", "sh", "-c", "rm "+rule+" && udevadm control --reload") })
+	run := func(in, name string, args ...string) {
+		t.Helper()
+		cmd := exec.Command(name, args...)
+		cmd.Stdin = strings.NewReader(in)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s: %v: %s", cmd, err, out)
+		}
+	}
+	lvm := func(args ...string) {
+		t.Helper()
+		run("", "lvm", append(args, "--config", `devices { filter=["a|^/dev/mapper/ectobase-|","r|.*|"] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 }`)...)
+	}
+	vg := "guest" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	for what, c := range map[string]struct {
+		guest func(dev string)
+		disk  string // the device of rbd<N> that has the content
+	}{
+		"a volume group": {func(dev string) {
+			lvm("vgcreate", vg, dev)
+			lvm("lvcreate", "-an", "-Zn", "-Wn", "-L", "4M", "-n", "root", vg)
+		}, ""},
+		"a partition": {func(dev string) {
+			run("label: gpt\nstart=2048\n", "sfdisk", "--no-reread", "--no-tell-kernel", dev)
+			swap := filepath.Join(t.TempDir(), "swap")
+			run("", "truncate", "-s", "4M", swap)
+			run("", "mkswap", swap)
+			run("", "dd", "if="+swap, "of="+dev, "bs=1M", "seek=1", "count=1", "conv=fsync")
+		}, "p1"},
+	} {
+		t.Run(what, func(t *testing.T) {
+			f := newKrbdFixture(t)
+			c.guest(f.dev)
+			if _, err := f.unstage(t); err != nil {
+				t.Fatal(err)
+			}
+			// The host sees the disk for the first time with its content.
+			f.req = stageReq(t, f.vol, newID("att"), 2, active, false)
+			resp, err := f.n.Stage(t.Context(), f.req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.dev = device(t, resp)
+			disk := fmt.Sprintf("rbd%d", oneMapping(t, f.n, f.att()).ID) + c.disk
+			settleUdev(t)
+			if props := udevadm(t, "info", "--query=property", "--path=/sys/class/block/"+disk); strings.Contains(props, "ID_FS_") {
+				t.Errorf("udev looked at what is on %s:\n%s", disk, props)
+			}
+			holders, err := filepath.Glob("/sys/class/block/" + disk + "/holders/*/dm/name")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, h := range holders {
+				if by, err := os.ReadFile(h); err != nil || strings.TrimSpace(string(by)) != dmName(f.att()) {
+					t.Errorf("%s has %s open: %v", by, disk, err)
+				}
+			}
+			if _, err := f.unstage(t); err != nil {
+				t.Fatal(err)
+			}
+			f.gone(t)
+		})
+	}
 }

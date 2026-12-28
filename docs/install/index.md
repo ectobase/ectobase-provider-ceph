@@ -15,7 +15,7 @@ The provider has two halves, and one chart for both:
 ## The order
 
 1. [Prepare Ceph](ceph.md): a pool, a user for the provider, and keys that your hosts' kernel can use.
-2. [Prepare the hosts](hosts.md): the kernel, the network, and the group of the VMs' processes.
+2. [Prepare the hosts](hosts.md): the kernel, the network, the group of the VMs' processes, and a udev rule.
 3. [Install both halves](helm.md) and make the class that users name.
 4. [Make a VM with a disk](../use/index.md) to see that all of it works.
 
