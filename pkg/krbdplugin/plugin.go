@@ -527,6 +527,10 @@ func (n *Plugin) remake(att string, s *staging, bare *volumepluginv1alpha1.Stage
 		return err
 	}
 	if info.Exists && rec.Writable {
+		// A call before this one got no further than the suspend.
+		if err := n.run(d, rec); err != nil {
+			return err
+		}
 		ms, err := n.mappingsOf(att)
 		if err != nil {
 			return err
@@ -536,6 +540,12 @@ func (n *Plugin) remake(att string, s *staging, bare *volumepluginv1alpha1.Stage
 		}
 	}
 	if err := n.removeDevices(att, d); err != nil {
+		if errors.Is(err, errBusy) {
+			// Somebody opened it meanwhile, the hypervisor maybe, and keeps it.
+			if rerr := n.run(d, rec); rerr != nil {
+				return rerr
+			}
+		}
 		return err
 	}
 	return n.update(func() { s.req, s.keySHA256, s.pending = bare, digest, true })

@@ -1,0 +1,109 @@
+// Copyright ectobase contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package krbdplugin
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
+)
+
+// Others on the host read the devices (reader_test.go), on krbd.
+
+// read starts a process that reads the first block of f's device, as a helper of udev
+// does, and returns once the read waits in the kernel. done has how the process ended.
+func (f *krbdFixture) read(t *testing.T) (done chan error) {
+	t.Helper()
+	cmd := exec.Command("dd", "if="+f.dev, "of=/dev/null", "bs=4096", "count=1")
+	cmd.Stderr = t.Output()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done = make(chan error, 1)
+	eventually(t, "a read of the device waits", func() bool {
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+		_, state, _ := strings.Cut(string(stat), ") ")
+		info, ierr := f.n.dm.Info(dmName(f.att()))
+		return err == nil && ierr == nil && strings.HasPrefix(state, "D") && info.OpenCount == 1
+	})
+	go func() { done <- cmd.Wait() }()
+	return done
+}
+
+// ended is how the reader of done ended.
+func ended(t *testing.T, done chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("the reader still waits")
+		return nil
+	}
+}
+
+// TestKrbdAReadOfTheSuspendedDevice: the read is answered, and the volume has what was
+// written.
+func TestKrbdAReadOfTheSuspendedDevice(t *testing.T) {
+	requireKrbd(t)
+	t.Run("while Unstage lets go", func(t *testing.T) {
+		f := newKrbdFixture(t)
+		clients := f.clients(t)
+		writeDirect(t, f.dev, 0)
+		_ = f.cached(t, pattern(7), 1<<20).Close()
+		var done chan error
+		t.Cleanup(faults.Set("krbdplugin.unstage.suspended", func() error { done = f.read(t); return nil }))
+		f.says(t, flushed, true, clients, "of a device that somebody reads")
+		if err := ended(t, done); err == nil {
+			t.Error("the read of a device that is gone succeeded")
+		}
+		f.gone(t)
+		if !bytes.Equal(readImage(t, f.vol, 1<<20), pattern(7)) {
+			t.Error("the volume lacks what was written")
+		}
+	})
+	t.Run("after the plugin died", func(t *testing.T) {
+		f := newKrbdFixture(t)
+		clients := f.clients(t)
+		_ = f.cached(t, pattern(7), 1<<20).Close()
+		reset := faults.Set("krbdplugin.unstage.suspended", func() error { return errCrash })
+		f.unavailable(t, "that dies")
+		reset()
+		done := f.read(t)
+		f.restart(t)
+		f.says(t, unsure, true, clients, "after the crash")
+		if err := ended(t, done); err != nil {
+			t.Errorf("the read of a device that ran again: %v", err)
+		}
+		f.gone(t)
+		if !bytes.Equal(readImage(t, f.vol, 1<<20), pattern(7)) {
+			t.Error("the volume lacks what was written")
+		}
+	})
+}
+
+// TestKrbdAReaderOfTheMapping: somebody has the mapping below the device open. It is
+// never suspended, so Ceph answers every read, and with the close the unmap goes on.
+func TestKrbdAReaderOfTheMapping(t *testing.T) {
+	requireKrbd(t)
+	f := newKrbdFixture(t)
+	clients := f.clients(t)
+	r, err := os.Open(f.n.k.Device(oneMapping(t, f.n, f.att()).ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.unavailable(t, "while somebody has the mapping open")
+	if _, err := r.ReadAt(make([]byte, 4096), 8<<20); err != nil {
+		t.Errorf("reading the mapping: %v", err)
+	}
+	_ = r.Close()
+	f.says(t, flushed, true, clients, "once it is closed")
+	f.gone(t)
+}
