@@ -20,7 +20,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -28,7 +27,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"go.opendefense.cloud/kit/envtest"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 )
@@ -46,8 +46,8 @@ type Cell struct {
 // enforcer on a Fence. It stops with the test.
 func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer string) *Cell {
 	t.Helper()
-	etcd := &envtest.Etcd{}
-	if err := etcd.Start(); err != nil {
+	etcd, err := envtest.StartEtcd(t.TempDir(), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -67,11 +67,10 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 		}
 	}
 
-	command, remove, err := apiServerCommand()
+	program, err := apiServer(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(remove)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -79,29 +78,18 @@ func StartCell(t *testing.T, cell runtimev1alpha1.CellObjectReference, enforcer 
 	address := l.Addr().String()
 	_ = l.Close()
 	_, port, _ := net.SplitHostPort(address)
-	cmd := exec.Command(command[0], append(command[1:], "--mode=cell", "--etcd-servers="+etcd.URL.String(), "--bind-address=127.0.0.1", "--secure-port="+port,
+	cmd := exec.Command(program, "--mode=cell", "--etcd-servers="+etcd.URL, "--bind-address=127.0.0.1", "--secure-port="+port,
 		"--tls-cert-file="+filepath.Join(serving, "tls.crt"), "--tls-private-key-file="+filepath.Join(serving, "tls.key"),
-		"--client-ca-file="+filepath.Join(dir, "ca.crt"), "--provider-client-ca-file="+filepath.Join(dir, "provider-ca.crt"))...)
+		"--client-ca-file="+filepath.Join(dir, "ca.crt"), "--provider-client-ca-file="+filepath.Join(dir, "provider-ca.crt"))
 	// A cell-apiserver reaches no Kubernetes.
 	cmd.Dir, cmd.Env = dir, []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "KUBERNETES_SERVICE_HOST=127.0.0.1", "KUBERNETES_SERVICE_PORT=1"}
 	var out strings.Builder
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
+	server, err := envtest.StartProcess(cmd, &out)
+	if err != nil {
 		t.Fatal(err)
 	}
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		_ = cmd.Wait()
-	}()
 	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		select {
-		case <-exited:
-		case <-time.After(10 * time.Second): // it waits for open watches
-			_ = cmd.Process.Kill()
-			<-exited
-		}
+		_ = server.Stop(10 * time.Second) // it waits for open watches, and is killed then
 		if t.Failed() {
 			t.Logf("the cell-apiserver: %s", out.String())
 		}

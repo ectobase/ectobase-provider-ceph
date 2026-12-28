@@ -7,8 +7,8 @@ require (
 	github.com/ectobase/ectobase v0.0.0-20261228024134-7df20da0d853
 	github.com/ectobase/ectobase/eri v0.0.0-20261228024134-7df20da0d853
 	github.com/go-logr/logr v1.4.4
-	github.com/ironcore-dev/ironcore v0.9.0
 	github.com/prometheus/client_golang v1.25.0
+	go.opendefense.cloud/kit v0.6.1-0.20261209113650-2d2d399a721e
 	golang.org/x/sys v0.51.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
@@ -17,7 +17,6 @@ require (
 	k8s.io/apimachinery v0.37.3
 	k8s.io/client-go v0.37.3
 	k8s.io/klog/v2 v2.140.0
-	k8s.io/kube-aggregator v0.37.3
 	oras.land/oras-go/v2 v2.7.1
 	sigs.k8s.io/controller-runtime v0.25.3
 	sigs.k8s.io/yaml v1.6.0
@@ -36,6 +35,7 @@ require (
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/distribution/reference v0.6.0 // indirect
 	github.com/emicklei/go-restful/v3 v3.13.0 // indirect
+	github.com/evanphx/json-patch v5.6.0+incompatible // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
@@ -65,7 +65,6 @@ require (
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
-	github.com/ironcore-dev/controller-utils v0.15.1 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/kylelemons/godebug v1.1.0 // indirect
@@ -84,7 +83,6 @@ require (
 	go.etcd.io/etcd/api/v3 v3.7.0 // indirect
 	go.etcd.io/etcd/client/pkg/v3 v3.7.1 // indirect
 	go.etcd.io/etcd/client/v3 v3.7.0 // indirect
-	go.opendefense.cloud/kit v0.6.1-0.20261209113650-2d2d399a721e // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.68.0 // indirect
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.69.0 // indirect
@@ -131,4 +129,4 @@ tool github.com/ectobase/ectobase/cmd/ectobase-apiserver
 // Core requires apiserver-kit's standalone builder (branch
 // feat/standalone-server on the trevex fork); a replace in a dependency
 // does not apply here, so this module repeats core's. Drop it with core's.
-replace go.opendefense.cloud/kit => github.com/trevex/apiserver-kit v0.0.0-20261223194237-ac97333aab91
+replace go.opendefense.cloud/kit => github.com/trevex/apiserver-kit v0.0.0-20261228181021-773512250330

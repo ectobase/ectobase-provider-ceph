@@ -11,28 +11,21 @@ package centraltest
 
 import (
 	"embed"
-	"fmt"
+	"errors"
 	"io"
+	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"reflect"
-	"slices"
-	"time"
 
-	utilsenvtest "github.com/ironcore-dev/ironcore/utils/envtest"
-	utilapiserver "github.com/ironcore-dev/ironcore/utils/envtest/apiserver"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
-	apiregistrationv1 "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"go.opendefense.cloud/kit/envtest"
 
 	computev1alpha1 "github.com/ectobase/ectobase/api/compute/v1alpha1"
-	runtimeapi "github.com/ectobase/ectobase/api/runtime"
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 	storagev1alpha1 "github.com/ectobase/ectobase/api/storage/v1alpha1"
 )
@@ -45,11 +38,10 @@ const EnvAPIServerBinary = "ECTOBASE_APISERVER_BINARY"
 //go:embed apiservice/*.yaml
 var apiservice embed.FS
 
-// Scheme has client-go, apiregistration and core's groups.
+// Scheme has client-go and core's groups.
 func Scheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
-	utilruntime.Must(apiregistrationv1.AddToScheme(s))
 	utilruntime.Must(computev1alpha1.AddToScheme(s))
 	utilruntime.Must(runtimev1alpha1.AddToScheme(s))
 	utilruntime.Must(storagev1alpha1.AddToScheme(s))
@@ -68,117 +60,47 @@ func (c *Central) Stop() error { return c.stop() }
 
 // Start boots central and waits until its API groups are served; out gets
 // the aggregated apiserver's output.
-func Start(out io.Writer) (*Central, error) {
-	dir, err := os.MkdirTemp("", "apiservice-")
+func Start(out io.Writer) (_ *Central, err error) {
+	manifests, err := fs.Sub(apiservice, "apiservice")
 	if err != nil {
 		return nil, err
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	entries, _ := apiservice.ReadDir("apiservice")
-	for _, e := range entries {
-		b, _ := apiservice.ReadFile("apiservice/" + e.Name())
-		if err := os.WriteFile(filepath.Join(dir, e.Name()), b, 0o644); err != nil {
-			return nil, err
-		}
-	}
-	env := &envtest.Environment{}
-	// kube-apiserver forwards the user's UID to central (1.33's
-	// RemoteRequestHeaderUID), which reads it only when the
-	// extension-apiserver-authentication ConfigMap names the header that
-	// this flag publishes: central admits a provider's facts only from its
-	// registered identity, by name and UID.
-	env.ControlPlane.GetAPIServer().Configure().Set("requestheader-uid-headers", "X-Remote-Uid")
-	ext := &utilsenvtest.EnvironmentExtensions{APIServiceDirectoryPaths: []string{dir}, ErrorIfAPIServicePathIsMissing: true}
-	cfg, err := utilsenvtest.StartWithExtensions(env, ext)
-	if err != nil {
-		return nil, err
-	}
-	stopEnv := func() error { return utilsenvtest.StopWithExtensions(env, ext) }
-	scheme := Scheme()
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		return nil, fmt.Errorf("%w (stopping: %v)", err, stopEnv())
-	}
-	opts := utilapiserver.Options{
-		Args:        utilapiserver.EmptyProcessArgs().Set("mode", "central"),
-		ETCDServers: []string{env.ControlPlane.Etcd.URL.String()},
-		Host:        ext.APIServiceInstallOptions.LocalServingHost,
-		Port:        ext.APIServiceInstallOptions.LocalServingPort,
-		CertDir:     ext.APIServiceInstallOptions.LocalServingCertDir,
-		Stdout:      out, Stderr: out,
-	}
-	command, removeBinary, err := apiServerCommand()
-	if err != nil {
-		return nil, fmt.Errorf("%w (stopping: %v)", err, stopEnv())
-	}
-	opts.Command = command
-	stopOnlyEnv := stopEnv
-	stopEnv = func() error { defer removeBinary(); return stopOnlyEnv() }
-	apiServer, err := utilapiserver.New(cfg, opts)
-	if err != nil {
-		return nil, fmt.Errorf("%w (stopping: %v)", err, stopEnv())
-	}
-	if err := apiServer.Start(); err != nil {
-		return nil, fmt.Errorf("%w (stopping: %v)", err, stopEnv())
-	}
-	stop := func() error {
-		err := apiServer.Stop()
-		if e := stopEnv(); e != nil && err == nil {
-			err = e
-		}
-		return err
-	}
-	if err := utilsenvtest.WaitUntilAPIServicesReadyWithTimeout(5*time.Minute, ext, cfg, c, centralKinds(scheme)); err != nil {
-		return nil, fmt.Errorf("%w (stopping: %v)", err, stop())
-	}
-	return &Central{Client: c, Config: cfg, stop: stop}, nil
-}
-
-// apiServerCommand returns the aggregated apiserver's command: the binary
-// EnvAPIServerBinary names, or core's ectobase-apiserver at the version
-// this module requires (a tool of go.mod), built into a temporary
-// directory, which remove deletes.
-func apiServerCommand() (command []string, remove func(), err error) {
-	if bin := os.Getenv(EnvAPIServerBinary); bin != "" {
-		return []string{bin}, func() {}, nil
 	}
 	dir, err := os.MkdirTemp("", "ectobase-apiserver-")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	remove = func() { _ = os.RemoveAll(dir) }
-	bin := filepath.Join(dir, "ectobase-apiserver")
-	build := exec.Command("go", "build", "-o", bin, "github.com/ectobase/ectobase/cmd/ectobase-apiserver")
-	build.Env = append(os.Environ(), "GOFLAGS=-mod=readonly")
-	if out, err := build.CombinedOutput(); err != nil {
-		remove()
-		return nil, nil, fmt.Errorf("building core's ectobase-apiserver: %w: %s", err, out)
+	// kube-apiserver forwards the user's UID to central, which admits a
+	// provider's facts only from its registered identity by name and UID
+	// (https://ectobase.dev/operate/central/#central-requirements).
+	env, err := envtest.Start(envtest.Options{
+		Program:     func() (string, error) { return apiServer(dir) },
+		Args:        []string{"--mode=central"},
+		APIServices: manifests,
+		Out:         out,
+	})
+	if err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
-	return []string{bin}, remove, nil
+	stop := func() error { return errors.Join(env.Stop(), os.RemoveAll(dir)) }
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, stop())
+		}
+	}()
+	c, err := client.New(env.Config, client.Options{Scheme: Scheme()})
+	if err != nil {
+		return nil, err
+	}
+	return &Central{Client: c, Config: env.Config, stop: stop}, nil
 }
 
-// centralKinds is s without the runtime kinds only a cell serves
-// (runtimeapi.CellOnlyKinds) and their lists: the readiness wait asks for
-// every kind of the scheme in the APIServices' groups.
-func centralKinds(s *runtime.Scheme) *runtime.Scheme {
-	cellOnly := func(gvk schema.GroupVersionKind) bool {
-		return gvk.GroupVersion() == runtimev1alpha1.SchemeGroupVersion &&
-			slices.ContainsFunc(runtimeapi.CellOnlyKinds, func(k string) bool { return gvk.Kind == k || gvk.Kind == k+"List" })
+// apiServer returns the aggregated apiserver's program: the binary
+// EnvAPIServerBinary names, or core's ectobase-apiserver at the version
+// this module requires (a tool of go.mod), built into dir.
+func apiServer(dir string) (string, error) {
+	if bin := os.Getenv(EnvAPIServerBinary); bin != "" {
+		return bin, nil
 	}
-	r := runtime.NewScheme()
-	for gvk, typ := range s.AllKnownTypes() {
-		if cellOnly(gvk) {
-			continue
-		}
-		obj, ok := reflect.New(typ).Interface().(runtime.Object)
-		if !ok {
-			continue
-		}
-		if unversioned, _ := s.IsUnversioned(obj); unversioned {
-			r.AddUnversionedTypes(gvk.GroupVersion(), obj)
-			continue
-		}
-		r.AddKnownTypeWithName(gvk, obj)
-	}
-	return r
+	bin := filepath.Join(dir, "ectobase-apiserver")
+	return bin, envtest.Build(bin, "github.com/ectobase/ectobase/cmd/ectobase-apiserver", "-mod=readonly")
 }

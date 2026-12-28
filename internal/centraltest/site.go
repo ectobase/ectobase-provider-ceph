@@ -13,7 +13,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	crenvtest "sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"go.opendefense.cloud/kit/envtest"
 
 	runtimev1alpha1 "github.com/ectobase/ectobase/api/runtime/v1alpha1"
 )
@@ -23,13 +25,12 @@ import (
 // accepted here, as from a cell that is not to be trusted. It stops with the test.
 func StartSite(t testing.TB, cell runtimev1alpha1.CellObjectReference) (client.Client, *rest.Config) {
 	t.Helper()
-	env := &envtest.Environment{CRDs: []*apiextensionsv1.CustomResourceDefinition{
+	env, err := envtest.Start(envtest.Options{CRDs: crenvtest.CRDInstallOptions{CRDs: []*apiextensionsv1.CustomResourceDefinition{
 		anyRuntimeKind("VolumeAttachment", "volumeattachments", apiextensionsv1.NamespaceScoped),
 		anyRuntimeKind("Fence", "fences", apiextensionsv1.NamespaceScoped),
 		anyRuntimeKind("Host", "hosts", apiextensionsv1.ClusterScoped),
 		anyRuntimeKind("HostProviderStatus", "hostproviderstatuses", apiextensionsv1.ClusterScoped),
-		anyRuntimeKind("CellIdentity", "cellidentities", apiextensionsv1.ClusterScoped)}}
-	cfg, err := env.Start()
+		anyRuntimeKind("CellIdentity", "cellidentities", apiextensionsv1.ClusterScoped)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +39,7 @@ func StartSite(t testing.TB, cell runtimev1alpha1.CellObjectReference) (client.C
 			t.Errorf("stopping the API server of %s: %v", cell.Name, err)
 		}
 	})
-	c, err := client.New(cfg, client.Options{Scheme: Scheme()})
+	c, err := client.New(env.Config, client.Options{Scheme: Scheme()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +52,7 @@ func StartSite(t testing.TB, cell runtimev1alpha1.CellObjectReference) (client.C
 			t.Fatal(err)
 		}
 	}
-	return c, cfg
+	return c, env.Config
 }
 
 func anyRuntimeKind(kind, plural string, scope apiextensionsv1.ResourceScope) *apiextensionsv1.CustomResourceDefinition {
