@@ -21,12 +21,13 @@ import (
 	"github.com/ectobase/ectobase/eri/socket"
 	"github.com/ectobase/ectobase/pkg/computelet"
 
+	"github.com/ectobase/ectobase-provider-ceph/deploy/udev"
 	"github.com/ectobase/ectobase-provider-ceph/internal/eritest"
 )
 
 // TestRun: the agent serves a VolumePlugin that passes the computelet's endpoint
 // check, on a socket of mode 0600 whatever the umask, and stops when its
-// context ends.
+// context ends. The udev rule is on the host before it serves.
 func TestRun(t *testing.T) {
 	old := syscall.Umask(0)
 	defer syscall.Umask(old)
@@ -41,6 +42,10 @@ func TestRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.node.RunDir = filepath.Join(dir, "boot")
+	c.udevDir = filepath.Join(dir, "udev")
+	if err := os.Mkdir(c.udevDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	// Without its certificate it does not serve, and says which file is missing.
 	if err := run(t.Context(), c, slog.New(slog.DiscardHandler)); err == nil || !strings.Contains(err.Error(), "--cert-file") || !strings.Contains(err.Error(), certFile) {
 		t.Fatalf("run without a certificate: %v", err)
@@ -65,6 +70,9 @@ func TestRun(t *testing.T) {
 	}
 	if err != nil {
 		t.Fatalf("the computelet's endpoint check failed: %v", err)
+	}
+	if rule, err := os.ReadFile(filepath.Join(c.udevDir, "rules.d", udev.DisksFile)); err != nil || string(rule) != udev.Disks {
+		t.Fatalf("the plugin serves, and the host's udev rule is %q: %v", rule, err)
 	}
 	if caps["eri.ectobase.dev/volume-drivers"] != "ceph-rbd" {
 		t.Fatalf("capabilities %v", caps)

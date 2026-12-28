@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -114,9 +116,12 @@ func TestKrbdAReaderOfTheMapping(t *testing.T) {
 	f.gone(t)
 }
 
-// changes has, for each change of dm device dev that the kernel tells udev of until
-// the returned func is called, its DM_COOKIE.
-func changes(t *testing.T, of func() string) (stop func() []string) {
+// uevent is what the kernel tells udev of a device.
+type uevent struct{ action, cookie string }
+
+// uevents listens from now on. The returned func has what came since of the device dev,
+// a name in /sys/block.
+func uevents(t *testing.T) (of func(dev string) []uevent) {
 	t.Helper()
 	const kernelEvents = 1
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
@@ -127,27 +132,26 @@ func changes(t *testing.T, of func() string) (stop func() []string) {
 	if err := errors.Join(unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 16<<20), unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: kernelEvents})); err != nil {
 		t.Fatal(err)
 	}
-	return func() (cookies []string) {
+	came := map[string][]uevent{}
+	return func(dev string) []uevent {
 		buf := make([]byte, 64<<10)
 		for {
 			n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
 			if errors.Is(err, unix.EAGAIN) {
-				return cookies
+				return came[dev]
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
 			what, rest, _ := bytes.Cut(buf[:n], []byte{0})
-			if !strings.HasPrefix(string(what), "change@") || filepath.Base(string(what)) != of() {
-				continue
-			}
-			cookie := ""
+			action, path, _ := strings.Cut(string(what), "@")
+			e := uevent{action: action}
 			for v := range bytes.SplitSeq(rest, []byte{0}) {
 				if c, ok := strings.CutPrefix(string(v), "DM_COOKIE="); ok {
-					cookie = c
+					e.cookie = c
 				}
 			}
-			cookies = append(cookies, cookie)
+			came[filepath.Base(path)] = append(came[filepath.Base(path)], e)
 		}
 	}
 }
@@ -157,8 +161,7 @@ func changes(t *testing.T, of func() string) (stop func() []string) {
 // it.
 func TestKrbdUdevLeavesTheDeviceAlone(t *testing.T) {
 	requireKrbd(t)
-	name := ""
-	stop := changes(t, func() string { return name })
+	events := uevents(t)
 	f := newKrbdFixture(t)
 	dev, err := filepath.EvalSymlinks(f.dev)
 	if err != nil {
@@ -168,17 +171,17 @@ func TestKrbdUdevLeavesTheDeviceAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name = fmt.Sprintf("dm-%d", unix.Minor(info.Dev))
+	name := fmt.Sprintf("dm-%d", unix.Minor(info.Dev))
 	t.Logf("%s is %s", dev, name)
 
 	if out, err := exec.Command("mkswap", f.dev).CombinedOutput(); err != nil {
 		t.Fatalf("mkswap: %v: %s", err, out)
 	}
 	settleUdev(t)
-	cookies := stop()
-	want := strconv.Itoa(udevFlags << 16)
-	if len(cookies) == 0 || cookies[0] != want {
-		t.Fatalf("the changes of a staged device have the cookies %q, want %s", cookies, want)
+	told := events(name)
+	want := uevent{"change", strconv.Itoa(udevFlags << 16)}
+	if !slices.Contains(told, want) {
+		t.Fatalf("the kernel tells udev %+v of a staged device, want %+v", told, want)
 	}
 
 	seen := func(when string) {
@@ -206,74 +209,156 @@ func TestKrbdUdevLeavesTheDeviceAlone(t *testing.T) {
 	f.gone(t)
 }
 
-// TestKrbdTheHostKeepsOffTheGuestsDisks: with the rule of deploy/udev a host with LVM does
-// not start the volume group that a guest has on its disk. It would have the mapping
-// open for good.
+// hostUdevDir is UdevDir where udev is (byUdev).
+func hostUdevDir() string {
+	const machine = "/run/host/proc/1/root"
+	if _, err := os.Stat(machine); err == nil {
+		return machine + UdevDir
+	}
+	return UdevDir
+}
+
+// noUdevRule takes the plugin's rule away, as a boot does. udev has just looked for new
+// rules when it returns, and does not again for 3 s.
+func noUdevRule(t *testing.T) {
+	t.Helper()
+	dir := UdevDir + "/rules.d"
+	byUdev(t, "", "sh", "-c", "rm -f "+dir+"/"+udev.DisksFile+" && { rmdir "+dir+" 2>/dev/null || true; } && udevadm control --reload")
+}
+
+// ran runs a command with in as its input.
+func ran(t *testing.T, in, name string, args ...string) {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Stdin = strings.NewReader(in)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v: %s", cmd, err, out)
+	}
+}
+
+// stageAgain stages f's volume under a new attachment of the epoch.
+func (f *krbdFixture) stageAgain(t *testing.T, epoch int64) {
+	t.Helper()
+	f.req = stageReq(t, f.vol, newID("att"), epoch, active, false)
+	resp, err := f.n.Stage(t.Context(), f.req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.dev = device(t, resp)
+}
+
+// looked reports whether udev knows what is on the device dev, a name in /sys/block.
+func looked(t *testing.T, dev string) bool {
+	t.Helper()
+	return strings.Contains(udevadm(t, "info", "--query=property", "--path=/sys/class/block/"+dev), "ID_FS_")
+}
+
+// TestKrbdTheHostKeepsOffTheGuestsDisks: a host with LVM does not start the volume group
+// that a guest has on its disk: it would have the mapping open for good. Nothing but the
+// plugin installs the rule for that, and it holds for the first disk already.
 func TestKrbdTheHostKeepsOffTheGuestsDisks(t *testing.T) {
 	requireKrbd(t)
-	rule := "/run/udev/rules.d/" + udev.DisksFile
-	byUdev(t, udev.Disks, "sh", "-c", "mkdir -p /run/udev/rules.d && cat > "+rule+" && udevadm control --reload")
-	t.Cleanup(func() { byUdev(t, "", "sh", "-c", "rm "+rule+" && udevadm control --reload") })
-	run := func(in, name string, args ...string) {
-		t.Helper()
-		cmd := exec.Command(name, args...)
-		cmd.Stdin = strings.NewReader(in)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v: %s", cmd, err, out)
-		}
-	}
+	log := slog.New(slog.NewTextHandler(t.Output(), nil))
 	lvm := func(args ...string) {
 		t.Helper()
-		run("", "lvm", append(args, "--config", `devices { filter=["a|^/dev/mapper/ectobase-|","r|.*|"] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 }`)...)
+		ran(t, "", "lvm", append(args, "--config", `devices { filter=["a|^/dev/mapper/ectobase-|","r|.*|"] use_devicesfile=0 } activation { udev_sync=0 udev_rules=0 }`)...)
 	}
+	group, partition := newKrbdFixture(t), newKrbdFixture(t)
 	vg := "guest" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	for what, c := range map[string]struct {
-		guest func(dev string)
-		disk  string // the device of rbd<N> that has the content
+	lvm("vgcreate", vg, group.dev)
+	lvm("lvcreate", "-an", "-Zn", "-Wn", "-L", "4M", "-n", "root", vg)
+	swap := filepath.Join(t.TempDir(), "swap")
+	ran(t, "", "truncate", "-s", "4M", swap)
+	ran(t, "", "mkswap", swap)
+	ran(t, "label: gpt\nstart=2048\n", "sfdisk", "--no-reread", "--no-tell-kernel", partition.dev)
+	ran(t, "", "dd", "if="+swap, "of="+partition.dev, "bs=1M", "seek=1", "count=1", "conv=fsync")
+	for _, f := range []*krbdFixture{group, partition} {
+		if _, err := f.unstage(t); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, c := range []struct {
+		start  string
+		before func(*testing.T)
 	}{
-		"a volume group": {func(dev string) {
-			lvm("vgcreate", vg, dev)
-			lvm("lvcreate", "-an", "-Zn", "-Wn", "-L", "4M", "-n", "root", vg)
-		}, ""},
-		"a partition": {func(dev string) {
-			run("label: gpt\nstart=2048\n", "sfdisk", "--no-reread", "--no-tell-kernel", dev)
-			swap := filepath.Join(t.TempDir(), "swap")
-			run("", "truncate", "-s", "4M", swap)
-			run("", "mkswap", swap)
-			run("", "dd", "if="+swap, "of="+dev, "bs=1M", "seek=1", "count=1", "conv=fsync")
-		}, "p1"},
+		{"the first start after a boot", noUdevRule},
+		{"a restart of the plugin", func(*testing.T) {}},
 	} {
-		t.Run(what, func(t *testing.T) {
-			f := newKrbdFixture(t)
-			c.guest(f.dev)
-			if _, err := f.unstage(t); err != nil {
-				t.Fatal(err)
-			}
-			// The host sees the disk for the first time with its content.
-			f.req = stageReq(t, f.vol, newID("att"), 2, active, false)
-			resp, err := f.n.Stage(t.Context(), f.req)
-			if err != nil {
-				t.Fatal(err)
-			}
-			f.dev = device(t, resp)
-			disk := fmt.Sprintf("rbd%d", oneMapping(t, f.n, f.att()).ID) + c.disk
-			settleUdev(t)
-			if props := udevadm(t, "info", "--query=property", "--path=/sys/class/block/"+disk); strings.Contains(props, "ID_FS_") {
-				t.Errorf("udev looked at what is on %s:\n%s", disk, props)
-			}
-			holders, err := filepath.Glob("/sys/class/block/" + disk + "/holders/*/dm/name")
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, h := range holders {
-				if by, err := os.ReadFile(h); err != nil || strings.TrimSpace(string(by)) != dmName(f.att()) {
-					t.Errorf("%s has %s open: %v", by, disk, err)
+		t.Run(c.start, func(t *testing.T) {
+			c.before(t)
+			InstallUdevRule(t.Context(), hostUdevDir(), log)
+			for _, d := range []struct {
+				*krbdFixture
+				part string // the part of rbd<N> with the content
+			}{{group, ""}, {partition, "p1"}} {
+				d.stageAgain(t, int64(2+i))
+				disk := fmt.Sprintf("rbd%d", oneMapping(t, d.n, d.att()).ID) + d.part
+				settleUdev(t)
+				if looked(t, disk) {
+					t.Errorf("udev looked at what is on %s", disk)
 				}
+				holders, err := filepath.Glob("/sys/class/block/" + disk + "/holders/*/dm/name")
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, h := range holders {
+					if by, err := os.ReadFile(h); err != nil || strings.TrimSpace(string(by)) != dmName(d.att()) {
+						t.Errorf("%s has %s open: %v", by, disk, err)
+					}
+				}
+				if _, err := d.unstage(t); err != nil {
+					t.Fatal(err)
+				}
+				d.gone(t)
 			}
-			if _, err := f.unstage(t); err != nil {
-				t.Fatal(err)
-			}
-			f.gone(t)
 		})
+	}
+}
+
+// TestKrbdTheRuleComesToAMappedDisk: a plugin that is updated while VMs run brings the
+// rule. It causes no event of their disks, and counts from their next one on.
+func TestKrbdTheRuleComesToAMappedDisk(t *testing.T) {
+	requireKrbd(t)
+	f := newKrbdFixture(t)
+	ran(t, "", "mkswap", f.dev)
+	if _, err := f.unstage(t); err != nil {
+		t.Fatal(err)
+	}
+	noUdevRule(t)
+	f.stageAgain(t, 2)
+	clients := f.clients(t)
+	disk := fmt.Sprintf("rbd%d", oneMapping(t, f.n, f.att()).ID)
+	info, err := f.n.dm.Info(dmName(f.att()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dm := fmt.Sprintf("dm-%d", unix.Minor(info.Dev))
+	settleUdev(t)
+	if !looked(t, disk) {
+		t.Fatalf("without the rule udev does not know what is on %s: the test shows nothing", disk)
+	}
+
+	guest := f.cached(t, pattern(1), 1<<20)
+	events := uevents(t)
+	InstallUdevRule(t.Context(), hostUdevDir(), slog.New(slog.NewTextHandler(t.Output(), nil)))
+	settleUdev(t)
+	if of, below := events(dm), events(disk); len(of)+len(below) != 0 {
+		t.Errorf("the rule caused the events %+v of the device and %+v of the mapping", of, below)
+	}
+	udevadm(t, "trigger", "--action=change", "/sys/block/"+disk)
+	settleUdev(t)
+	if looked(t, disk) {
+		t.Errorf("after the next event udev still knows what is on %s", disk)
+	}
+	if _, err := guest.WriteAt(pattern(2), 2<<20); err != nil {
+		t.Errorf("the guest's write: %v", err)
+	}
+	_ = guest.Close()
+	f.says(t, flushed, true, clients, "of a disk that was mapped before the rule")
+	f.gone(t)
+	for i := range 2 {
+		if !bytes.Equal(readImage(t, f.vol, int64(i+1)<<20), pattern(byte(i+1))) {
+			t.Errorf("the volume lacks write %d", i+1)
+		}
 	}
 }

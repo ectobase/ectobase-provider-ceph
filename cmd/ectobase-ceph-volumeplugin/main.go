@@ -100,6 +100,8 @@ func run(ctx context.Context, c *config, log *slog.Logger) error {
 		return err
 	}
 	defer unlock()
+	// Before anything is mapped.
+	krbdplugin.InstallUdevRule(ctx, c.udevDir, log)
 	n, err := krbdplugin.New(c.node)
 	if err != nil {
 		return err

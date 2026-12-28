@@ -1,7 +1,8 @@
 // Copyright ectobase contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Package udev has the udev rules for a host, for the tests.
+// Package udev has the udev rule that the volumeplugin installs on its host
+// (krbdplugin.InstallUdevRule).
 package udev
 
 import _ "embed"

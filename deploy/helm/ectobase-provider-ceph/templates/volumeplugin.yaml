@@ -126,6 +126,8 @@ spec:
               mountPath: /sys
             - name: run
               mountPath: /run/ectobase
+            - name: udev
+              mountPath: /run/udev
             - name: state
               mountPath: {{ $state }}
             - name: cert
@@ -155,6 +157,13 @@ spec:
         - name: run
           hostPath:
             path: /run/ectobase
+            type: DirectoryOrCreate
+        # The plugin puts a rule into rules.d there, with which udev leaves the content
+        # of the guests' disks alone. Else a host with LVM or mdadm starts what a guest
+        # has on its disk. A host without udev has no such directory, and gets an empty one.
+        - name: udev
+          hostPath:
+            path: /run/udev
             type: DirectoryOrCreate
         {{- if $.Values.volumeplugin.loadModules }}
         - name: modules

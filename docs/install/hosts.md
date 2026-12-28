@@ -33,11 +33,11 @@ most of it.
 5. **The hypervisor may open the disks.** If the VMs' processes do not run as root, find their group. It becomes
    `device-group` in [the values](helm.md#cell). Without it the devices belong to root alone.
 
-6. **The host keeps off what is on the disks.** Install [a udev rule](#udev) on every host. Without it a host with LVM or
-   `mdadm` may start what a guest has on its disk.
+6. **The host keeps off what is on the disks.** The plugin installs a udev rule for that. If the host uses LVM itself, or
+   runs Talos, read [what the rule does not cover](#udev).
 
-Nothing else: the chart runs the plugin as a privileged pod in the host's network, with the host's `/dev`, `/sys` and
-`/run/ectobase`. It needs that to connect disks. What it knows is in `/var/lib/ectobase/ceph-volumeplugin` on the host.
+Nothing else: the chart runs the plugin as a privileged pod in the host's network, with the host's `/dev`, `/sys`,
+`/run/ectobase` and `/run/udev`. It needs that to connect disks. What it knows is in `/var/lib/ectobase/ceph-volumeplugin` on the host.
 
 !!! danger "Never delete or restore that directory while the host runs"
 
@@ -75,16 +75,33 @@ to the guests. If the host starts it too:
 - it has the disk open, so it never lets go of it. The VM cannot move, and its old host needs a [Fence](../how-it-works/fencing.md);
 - it may write to the disk while the guest does, and damage what is there.
 
-[This rule](https://github.com/ectobase/ectobase-provider-ceph/blob/main/deploy/udev/59-ectobase-disks.rules) tells udev to leave the
-disks alone. Put it on every host, before the first VM:
+So the plugin installs
+[a udev rule](https://github.com/ectobase/ectobase-provider-ceph/blob/main/deploy/udev/59-ectobase-disks.rules) each time it
+starts, before it connects a disk: `/run/udev/rules.d/59-ectobase-disks.rules`. With it udev leaves the disks alone. The file is
+gone after a restart of the host, until the plugin starts again. The plugin logs whether it installed the rule. If it could not,
+it logs an error and works on without it.
 
-```sh
-cp 59-ectobase-disks.rules /etc/udev/rules.d/
-udevadm control --reload
-```
+- **To use a rule of your own**, put a file of the same name in `/etc/udev/rules.d`. udev then reads only yours.
+- **Disks that were connected before the rule came**, by an older plugin, stay as they are. The rule counts from the next time
+  that udev looks at them. What the host has started already, you have to [stop yourself](../operate/troubleshoot.md#stuck-device).
 
-If you use LVM on the host yourself, exclude the disks in `/etc/lvm/lvm.conf` too. The rule does not stop commands like `vgchange -ay`,
-which look at every disk:
+What the rule covers depends on the host:
+
+| Host | A guest's RAID | A guest's volume group |
+|---|---|---|
+| with systemd's udev, as most distributions | should not be started, as `mdadm` does not learn from udev what is on a disk. Not tested | not started. We test this with LVM on NixOS |
+| Talos | should not be started: Talos leaves this to udev | **may be started**: Talos does this itself, without udev |
+| without udev | the rule does nothing. It depends on what else runs on the host | the same |
+
+!!! warning "Talos is not tested"
+
+    What is said here of Talos is from the source of version 1.15.0. There Talos starts each volume group that it finds, and its
+    `lvm.conf` cannot be changed. It also makes a device for each partition on a device-mapper disk, and the plugin's devices are such
+    disks. Either can keep the host from letting go of a disk. So try it before you rely on it: make a VM with a partitioned
+    disk, delete it, and see that its disk comes free.
+
+**If you use LVM on the host yourself**, exclude the disks in `/etc/lvm/lvm.conf` too. The rule does not stop commands like
+`vgchange -ay`, which look at every disk:
 
 ```
 devices {
@@ -93,8 +110,6 @@ devices {
 ```
 
 If you have a `global_filter` already, add the two entries at its start.
-
-The plugin tells udev by itself to leave its devices `/dev/mapper/ectobase-*` alone. The rule is for the `/dev/rbd*` below them.
 
 ## Good to know
 

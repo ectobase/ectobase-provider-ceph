@@ -33,3 +33,15 @@ for test in sorted(os.listdir(bindir)):
     if status != "0":
         failed.append(test)
 assert not failed, f"failed: {failed}"
+
+# The udev rule that the plugin installed is gone after a real reboot, and the next start of the plugin
+# brings it back before the first disk. A container does not reboot its udev.
+rule = "/run/udev/rules.d/59-ectobase-disks.rules"
+if not run and hostA.execute("systemd-detect-virt --container")[0] != 0:
+    hostA.succeed(f"test -e {rule}")
+    hostA.shutdown()
+    hostA.start()
+    hostA.wait_for_unit("multi-user.target")
+    hostA.succeed(f"test ! -e {rule} && ceph -s > /dev/null")
+    hostA.log(hostA.succeed(f"cd /tmp && {env} timeout 300 /root/krbdplugin.test -test.v -test.run '^TestKrbdTheHostKeepsOffTheGuestsDisks$' 2>&1"))
+    hostA.succeed(f"test -e {rule}")

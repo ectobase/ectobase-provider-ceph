@@ -12,6 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/charttest"
+	"github.com/ectobase/ectobase-provider-ceph/pkg/krbdplugin"
 )
 
 const chart = "../../deploy/helm/ectobase-provider-ceph"
@@ -56,6 +57,14 @@ func TestVolumepluginPerHost(t *testing.T) {
 		// container, and dies with the boot.
 		if p := hostPath(t, volume(t, d, "run")); p != "/run/ectobase" || mount(c, "run")["mountPath"] != p {
 			t.Errorf("%s's mark of the boot is on %q, mounted %v", host, p, mount(c, "run"))
+		}
+		// Where the plugin puts its udev rule. Not all of /run, and also on a host
+		// without udev, where the directory is missing.
+		if p, m := hostPath(t, volume(t, d, "udev")), mount(c, "udev"); p != krbdplugin.UdevDir || m["mountPath"] != p || m["readOnly"] == true {
+			t.Errorf("%s's udev is on %q, mounted %v", host, p, m)
+		}
+		if typ, _, _ := unstructured.NestedString(volume(t, d, "udev"), "hostPath", "type"); typ != "DirectoryOrCreate" {
+			t.Errorf("%s's udev is of type %q: the pod would not start on a host without udev", host, typ)
 		}
 		args := charttest.ContainerArgs(t, d, "volumeplugin")
 		for _, a := range []string{"--state-dir=" + state, "--cert-file=/etc/ectobase/volumeplugin/tls.crt", "--key-file=/etc/ectobase/volumeplugin/tls.key"} {

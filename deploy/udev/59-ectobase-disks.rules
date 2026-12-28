@@ -7,10 +7,15 @@
 # the volume group or the RAID that a guest has on its disk. It then has
 # the disk open, so the VM's host never lets go of it, and may write to it.
 #
-# Install it in /etc/udev/rules.d on every host. A later rule goes by the
-# two variables: the first is systemd's (60-persistent-storage.rules), the
-# second device-mapper's, which LVM, mdadm, bcache and systemd heed for
-# every block device. It matches the mapping's config_info, which names
-# the attachment's cephx user (client.ecto-<attachment>.<serial>). The
-# plugin's device-mapper devices need no rule: the plugin tells udev itself.
+# ectobase-ceph-volumeplugin writes this file to /run/udev/rules.d when it
+# starts, so changes there are lost. To use other rules, put a file of the
+# same name in /etc/udev/rules.d: udev then reads only that one.
+#
+# Later rules go by the two variables. With the first, systemd's
+# 60-persistent-storage.rules does not look what is on the disk, and mdadm's
+# rules act only on what that finds. The second is device-mapper's: LVM, bcache
+# and systemd heed it for every block device. The rule matches the mapping's
+# config_info, which names the attachment's cephx user
+# (client.ecto-<attachment>.<serial>). The plugin's device-mapper devices need
+# no rule: the plugin tells udev itself.
 ACTION!="remove", SUBSYSTEM=="block", KERNEL=="rbd[0-9]*", ATTRS{config_info}=="* name=ecto-*", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
