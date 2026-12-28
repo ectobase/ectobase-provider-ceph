@@ -20,7 +20,7 @@ nix develop
 make build lint
 make test              # every Go test, against a real Ceph in Docker. 25 minutes
 make test-simulator    # hosts that are lost, reboot and return, in core's simulator with a real Ceph
-make test-vm           # everything that maps a disk, in VMs
+make test-vm           # everything that maps a disk, on a host and with a Ceph in VMs
 ```
 
 **The build tag.** go-ceph needs the name of the Ceph release: `tentacle` for Ceph 20. The Makefile sets it. For a `go` command of your
@@ -50,16 +50,39 @@ Most of the time of `make test` goes into this package, as its tests wait for Ce
 | `make test` | every Go test, with Ceph in Docker, a registry and an API server | both halves, imports, the chart, the rights in central. No disk is mapped | group `unit` |
 | `make test-simulator` | the provider in core's simulator, with Ceph in Docker | hosts that are lost, reboot and return, and that no old holder writes ([below](#simulator)) | `simulator` |
 | `make test-vm` | a VM with Ceph and one with the volumeplugin | the kernel's RBD client: connecting, letting go, live migration, a client that lost its network | `vm` |
-| `make test-vm-6.12` | the same with Linux 6.12 | that kernel refuses `aes256k` keys, and works with `aes` | `vm` |
-| `make test-vm-block-ends` | VMs with a Ceph whose tickets live a minute | a client that was cut off writes nothing, neither before nor after its block has ended by itself. Two controls show that its writes land if a pass is told something wrong | `block-ends` |
-| `make test-vm-fence-forced` | the same VMs | what [ending a Fence by force](operate/blocks.md#force) lets through: the old client writes over the new one's data | `fence-forced` |
-| `nix build .#checks.x86_64-linux.vm-krbd-facts` | VMs | prints what the plugin relies on in the kernel. It fails only if a step fails | `vm` |
+| `make test-vm-6.12` | the same with Linux 6.12 | that kernel refuses `aes256k` keys, and works with `aes` | `vm-kernel` |
+| `make test-vm-block-ends` | two hosts, and a Ceph whose tickets live a minute | a client that was cut off writes nothing, neither before nor after its block has ended by itself. Two controls show that its writes land if a pass is told something wrong | `block-ends` |
+| `make test-vm-fence-forced` | the same machines | what [ending a Fence by force](operate/blocks.md#force) lets through: the old client writes over the new one's data | `fence-forced` |
+| `make test-vm-facts` | two hosts and a Ceph | prints what the plugin relies on in the kernel and in udev. It fails only if a step fails | `vm-kernel` |
 
 - The Go tests run core's conformance suites for both halves. Those for the volumeplugin run on a kernel that is played by the test, and in
   `make test-vm` on a real one.
 - `cmd/ectobase-ceph-volumeprovider` runs central with exactly the rights that the chart gives, and fails if one is missing.
 - `pkg/rbdruntime` checks that the rights of [the provider's user](install/ceph.md#user) are enough, and those of a host's user not too many.
 - `ECTOBASE_HANDOVER_TIMES=<n> make test-vm` measures the steps of a live migration.
+
+### With VMs and with containers { #vm-tests }
+
+The `test-vm` targets are [tests with several machines](https://ectobase.dev/contribute/vm-tests/), which also says how to
+write one. They need `/dev/kvm`, up to 9 GB of memory and no root. `nix/vmtest` has the machines and the scripts.
+
+On your computer the machines are NixOS VMs. On GitHub those of `test-vm`, `test-vm-block-ends` and `test-vm-fence-forced`
+are containers. `VMTEST_MACHINES=containers make ci GROUP=block-ends` runs one as GitHub does, in a VM.
+
+All checks run in both. [Containers share one kernel](https://ectobase.dev/contribute/vm-tests/#containers), but each mapped
+disk has a Ceph client of its own there too, with its own key, address and connections. So a client that was cut off is
+still tested against another one that has the disk now, and Ceph tells the two apart as it does with two hosts.
+
+What only VMs show:
+
+| | Why | Where |
+|---|---|---|
+| Linux 6.12 | the test needs a host with this kernel | `make test-vm-6.12`, always VMs |
+| what a host's udev does with the device of a disk | a container has no udev | `make test-vm-facts`, always VMs |
+| the other tests with the kernel of nixpkgs, and with a kernel for each host | the kernel of a runner is Ubuntu's | the `test-vm` targets on your machine |
+
+So run `make test-vm test-vm-block-ends test-vm-fence-forced` on your machine before a release, and before you change how a disk
+is mapped or how a client is cut off.
 
 ### In the simulator { #simulator }
 
@@ -86,7 +109,7 @@ older holder lies over one of a newer, or if a write that Ceph had confirmed is 
 | `cmd/` | the two programs |
 | `internal/cephtest`, `hack/ceph-test` | the Ceph of the tests |
 | `test/endtoend` | both halves together, on a real kernel |
-| `nix/vmtest` | the VMs of the tests |
+| `nix/vmtest` | the tests with several machines |
 
 ## Update Ceph { #update-ceph }
 
@@ -95,7 +118,7 @@ Ceph comes from the flake's nixpkgs. When its version changes there:
 1. Set `CEPH_TEST_IMAGE` in the Makefile and `DefaultImage` in `internal/cephtest` to the new version. They have to be the same.
 2. For another release of Ceph, change the build tag in the Makefile, `.golangci.yml` and `hack/ci-groups.sh`, and add the release to
    `QualifiedCephReleases` in `pkg/rbdruntime` once its live migration is tested.
-3. Run all tests, also those that CI runs only once a week.
+3. Run all tests, the `test-vm` targets [with VMs](#vm-tests) too: in CI some of them have only the kernel of Ubuntu.
 
 ## Follow core { #follow-core }
 
