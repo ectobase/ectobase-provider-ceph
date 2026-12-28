@@ -8,15 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ectobase/ectobase-provider-ceph/internal/cephtest"
 )
 
 // requireKeyctl skips when the keyring syscalls are not allowed (a seccomp
@@ -36,13 +36,9 @@ func requireKeyctl(t *testing.T) {
 // procKeyTimeout returns key id's timeout column in /proc/keys ("perm"
 // for none).
 func procKeyTimeout(id int) (string, bool) {
-	b, err := os.ReadFile("/proc/keys")
-	if err != nil {
-		return "", false
-	}
-	hex := fmt.Sprintf("%08x", id)
-	for _, l := range strings.Split(string(b), "\n") {
-		if f := strings.Fields(l); len(f) > 3 && f[0] == hex {
+	keys, _ := cephtest.KernelKeys()
+	for _, f := range keys {
+		if f[0] == fmt.Sprintf("%08x", id) {
 			return f[3], true
 		}
 	}
