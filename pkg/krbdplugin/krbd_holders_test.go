@@ -444,3 +444,52 @@ func output(t *testing.T, name string, args ...string) string {
 	}
 	return string(out)
 }
+
+// onHost runs dmsetup, without udev.
+func onHost(t *testing.T, table string, args ...string) {
+	t.Helper()
+	ran(t, table, "dmsetup", append(args, "--noudevsync", "--noudevrules")...)
+}
+
+// TestKrbdADeviceThatWritesWhenItGoes: the kernel writes what it has in memory of a cache
+// when that is removed. The host started the guest's before the guest did, and knows
+// nothing of what the guest wrote since. So the device stays.
+func TestKrbdADeviceThatWritesWhenItGoes(t *testing.T) {
+	requireKrbd(t)
+	f := newKrbdFixture(t)
+	clients := f.clients(t)
+	var parts, numbers []string
+	for i, part := range []string{"meta", "fast", "slow"} {
+		name := part + f.att()
+		onHost(t, fmt.Sprintf("0 8192 linear %s %d\n", f.dev, 2048+i*8192), "create", name)
+		info, err := f.n.dm.Info(name)
+		if err != nil || !info.Exists {
+			t.Fatal(info, err)
+		}
+		parts = append(parts, name)
+		numbers = append(numbers, fmt.Sprintf("%d:%d", unix.Major(info.Dev), unix.Minor(info.Dev)))
+	}
+	cache := "cache" + f.att()
+	onHost(t, fmt.Sprintf("0 8192 cache %s 64 1 writeback smq 0\n", strings.Join(numbers, " ")), "create", cache)
+	remove := sync.OnceFunc(func() {
+		for _, name := range append([]string{cache}, parts...) {
+			if info, err := f.n.dm.Info(name); err == nil && info.Exists {
+				onHost(t, "", "remove", name)
+			}
+		}
+	})
+	defer remove()
+
+	guest := f.cached(t, pattern(7), 1<<20) // Over the cache's metadata.
+	if err := guest.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = guest.Close()
+	f.unavailableFor(t, fmt.Sprintf("%q, which is of type cache", cache))
+	if !bytes.Equal(readImage(t, f.vol, 1<<20), pattern(7)) {
+		t.Fatal("Unstage changed what the guest wrote")
+	}
+	remove()
+	f.says(t, flushed, true, clients, "once the host removed it")
+	f.gone(t)
+}
