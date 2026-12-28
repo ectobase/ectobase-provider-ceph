@@ -123,6 +123,7 @@ The VM is over or moves, and its old host does not release the disk. The plugin 
 | Log of the volumeplugin | Cause | What to do |
 |---|---|---|
 | the device is open | the VM's process still runs, or a program on the host has it open | find it with `lsof /dev/mapper/ectobase-*` on the host |
+| the same, and it names `/dev/rbd<number>` | the host started a volume group or a RAID that a guest has on its disk. `lsblk /dev/rbd<number>` shows it | stop it with `vgchange -an <group>` or `mdadm --stop`. The disk then comes free by itself. [Install the udev rule](../install/hosts.md#udev) |
 | `Ceph does not answer within 10s`, for all disks | the host does not reach Ceph | repair the network. It goes on by itself, some seconds to about a minute later |
 | the same, but only for this disk | the disk was cut off, and its user is gone, so the host cannot learn that | restart the host |
 | a read fails | an object of the disk is damaged, or its address changed | look at the health of Ceph. What was not written yet can still arrive after that |

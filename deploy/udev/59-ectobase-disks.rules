@@ -1,0 +1,16 @@
+# Copyright ectobase contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Keeps the host off the content of the guests' disks: for /dev/rbd<N> of
+# ectobase-ceph-volumeplugin, and its partitions, udev looks for no file
+# system, and starts nothing for one. Else a host with LVM or mdadm starts
+# the volume group or the RAID that a guest has on its disk. It then has
+# the disk open, so the VM's host never lets go of it, and may write to it.
+#
+# Install it in /etc/udev/rules.d on every host. A later rule goes by the
+# two variables: the first is systemd's (60-persistent-storage.rules), the
+# second device-mapper's, which LVM, mdadm, bcache and systemd heed for
+# every block device. It matches the mapping's config_info, which names
+# the attachment's cephx user (client.ecto-<attachment>.<serial>). The
+# plugin's device-mapper devices need no rule: the plugin tells udev itself.
+ACTION!="remove", SUBSYSTEM=="block", KERNEL=="rbd[0-9]*", ATTRS{config_info}=="* name=ecto-*", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"

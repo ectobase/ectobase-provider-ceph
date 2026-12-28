@@ -33,6 +33,9 @@ most of it.
 5. **The hypervisor may open the disks.** If the VMs' processes do not run as root, find their group. It becomes
    `device-group` in [the values](helm.md#cell). Without it the devices belong to root alone.
 
+6. **The host keeps off what is on the disks.** Install [a udev rule](#udev) on every host. Without it a host with LVM or
+   `mdadm` may start what a guest has on its disk.
+
 Nothing else: the chart runs the plugin as a privileged pod in the host's network, with the host's `/dev`, `/sys` and
 `/run/ectobase`. It needs that to connect disks. What it knows is in `/var/lib/ectobase/ceph-volumeplugin` on the host.
 
@@ -63,6 +66,35 @@ another place. Choose one:
     volumeplugin:
       loadModules: false
     ```
+
+## Keep the host off the disks { #udev }
+
+A host looks at each new disk, and many start a volume group or a RAID as soon as they find one. But what is on these disks belongs
+to the guests. If the host starts it too:
+
+- it has the disk open, so it never lets go of it. The VM cannot move, and its old host needs a [Fence](../how-it-works/fencing.md);
+- it may write to the disk while the guest does, and damage what is there.
+
+[This rule](https://github.com/ectobase/ectobase-provider-ceph/blob/main/deploy/udev/59-ectobase-disks.rules) tells udev to leave the
+disks alone. Put it on every host, before the first VM:
+
+```sh
+cp 59-ectobase-disks.rules /etc/udev/rules.d/
+udevadm control --reload
+```
+
+If you use LVM on the host yourself, exclude the disks in `/etc/lvm/lvm.conf` too. The rule does not stop commands like `vgchange -ay`,
+which look at every disk:
+
+```
+devices {
+    global_filter = [ "r|^/dev/rbd|", "r|^/dev/mapper/ectobase-|" ]
+}
+```
+
+If you have a `global_filter` already, add the two entries at its start.
+
+The plugin tells udev by itself to leave its devices `/dev/mapper/ectobase-*` alone. The rule is for the `/dev/rbd*` below them.
 
 ## Good to know
 
