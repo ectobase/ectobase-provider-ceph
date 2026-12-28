@@ -12,7 +12,8 @@ def ceph_ready(hosts):
     """Start the VMs, wait for the cluster, give every host the admin conf
     and keyring under /etc/ceph."""
     start_all()
-    ceph.wait_for_file(f"{CEPH_OUT}/ready", timeout=600)
+    ceph.wait_until_succeeds(f"test -e {CEPH_OUT}/ready || systemctl is-failed -q ceph-test", timeout=600)
+    ceph.succeed(f"test -e {CEPH_OUT}/ready")  # else it failed to start: see its log above
     conf = ceph.succeed(f"cat {CEPH_OUT}/ceph.conf")
     keyring = ceph.succeed(f"cat {CEPH_OUT}/ceph.client.admin.keyring")
     for h in hosts:

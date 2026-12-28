@@ -68,6 +68,7 @@ $EXTRA_CONF
 
 [mon]
 mon_data = $CEPH_DATA/mon/ceph-\$id
+debug_auth = 5
 keyring = $CEPH_DATA/mon/ceph-\$id/keyring
 
 [mgr]
@@ -92,6 +93,17 @@ osd_op_num_threads_per_shard = 2
 osd_snap_trim_sleep = 0
 osd_snap_trim_sleep_hdd = 0
 CONF
+
+# What the monitor says of a start that failed. Later its log is of no use here.
+started=
+# shellcheck disable=SC2329 # the trap calls it
+show_why() {
+  local rc=$?
+  if [ -n "$started" ] || [ "$rc" = 0 ]; then return; fi
+  echo "ceph-test: not started (exit code $rc). The end of the log of mon.a:" >&2
+  grep -v "unable to write to" "$CEPH_DATA/log/ceph-mon.a.log" | tail -n 60 >&2 || true
+}
+trap show_why EXIT
 
 ceph=(ceph -c "$CONF" -n client.admin -k "$CEPH_OUT/ceph.client.admin.keyring")
 
@@ -170,6 +182,7 @@ CONF
 chmod 0644 "$CEPH_OUT/ceph.conf" "$CEPH_OUT/ceph.client.admin.keyring"
 echo "$CEPH_POOL" >"$CEPH_OUT/pool"
 touch "$CEPH_OUT/ready"
+started=1
 echo "ceph-test: ready (fsid $FSID, mon $MON_ADDR, pool $CEPH_POOL)"
 
 trap 'kill "${pids[@]}" 2>/dev/null; wait' TERM INT
