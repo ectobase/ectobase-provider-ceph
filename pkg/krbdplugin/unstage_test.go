@@ -82,7 +82,7 @@ func (h *testHost) issue(t testing.TB) {
 // plugin is the host's Plugin on a fake kernel.
 func (h *testHost) plugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()
-	n, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), CertFile: h.certFile, KeyFile: h.keyFile, kernel: k, dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace, drainTimeout: 2 * fakeBusyGrace})
+	n, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), CertFile: h.certFile, KeyFile: h.keyFile, kernel: k, sys: k.sys(), dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace, drainTimeout: 2 * fakeBusyGrace})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +622,7 @@ func TestTheMarkOfTheBoot(t *testing.T) {
 	if err := os.WriteFile(runDir(dir), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), kernel: f.k, dm: f.k.dm, bootID: f.k.bootID}); err == nil {
+	if _, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), kernel: f.k, sys: f.k.sys(), dm: f.k.dm, bootID: f.k.bootID}); err == nil {
 		t.Fatal("the plugin began without leaving its mark")
 	}
 	// A mark that outlived a reboot, as RunDir is on a disk, is of that boot.

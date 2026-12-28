@@ -231,7 +231,7 @@ func (k *clientKernel) Map(ctx context.Context, s mapSpec) (int, error) {
 	return id, nil
 }
 
-func (k *clientKernel) Unmap(id int) error {
+func (k *clientKernel) Unmap(id int, busy func()) error {
 	c := k.client(id)
 	if c == nil {
 		return nil
@@ -248,7 +248,7 @@ func (k *clientKernel) Unmap(id int) error {
 	k.refused += c.refused.Load()
 	delete(k.clients, id)
 	k.mu.Unlock()
-	return k.fakeKernel.Unmap(id)
+	return k.fakeKernel.Unmap(id, busy)
 }
 
 func (k *clientKernel) Mappings() ([]mapping, error) {

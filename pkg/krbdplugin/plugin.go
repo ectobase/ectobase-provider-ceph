@@ -41,6 +41,8 @@ type Plugin struct {
 	log  *slog.Logger
 	k    kernel
 	dm   devMapper
+	// blocks tells what is on the devices.
+	blocks *blockDevs
 
 	// locks are the attachments' and the volumes' locks (lockAttachment).
 	locks keyedMutex
@@ -112,6 +114,9 @@ func New(opts Options) (*Plugin, error) {
 		incomplete: st.Incomplete,
 		inKernel:   map[string]chan error{},
 	}
+	n.blocks = &blockDevs{sys: opts.sys, dm: opts.dm, remove: func(what string, call func() error) error {
+		return n.await("foreign/"+what, opts.drainTimeout, call)
+	}}
 	for subj, s := range st.Subjects {
 		if err := n.tracker.Restore(subj, s); err != nil {
 			return nil, fmt.Errorf("restoring the node state: %w", err)
@@ -288,7 +293,7 @@ func (n *Plugin) ensureMapped(ctx context.Context, att string, spec mapSpec) (ma
 			return mapping{}, err
 		}
 		for _, old := range ms {
-			if err := n.inCall(att, func() error { return n.k.Unmap(old.ID) }); err != nil {
+			if err := n.inCall(att, func() error { return n.k.Unmap(old.ID, func() {}) }); err != nil {
 				return mapping{}, fmt.Errorf("removing the attachment's mapping %s, of another image: %w", n.k.Device(old.ID), err)
 			}
 		}

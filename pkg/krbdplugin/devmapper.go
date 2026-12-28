@@ -78,8 +78,12 @@ type devMapper interface {
 	// Table returns name's live (or inactive) table; ok is false when
 	// there is none.
 	Table(name string, inactive bool) (t dmTarget, ok bool, err error)
+	// Types are the target types of name's live table; none if there is no device.
+	Types(name string) ([]string, error)
 	// Remove removes name, suspended or not: errBusy while it is open.
 	Remove(name string) error
+	// RemoveUUID is Remove of the device with that UUID.
+	RemoveUUID(uuid string) error
 	// Path is name's node, /dev/mapper/<name>.
 	Path(name string) string
 	// MakeNode makes name's node for device dev, unless one of dev is
@@ -394,8 +398,42 @@ func (m *ioctlMapper) Table(name string, inactive bool) (dmTarget, bool, error) 
 	}, true, nil
 }
 
-func (m *ioctlMapper) Remove(name string) error {
-	_, err := m.call(dmDevRemove, name, "", 0, nil, 0)
+func (m *ioctlMapper) Types(name string) ([]string, error) {
+	r, err := m.call(dmTableStatus, name, "", dmStatusTableFlag, nil, 0)
+	if errors.Is(err, syscall.ENXIO) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading %s's table: %w", name, err)
+	}
+	types, err := targetTypes(r.data, r.targets)
+	if err != nil {
+		return nil, fmt.Errorf("%s's table: %w", name, err)
+	}
+	return types, nil
+}
+
+// targetTypes are the types of the n targets in data, an answer's struct dm_target_specs:
+// each says where the next one starts, counted from the first.
+func targetTypes(data []byte, n uint32) (types []string, err error) {
+	for at := uint64(0); n > 0; n-- {
+		if at+dmSpecSize > uint64(len(data)) {
+			return nil, errors.New("the answer is too short")
+		}
+		spec := data[at:]
+		types = append(types, cString(spec[24:24+dmMaxTypeName]))
+		at = uint64(binary.LittleEndian.Uint32(spec[20:]))
+	}
+	return types, nil
+}
+
+func (m *ioctlMapper) Remove(name string) error { return m.remove(name, "") }
+
+func (m *ioctlMapper) RemoveUUID(uuid string) error { return m.remove("", uuid) }
+
+// remove takes a name or a UUID. It returns once the device let go of those below it.
+func (m *ioctlMapper) remove(name, uuid string) error {
+	_, err := m.call(dmDevRemove, name, uuid, 0, nil, 0)
 	if errors.Is(err, syscall.ENXIO) {
 		return nil
 	}
@@ -403,7 +441,7 @@ func (m *ioctlMapper) Remove(name string) error {
 		return errBusy
 	}
 	if err != nil {
-		return fmt.Errorf("removing %s: %w", name, err)
+		return fmt.Errorf("removing %s%s: %w", name, uuid, err)
 	}
 	return nil
 }

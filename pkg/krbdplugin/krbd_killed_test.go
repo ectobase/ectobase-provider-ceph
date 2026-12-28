@@ -29,12 +29,12 @@ const unstagerEnv = "ECTOBASE_KRBD_UNSTAGER"
 // waitingKernel says when it is about to unmap, and waits for a line.
 type waitingKernel struct{ kernel }
 
-func (k waitingKernel) Unmap(id int) error {
+func (k waitingKernel) Unmap(id int, busy func()) error {
 	fmt.Println("unmaps")
 	if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
 		return err
 	}
-	return k.kernel.Unmap(id)
+	return k.kernel.Unmap(id, busy)
 }
 
 // unstager also says when its Unstage has given up, and stays.

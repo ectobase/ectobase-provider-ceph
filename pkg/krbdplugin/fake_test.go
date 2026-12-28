@@ -194,7 +194,7 @@ func (k *fakeKernel) Map(_ context.Context, s mapSpec) (int, error) {
 
 // Unmap waits fakeBusyGrace for an open device to close, as the real one
 // waits busyGrace.
-func (k *fakeKernel) Unmap(id int) error {
+func (k *fakeKernel) Unmap(id int, busy func()) error {
 	k.mu.Lock()
 	crash := k.unmapCrash
 	k.unmaps++
@@ -205,7 +205,7 @@ func (k *fakeKernel) Unmap(id int) error {
 	deadline := time.Now().Add(fakeBusyGrace)
 	for {
 		k.mu.Lock()
-		if !k.open[id] && !k.dm.over(id) {
+		if !k.open[id] && !k.dm.over(id) && !k.carries("rbd"+strconv.Itoa(id)) {
 			m, hang := k.maps[id], k.unmapHang
 			delete(k.maps, id)
 			_ = os.Remove(k.Device(id))
@@ -220,11 +220,70 @@ func (k *fakeKernel) Unmap(id int) error {
 			return nil
 		}
 		k.mu.Unlock()
+		busy()
 		if time.Now().After(deadline) {
 			return errBusy
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// sys is the fake's /sys: it has the devices that others on the host put on the disks.
+func (k *fakeKernel) sys() string { return filepath.Join(k.dir, "sys") }
+
+// addDisk adds a disk with partitions to sys.
+func (k *fakeKernel) addDisk(t testing.TB, disk string, partitions ...string) {
+	t.Helper()
+	for _, dev := range append([]string{""}, partitions...) {
+		dir, class := filepath.Join(k.sys(), "devices", disk, dev), filepath.Join(k.sys(), "class/block", filepath.Base(filepath.Join(disk, dev)))
+		if err := errors.Join(os.MkdirAll(filepath.Join(dir, "holders"), 0o755), os.MkdirAll(filepath.Dir(class), 0o755)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(dir, class); err != nil && !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+		if dev != "" {
+			if err := os.WriteFile(filepath.Join(dir, "partition"), []byte("1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// putOn has the host put the device dev on others. With a name it is of device-mapper.
+func (k *fakeKernel) putOn(t testing.TB, dev, name, uuid string, below ...string) {
+	t.Helper()
+	k.addDisk(t, dev)
+	files := map[string]string{}
+	if name != "" {
+		files["dm/name"], files["dm/uuid"] = name, uuid
+	}
+	for _, b := range below {
+		if _, err := os.Stat(filepath.Join(k.sys(), "class/block", b)); err != nil {
+			k.addDisk(t, b)
+		}
+		files["slaves/"+b], files["../"+b+"/holders/"+dev] = "", ""
+	}
+	for f, text := range files {
+		path := filepath.Join(k.sys(), "class/block", dev) + "/" + f
+		if b, ok := strings.CutPrefix(f, "../"); ok {
+			path = filepath.Join(k.sys(), "class/block", b)
+		}
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(text+"\n"), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if name != "" {
+		k.dm.mu.Lock()
+		defer k.dm.mu.Unlock()
+		k.dm.devs[name] = &fakeDMDev{uuid: uuid, foreign: dev}
+	}
+}
+
+// carries reports whether something is on dev.
+func (k *fakeKernel) carries(dev string) bool {
+	hs, _ := (&blockDevs{sys: k.sys()}).holders(dev)
+	return len(hs) > 0
 }
 
 // forceUnmap removes the mapping id though its device is in use.
@@ -395,6 +454,10 @@ type fakeDMDev struct {
 	live, inactive *dmTarget
 	suspended      bool
 	open           bool
+	// foreign is the name in /sys of a device that is not the plugin's.
+	foreign string
+	// target is the type of its table, linear if it is empty.
+	target string
 	// readers are processes that read the device while it is suspended. Each has it
 	// open until its read is answered.
 	readers int
@@ -430,7 +493,8 @@ func (m *fakeDM) Info(name string) (dmInfo, error) {
 	if d == nil {
 		return dmInfo{}, nil
 	}
-	open := d.readers
+	hs, _ := (&blockDevs{sys: m.k.sys()}).holders(dmDevice(d.dev))
+	open := d.readers + len(hs)
 	if d.open {
 		open++
 	}
@@ -537,6 +601,17 @@ func (m *fakeDM) Table(name string, inactive bool) (dmTarget, bool, error) {
 	return *t, true, nil
 }
 
+func (m *fakeDM) Types(name string) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d := m.devs[name]; d == nil {
+		return nil, nil
+	} else if d.target != "" {
+		return []string{"linear", d.target}, nil
+	}
+	return []string{"linear"}, nil
+}
+
 func (m *fakeDM) Remove(name string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -548,11 +623,36 @@ func (m *fakeDM) Remove(name string) error {
 	if m.failRemove != nil {
 		return m.failRemove
 	}
-	if d.open || d.readers > 0 {
+	dev := d.foreign
+	if dev == "" {
+		dev = dmDevice(d.dev)
+	}
+	if d.open || d.readers > 0 || m.k.carries(dev) {
 		return errBusy
 	}
 	delete(m.devs, name)
+	if d.foreign != "" {
+		below, _ := filepath.Glob(filepath.Join(m.k.sys(), "devices/*/holders", dev))
+		parts, _ := filepath.Glob(filepath.Join(m.k.sys(), "devices/*/*/holders", dev))
+		for _, h := range slices.Concat(below, parts, []string{filepath.Join(m.k.sys(), "class/block", dev), filepath.Join(m.k.sys(), "devices", dev)}) {
+			if err := os.RemoveAll(h); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func (m *fakeDM) RemoveUUID(uuid string) error {
+	m.mu.Lock()
+	name := ""
+	for n, d := range m.devs {
+		if d.uuid == uuid {
+			name = n
+		}
+	}
+	m.mu.Unlock()
+	return m.Remove(name)
 }
 
 func (m *fakeDM) Path(name string) string { return filepath.Join(m.k.dir, "mapper", name) }

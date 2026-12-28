@@ -123,11 +123,18 @@ The VM is over or moves, and its old host does not release the disk. The plugin 
 | Log of the volumeplugin | Cause | What to do |
 |---|---|---|
 | the device is open | the VM's process still runs, or a program on the host has it open | find it with `lsof /dev/mapper/ectobase-*` on the host |
-| the same, and it names `/dev/rbd<number>` | the host started a volume group or a RAID that a guest has on its disk. `lsblk /dev/rbd<number>` shows it | stop it with `vgchange -an <group>` or `mdadm --stop`. The disk then comes free by itself. The plugin's udev rule should prevent this: [see what it covers](../install/hosts.md#udev), and whether the plugin's log says that it installed it |
+| the same, and it names `/dev/rbd<number>` | a program on the host has that open | find it with `lsof /dev/rbd<number>*` |
+| it names a device `which is open` | the host started a volume group that a guest has on its disk, and uses it. The log says where it is mounted, if the plugin can see that | unmount it, or end what uses it. The plugin removes the device then |
+| it names a device `which is also on` another | the volume is on this disk and on another one. That may be a disk of the host, so the plugin leaves it alone | look at it with `lsblk -s /dev/<device>`. If nobody needs it, stop it with `vgchange -an <group>` or `dmsetup remove <name>` |
+| it names a device `which is of type` cache, raid, thin-pool or another | the host started such a volume of a guest. To remove it may write to the disk, over what the guest wrote | the safest is a [Fence](../how-it-works/fencing.md), which ectobase orders by itself after a time (below): it cuts the host off first. Then restart the host |
+| it names a device `which is not of device-mapper` | the host started a RAID that a guest has on its disk | stop it with `mdadm --stop /dev/<device>` |
 | `Ceph does not answer within 10s`, for all disks | the host does not reach Ceph | repair the network. It goes on by itself, some seconds to about a minute later |
 | the same, but only for this disk | the disk was cut off, and its user is gone, so the host cannot learn that | restart the host |
 | a read fails | an object of the disk is damaged, or its address changed | look at the health of Ceph. What was not written yet can still arrive after that |
 | `cannot tell whether a client of an ended attachment is left` | `/sys/kernel/debug` is not mounted | mount it. If the disk still does not come free, it needs a Fence |
+
+Once nothing holds the disk, it comes free by itself. The plugin's udev rule should keep the host from starting what is on it:
+[see what it covers](../install/hosts.md#udev), and whether the plugin's log says that it installed it.
 
 **A restart of a host with such a device** may hang at the shutdown. Then reset it. No data is in danger: the old client is cut off, and
 the disk may be in use elsewhere. If you want the block to end sooner afterwards, [end it on

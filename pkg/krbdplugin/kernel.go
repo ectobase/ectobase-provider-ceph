@@ -101,8 +101,8 @@ type kernel interface {
 	// kernel through the keyring only.
 	Map(ctx context.Context, spec mapSpec) (int, error)
 	// Unmap removes mapping id: errBusy while it is open; an unknown id is
-	// no error.
-	Unmap(id int) error
+	// no error. While it finds it open it calls busy and tries again, for a while.
+	Unmap(id int, busy func()) error
 	// Mappings lists the host's mappings, by id.
 	Mappings() ([]mapping, error)
 	// ClientUsers are the users of the kernel's ceph clients, "" for one without:
@@ -452,7 +452,7 @@ func (k *sysfsKernel) Flush(dev string) error {
 	return f.Sync()
 }
 
-func (k *sysfsKernel) Unmap(id int) error {
+func (k *sysfsKernel) Unmap(id int, busy func()) error {
 	deadline := time.Now().Add(busyGrace)
 	for {
 		err := k.remove(id)
@@ -465,6 +465,7 @@ func (k *sysfsKernel) Unmap(id int) error {
 			return errBusy
 		}
 		time.Sleep(50 * time.Millisecond)
+		busy() // Last, before the host does anything again.
 	}
 }
 

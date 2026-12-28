@@ -58,9 +58,9 @@ func (k timedKernel) Map(ctx context.Context, spec mapSpec) (int, error) {
 	return k.kernel.Map(ctx, spec)
 }
 
-func (k timedKernel) Unmap(id int) error {
+func (k timedKernel) Unmap(id int, busy func()) error {
 	defer k.s.add("unmap", time.Now())
-	return k.kernel.Unmap(id)
+	return k.kernel.Unmap(id, busy)
 }
 
 func (k timedKernel) Probe(id int) error {

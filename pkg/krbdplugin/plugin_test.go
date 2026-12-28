@@ -69,7 +69,7 @@ func loseRecords(t *testing.T, dir string, start func()) (back func()) {
 // fakePlugin is a Plugin on a fake kernel.
 func fakePlugin(t testing.TB, dir string, k *fakeKernel) *Plugin {
 	t.Helper()
-	n, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace})
+	n, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.DiscardHandler), kernel: k, sys: k.sys(), dm: k.dm, bootID: k.bootID, busyGrace: fakeBusyGrace})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestStageReadOnly(t *testing.T) {
 		t.Fatalf("the same attachment read-write: %v, want CONFLICT", err)
 	}
 	// The mapping went away behind the node's back: the next Stage maps again.
-	if err := k.Unmap(0); err != nil {
+	if err := k.Unmap(0, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if resp, err := n.Stage(t.Context(), req); err != nil || k.count() != 1 || device(t, resp) != k.Device(1) {
@@ -338,7 +338,7 @@ func TestUnstage(t *testing.T) {
 func TestDeviceGroup(t *testing.T) {
 	k := newFakeKernel(t)
 	gid := os.Getgid()
-	n, err := New(Options{StateDir: t.TempDir(), RunDir: t.TempDir(), DeviceGroup: strconv.Itoa(gid), Log: slog.New(slog.DiscardHandler), kernel: k, dm: k.dm})
+	n, err := New(Options{StateDir: t.TempDir(), RunDir: t.TempDir(), DeviceGroup: strconv.Itoa(gid), Log: slog.New(slog.DiscardHandler), kernel: k, sys: k.sys(), dm: k.dm})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +520,7 @@ func TestRestartLogsReadoption(t *testing.T) {
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	if _, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.NewTextHandler(&logs, nil)), kernel: k, dm: k.dm, bootID: k.bootID}); err != nil {
+	if _, err := New(Options{StateDir: dir, RunDir: runDir(dir), Log: slog.New(slog.NewTextHandler(&logs, nil)), kernel: k, sys: k.sys(), dm: k.dm, bootID: k.bootID}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(logs.String(), "found a staging's device") || strings.Contains(logs.String(), "is gone") {

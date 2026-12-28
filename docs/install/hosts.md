@@ -83,7 +83,7 @@ it logs an error and works on without it.
 
 - **To use a rule of your own**, put a file of the same name in `/etc/udev/rules.d`. udev then reads only yours.
 - **Disks that were connected before the rule came**, by an older plugin, stay as they are. The rule counts from the next time
-  that udev looks at them. What the host has started already, you have to [stop yourself](../operate/troubleshoot.md#stuck-device).
+  that udev looks at them. What the host has started already runs until the VM is over.
 
 What the rule covers depends on the host:
 
@@ -93,13 +93,25 @@ What the rule covers depends on the host:
 | Talos | should not be started, as Talos leaves this to udev. Not tested | **started**: Talos does this itself, without udev |
 | without udev | the rule does nothing. It depends on what else runs on the host | the same |
 
-!!! warning "Not on Talos 1.15 yet"
+**What the host puts on a disk all the same** is removed when the VM is over, before the plugin lets go of the disk: a device for each
+partition, or a volume group. Only the device goes, not what is on the disk. The plugin removes it only if:
 
-    There the host does not let go of a disk with a partition table, so of nearly every VM's disk. Talos makes a device for each
-    partition on top of the plugin's device, and brings them back after they are removed. We tried this with 1.15.0. By its source,
-    1.14 does not do it, but we have not tried that.
+- it is of device-mapper, so not a RAID of `mdadm`;
+- nobody has it open, so it is not mounted;
+- it only passes requests on, as partitions and plain or striped volumes of LVM do. A cache, a RAID, a thin pool or a snapshot of
+  LVM may write to the disk when it is removed, over what the guest wrote;
+- it is on this disk alone. A guest can write on its disk that a volume group goes on on a disk of the host.
 
-    Talos also starts each volume group that it finds, within a moment. Its `lvm.conf` cannot be changed.
+Else it stays, and so does the disk. [The plugin's log names what holds it](../operate/troubleshoot.md#stuck-device).
+
+!!! warning "Talos starts the guests' volume groups"
+
+    Talos 1.15 starts each volume group that it finds, within a moment, and its `lvm.conf` cannot be changed. The plugin removes it at
+    the end, but while the VM runs the host may write to it too, and damage what is there. If the host is faster than the plugin,
+    the disk may also fail to connect.
+
+    Talos 1.15 also makes a device for each partition, and brings it back when it is removed. The plugin removes these at the end. We
+    tested that with a program that does the same, not on Talos itself.
 
 **If you use LVM on the host yourself**, exclude the disks in `/etc/lvm/lvm.conf` too. The rule does not stop commands like
 `vgchange -ay`, which look at every disk:

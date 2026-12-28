@@ -538,7 +538,7 @@ func (h *simHost) boot(id string) (end func(), err error) {
 	certFile, keyFile := h.host.VolumePluginCertificate()
 	p, err := New(Options{StateDir: filepath.Join(h.dir, "state"), RunDir: filepath.Join(h.dir, "run-"+id), MapTimeout: 20 * time.Second,
 		CertFile: certFile, KeyFile: keyFile, Log: h.log.With("boot", id),
-		kernel: k, dm: writerDM{k.dm, k}, bootID: func() (string, error) { return id, nil }})
+		kernel: k, sys: k.sys(), dm: writerDM{k.dm, k}, bootID: func() (string, error) { return id, nil }})
 	if err != nil {
 		return nil, err
 	}

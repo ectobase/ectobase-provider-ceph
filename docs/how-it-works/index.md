@@ -76,7 +76,8 @@ VM is recovered instead of moved ([A host that is not sure of the last
 writes](https://ectobase.dev/operate/machines/#a-host-that-is-not-sure-of-the-last-writes)).
 
 The plugin never disconnects a disk by force. While something has the device open, or Ceph does not answer, it waits
-and tries again.
+and tries again. If only devices are left that the host itself put on the disk, and nobody uses them,
+[it removes them](../install/hosts.md#udev).
 
 A disk that is mapped for writing holds the exclusive lock of its image. A second mapping for writing fails at once,
 on any host.

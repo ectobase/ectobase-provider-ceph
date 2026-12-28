@@ -52,6 +52,8 @@ type Options struct {
 	kernel kernel
 	// dm is device-mapper; tests replace it. Default: its ioctls.
 	dm devMapper
+	// sys is /sys, for what is on the devices (holders.go); tests replace it.
+	sys string
 	// bootID reads the host's boot id; tests replace it.
 	bootID func() (string, error)
 	// drainTimeout is how long an Unstage waits for the requests of a device
@@ -84,6 +86,9 @@ func (o *Options) complete() error {
 	}
 	if o.dm == nil {
 		o.dm = &ioctlMapper{dev: "/dev", mknod: mknod}
+	}
+	if o.sys == "" {
+		o.sys = "/sys"
 	}
 	if (o.CertFile == "") != (o.KeyFile == "") {
 		return errors.New("krbdplugin options: CertFile and KeyFile go together")

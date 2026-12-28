@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -29,7 +30,8 @@ import (
 // attachment without a blocklist entry (rbdruntime, statement.go).
 //
 // Unstage of a device that a guest may have written, in this order:
-//  1. nobody has the device open. Else Unavailable, and nothing has changed;
+//  1. nobody has the device open. Else Unavailable, and nothing has changed. If only
+//     devices are left that the host put on it, they are removed first (holders.go);
 //  2. Ceph still answers this client: the mapping's header and a block of it
 //     (kernel.Probe);
 //  3. on record: the attachment ended, and its flush started;
@@ -41,7 +43,8 @@ import (
 //  6. on record: how it went. From here on the outcome is final;
 //  7. the device is removed, and the mapping unmapped: Ceph's exclusive lock is
 //     given back, and the kernel client is gone. Somebody may have opened the device
-//     since 1: an error table answers whoever reads it;
+//     since 1: an error table answers whoever reads it. What the host put on the
+//     device since, or on the mapping, is removed before;
 //  8. the statement is signed, with the certificate as it is now.
 //
 // What stands in the way decides the outcome:
@@ -194,7 +197,7 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	case !rec.Ended || !rec.Drained:
 		// Nothing to flush: it is read-only, a target before its Promote, a mapping
 		// whose Stage never answered, or drained already.
-		if err := n.waitClosed(d.Name); err != nil {
+		if err := n.waitClosed(att, d, true); err != nil {
 			return nil, err
 		}
 		if err := ended(func() { rec.Drained = true }); err != nil {
@@ -260,7 +263,7 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 			}
 		}
 	}
-	if err := n.waitClosed(d.Name); err != nil {
+	if err := n.waitClosed(att, d, ending); err != nil {
 		return err
 	}
 	refused := false
@@ -326,19 +329,42 @@ func (n *Plugin) probe(att string, ms []mapping, slow func() error) error {
 	return n.await("probe/"+att, n.opts.drainTimeout, ask)
 }
 
-// waitClosed waits until nobody has dm device name open. udev looks at a new
-// device for a moment, so it waits for busyGrace before it is errBusy.
-func (n *Plugin) waitClosed(name string) error {
+// waitClosed waits until nobody has the dm device d of attachment att open. udev looks
+// at a new device for a moment, so it waits for busyGrace before it is errBusy.
+//
+// ending: the VM is over. Once only devices on d have it open, not the hypervisor, they
+// are removed. The host may put them there again when somebody closes d: so again and
+// again, until d is closed. Not while d is suspended: whoever reads such a device waits,
+// and has it open.
+func (n *Plugin) waitClosed(att string, d *dmState, ending bool) error {
 	for deadline := time.Now().Add(n.opts.busyGrace); ; time.Sleep(10 * time.Millisecond) {
-		info, err := n.dm.Info(name)
+		info, err := n.verifyDM(d)
 		if err != nil {
 			return err
 		}
 		if info.OpenCount == 0 {
 			return nil
 		}
+		dev := dmDevice(info.Dev)
+		hs, err := n.blocks.holders(dev)
+		if err != nil {
+			return err
+		}
+		// Counted again: one of hs may be newer than the first count.
+		again, err := n.dm.Info(d.Name)
+		if err != nil {
+			return err
+		}
+		var stays []string
+		if ending && !info.Suspended && again.OpenCount == info.OpenCount && info.OpenCount <= len(hs) {
+			stays = n.foreign(dev, att, d)
+			// At once, before the host puts them there again.
+			if info, err := n.dm.Info(d.Name); err != nil || info.OpenCount == 0 {
+				return err
+			}
+		}
 		if time.Now().After(deadline) {
-			return errBusy
+			return n.busy(dev, stays)
 		}
 	}
 }
@@ -383,24 +409,27 @@ func (n *Plugin) removeDM(att string, d *dmState) error {
 	rec := n.records[att]
 	over := rec != nil && rec.Ended && rec.Drained
 	n.mu.Unlock()
-	for deadline := time.Now().Add(n.opts.busyGrace); ; time.Sleep(10 * time.Millisecond) {
+	var stays []string
+	for deadline := time.Now().Add(n.opts.busyGrace); ; {
 		if err := n.dm.Remove(d.Name); !errors.Is(err, errBusy) {
 			return err
-		}
-		if time.Now().After(deadline) {
-			return errBusy
-		}
-		if !over {
-			continue
 		}
 		info, err := n.verifyDM(d)
 		if err != nil {
 			return err
 		}
-		if info.Suspended {
+		if time.Now().After(deadline) {
+			return n.busy(dmDevice(info.Dev), stays)
+		}
+		time.Sleep(10 * time.Millisecond)
+		switch {
+		case !over:
+		case info.Suspended:
 			if err := n.errorTable(d, info); err != nil {
 				return err
 			}
+		default:
+			stays = n.foreign(dmDevice(info.Dev), att, d)
 		}
 	}
 }
@@ -415,12 +444,32 @@ func (n *Plugin) unmapAll(att string) error {
 		return err
 	}
 	for _, m := range ms {
-		if err := n.k.Unmap(m.ID); err != nil {
+		if err := n.unmap(att, m.ID); err != nil {
 			return fmt.Errorf("unmapping %s: %w", n.k.Device(m.ID), err)
 		}
 		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", m.ReadOnly)
 	}
 	return nil
+}
+
+// unmap removes the mapping id of attachment att, and before it, if the attachment ended,
+// what the host put on it.
+func (n *Plugin) unmap(att string, id int) error {
+	n.mu.Lock()
+	rec := n.records[att]
+	over := rec != nil && rec.Ended
+	n.mu.Unlock()
+	dev := filepath.Base(n.k.Device(id))
+	var stays []string
+	err := n.k.Unmap(id, func() {
+		if over {
+			stays = n.foreign(dev, att, &dmState{Name: dmName(att), UUID: dmUUID(att)})
+		}
+	})
+	if errors.Is(err, errBusy) {
+		return n.busy(dev, stays)
+	}
+	return err
 }
 
 // errorTable gives the dm device d an error table: every request of it that waits, and

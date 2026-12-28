@@ -387,7 +387,7 @@ func (n *Plugin) settle(att string) error {
 		if !m.ReadOnly {
 			continue
 		}
-		if err := n.inCall(att, func() error { return n.k.Unmap(m.ID) }); err != nil {
+		if err := n.inCall(att, func() error { return n.k.Unmap(m.ID, func() {}) }); err != nil {
 			return err
 		}
 		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", true)

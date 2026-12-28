@@ -246,10 +246,10 @@ type heldKernel struct {
 	unmaps, on chan struct{}
 }
 
-func (k heldKernel) Unmap(id int) error {
+func (k heldKernel) Unmap(id int, busy func()) error {
 	close(k.unmaps)
 	<-k.on
-	return k.kernel.Unmap(id)
+	return k.kernel.Unmap(id, busy)
 }
 
 // writeDirect writes a pattern to block device dev at off, past the page cache.

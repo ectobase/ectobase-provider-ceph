@@ -121,7 +121,7 @@ func TestUnmapRemovesTheDeviceNodeItMade(t *testing.T) {
 	if _, err := k.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(k.mapTimeout)); err != nil {
 		t.Fatal(err)
 	}
-	if err := k.Unmap(3); err != nil {
+	if err := k.Unmap(3, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(k.dev, "rbd3")); !os.IsNotExist(err) {
@@ -136,7 +136,7 @@ func TestUnmapRemovesTheDeviceNodeItMade(t *testing.T) {
 	if _, err := kernels.awaitDevice(t.Context(), devNodeSpec(), time.Now().Add(kernels.mapTimeout)); err != nil {
 		t.Fatal(err)
 	}
-	if err := kernels.Unmap(4); err != nil {
+	if err := kernels.Unmap(4, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(node); err != nil {
@@ -159,7 +159,7 @@ func TestMapUsesANodeMadeDuringMknod(t *testing.T) {
 	if err != nil || id != 3 {
 		t.Fatalf("awaitDevice with a node made during mknod = %d, %v; want 3", id, err)
 	}
-	if err := k.Unmap(3); err != nil {
+	if err := k.Unmap(3, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(k.dev, "rbd3")); err != nil {
@@ -187,7 +187,7 @@ func TestMapRetriesANodeGoneAfterEEXIST(t *testing.T) {
 	if calls != 2 {
 		t.Fatalf("mknod called %d times, want 2", calls)
 	}
-	if err := k.Unmap(3); err != nil {
+	if err := k.Unmap(3, func() {}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(k.dev, "rbd3")); !os.IsNotExist(err) {
@@ -247,7 +247,7 @@ func TestAnUnmapThatWaitsHoldsNobodyUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	gone := make(chan error, 1)
-	go func() { gone <- k.Unmap(3) }() // Waits for a reader.
+	go func() { gone <- k.Unmap(3, func() {}) }() // Waits for a reader.
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
 		if _, err := os.Stat(node); os.IsNotExist(err) {
 			break
@@ -279,7 +279,7 @@ func TestAnUnmapThatWaitsHoldsNobodyUp(t *testing.T) {
 	if err := errors.Join(os.Remove(remove), os.Mkdir(remove, 0o700)); err != nil { // Refuses the write.
 		t.Fatal(err)
 	}
-	if err := k.Unmap(3); err == nil {
+	if err := k.Unmap(3, func() {}); err == nil {
 		t.Fatal("Unmap passed the kernel's refusal")
 	}
 	if _, err := os.Stat(node); err != nil || !k.made[3] {
