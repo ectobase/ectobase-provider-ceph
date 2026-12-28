@@ -5,12 +5,17 @@ package krbdplugin
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/ectobase/ectobase-provider-ceph/internal/faults"
 )
@@ -105,5 +110,97 @@ func TestKrbdAReaderOfTheMapping(t *testing.T) {
 	}
 	_ = r.Close()
 	f.says(t, flushed, true, clients, "once it is closed")
+	f.gone(t)
+}
+
+// changes has, for each change of dm device dev that the kernel tells udev of until
+// the returned func is called, its DM_COOKIE.
+func changes(t *testing.T, of func() string) (stop func() []string) {
+	t.Helper()
+	const kernelEvents = 1
+	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_KOBJECT_UEVENT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Close(fd) })
+	if err := errors.Join(unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUFFORCE, 16<<20), unix.Bind(fd, &unix.SockaddrNetlink{Family: unix.AF_NETLINK, Groups: kernelEvents})); err != nil {
+		t.Fatal(err)
+	}
+	return func() (cookies []string) {
+		buf := make([]byte, 64<<10)
+		for {
+			n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
+			if errors.Is(err, unix.EAGAIN) {
+				return cookies
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			what, rest, _ := bytes.Cut(buf[:n], []byte{0})
+			if !strings.HasPrefix(string(what), "change@") || filepath.Base(string(what)) != of() {
+				continue
+			}
+			cookie := ""
+			for v := range bytes.SplitSeq(rest, []byte{0}) {
+				if c, ok := strings.CutPrefix(string(v), "DM_COOKIE="); ok {
+					cookie = c
+				}
+			}
+			cookies = append(cookies, cookie)
+		}
+	}
+}
+
+// TestKrbdUdevLeavesTheDeviceAlone: with every change of the device the kernel tells
+// udev not to look at it, and udev does as it is told. The node stays as the plugin made
+// it.
+func TestKrbdUdevLeavesTheDeviceAlone(t *testing.T) {
+	requireKrbd(t)
+	name := ""
+	stop := changes(t, func() string { return name })
+	f := newKrbdFixture(t)
+	dev, err := filepath.EvalSymlinks(f.dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := f.n.dm.Info(dmName(f.att()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	name = fmt.Sprintf("dm-%d", unix.Minor(info.Dev))
+	t.Logf("%s is %s", dev, name)
+
+	if out, err := exec.Command("mkswap", f.dev).CombinedOutput(); err != nil {
+		t.Fatalf("mkswap: %v: %s", err, out)
+	}
+	settleUdev(t)
+	cookies := stop()
+	want := strconv.Itoa(udevFlags << 16)
+	if len(cookies) == 0 || cookies[0] != want {
+		t.Fatalf("the changes of a staged device have the cookies %q, want %s", cookies, want)
+	}
+
+	seen := func(when string) {
+		t.Helper()
+		var st unix.Stat_t
+		if err := unix.Stat(f.dev, &st); err != nil || st.Rdev != info.Dev || st.Mode&0o777 != 0o600 || st.Uid != 0 || st.Gid != 0 {
+			t.Errorf("%s the node is %d:%d, %o, of %d:%d: %v", when, unix.Major(st.Rdev), unix.Minor(st.Rdev), st.Mode, st.Uid, st.Gid, err)
+		}
+		props := udevadm(t, "info", "--query=property", "--path=/sys/block/"+name)
+		if !strings.Contains(props, "DM_UDEV_RULES_VSN=") {
+			t.Skipf("the host has no udev rules of device-mapper: %s", props)
+		}
+		if !strings.Contains(props, "DM_UDEV_DISABLE_OTHER_RULES_FLAG=1") || strings.Contains(props, "ID_FS_") {
+			t.Errorf("%s udev knows of the device:\n%s", when, props)
+		}
+	}
+	seen("after a write")
+	// As at the host's start, or from a tool: an event without a cookie.
+	udevadm(t, "trigger", "--action=change", "/sys/block/"+name)
+	settleUdev(t)
+	seen("after an event of somebody else")
+	if _, err := f.unstage(t); err != nil {
+		t.Fatal(err)
+	}
 	f.gone(t)
 }

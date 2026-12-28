@@ -22,7 +22,7 @@ import (
 )
 
 // The device-mapper devices of dm.go. The plugin talks to device-mapper through its
-// ioctls (linux/dm-ioctl.h), with no dmsetup and no udev: it makes the
+// ioctls (linux/dm-ioctl.h), with no dmsetup, and does not wait for udev: it makes the
 // /dev/mapper/<name> node itself, as libdevmapper does without udev rules.
 
 // dmTarget is a one-target table: sectors [0, Length) of Type, with
@@ -116,6 +116,20 @@ const (
 	dmQueryInactiveTableFl = 1 << 12
 )
 
+// udevFlags tells udev's rules on the host to leave a device alone, as LVM does for
+// its own hidden devices (libdevmapper.h, DM_UDEV_*). What is on it is the guest's: the
+// host has no business to look for a file system, a volume group or a cache there. A
+// helper that does so has the device open, and udev watches the device for the next one.
+//
+// The kernel passes the flags on in the device's event, in the upper half of
+// DM_COOKIE. The lower half names a semaphore of a caller that waits for udev; 0 is
+// nobody. The rules of device-mapper read the flags, and those of others go by them. The
+// name below /dev/mapper, the owner and the mode are not affected.
+const udevFlags = 1<<1 | // DM_UDEV_DISABLE_SUBSYSTEM_RULES_FLAG
+	1<<2 | // DM_UDEV_DISABLE_DISK_RULES_FLAG: no blkid, no links below /dev/disk, no watch
+	1<<3 | // DM_UDEV_DISABLE_OTHER_RULES_FLAG
+	1<<6 // DM_UDEV_PRIMARY_SOURCE_FLAG: udev keeps the flags for later events of others
+
 // dmIoctlNum is _IOWR(0xfd, nr, struct dm_ioctl).
 func dmIoctlNum(nr uintptr) uintptr {
 	return 3<<30 | dmHeaderSize<<16 | 0xfd<<8 | nr
@@ -142,8 +156,27 @@ type dmReply struct {
 	data      []byte
 }
 
-// call runs dm ioctl nr on device name with flags and payload (target
-// specs, count of them), and returns the kernel's answer.
+// dmRequest is the struct dm_ioctl of ioctl nr on device name, with flags, and with
+// payload (target specs, count of them) after it.
+func dmRequest(nr uintptr, name, uuid string, flags uint32, payload []byte, targets uint32) []byte {
+	buf := make([]byte, dmHeaderSize+max(len(payload), dmBufferSize))
+	le := binary.LittleEndian
+	le.PutUint32(buf[0:], dmVersionMajor)
+	le.PutUint32(buf[12:], uint32(len(buf)))
+	le.PutUint32(buf[16:], dmHeaderSize)
+	le.PutUint32(buf[20:], targets)
+	le.PutUint32(buf[28:], flags)
+	if nr == dmDevSuspend && flags&dmSuspendFlag == 0 {
+		// A resume: the event after which udev looks at the device.
+		le.PutUint32(buf[32:], udevFlags<<16) // event_nr
+	}
+	copy(buf[48:48+dmNameLen], name)
+	copy(buf[176:176+dmUUIDLen], uuid)
+	copy(buf[dmHeaderSize:], payload)
+	return buf
+}
+
+// call runs dm ioctl nr (dmRequest), and returns the kernel's answer.
 func (m *ioctlMapper) call(nr uintptr, name, uuid string, flags uint32, payload []byte, targets uint32) (dmReply, error) {
 	if len(name) >= dmNameLen || len(uuid) >= dmUUIDLen {
 		return dmReply{}, fmt.Errorf("device-mapper name %q or uuid %q too long", name, uuid)
@@ -153,16 +186,7 @@ func (m *ioctlMapper) call(nr uintptr, name, uuid string, flags uint32, payload 
 		return dmReply{}, fmt.Errorf("opening device-mapper's control (is dm_mod loaded?): %w", err)
 	}
 	defer func() { _ = f.Close() }()
-	buf := make([]byte, dmHeaderSize+max(len(payload), dmBufferSize))
-	le := binary.LittleEndian
-	le.PutUint32(buf[0:], dmVersionMajor)
-	le.PutUint32(buf[12:], uint32(len(buf)))
-	le.PutUint32(buf[16:], dmHeaderSize)
-	le.PutUint32(buf[20:], targets)
-	le.PutUint32(buf[28:], flags)
-	copy(buf[48:48+dmNameLen], name)
-	copy(buf[176:176+dmUUIDLen], uuid)
-	copy(buf[dmHeaderSize:], payload)
+	buf, le := dmRequest(nr, name, uuid, flags, payload, targets), binary.LittleEndian
 	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), dmIoctlNum(nr), uintptr(unsafe.Pointer(&buf[0]))); errno != 0 {
 		return dmReply{}, errno
 	}

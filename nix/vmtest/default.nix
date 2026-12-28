@@ -37,7 +37,17 @@ let
       serviceConfig.ExecStart = "${cephBootstrap}/bin/ceph-test-bootstrap";
     };
   };
+  # Reads each disk whose content nobody recognised, as the rule of bcache-tools does on Ubuntu and
+  # Debian. In nixpkgs that rule leaves the reading out.
+  readsDisks = pkgs.writeTextFile {
+    name = "reads-disks";
+    destination = "/lib/udev/rules.d/69-reads-disks.rules";
+    text = ''
+      ACTION!="remove", SUBSYSTEM=="block", KERNEL=="dm-*|rbd*", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}!="1", ENV{ID_FS_TYPE}!="?*", IMPORT{program}="${pkgs.coreutils}/bin/dd if=$tempnode of=/dev/null bs=4096 count=1 status=none"
+    '';
+  };
   hostNode = {
+    services.udev.packages = [ readsDisks ];
     virtualisation.memorySize = 2048;
     virtualisation.diskSize = 2048;
     # rbd; device-mapper for the volumeplugin's devices; the others to break and to drop connections.
