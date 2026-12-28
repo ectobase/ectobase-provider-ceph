@@ -32,7 +32,10 @@ run_unit() {
 
 run_simulator() { make test-simulator; }
 
-run_vm() { make test-vm; }
+run_vm() {
+  sudo systemctl stop multipathd.socket multipathd.service
+  make test-vm
+}
 
 # test-vm-facts prints what the kernel does. It checks little, but it has to keep running.
 run_vm_kernel() {
