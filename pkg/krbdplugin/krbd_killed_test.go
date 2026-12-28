@@ -167,19 +167,37 @@ func TestKrbdKilledWhileItUnmaps(t *testing.T) {
 	}
 }
 
-// settleUdev waits until udev has looked at every device. A container (nix/vmtest)
-// has no udev: the one of the machine around it looks at the devices.
+// settleUdev waits until udev has looked at every device.
 func settleUdev(t *testing.T) {
 	t.Helper()
-	settle := exec.Command("udevadm", "settle")
+	udevadm(t, "settle")
+}
+
+// udevadm runs udevadm with args, and returns what it says.
+func udevadm(t *testing.T, args ...string) string {
+	t.Helper()
+	return byUdev(t, "", "udevadm", args...)
+}
+
+// byUdev runs a command, with in as its input, where udev is, and returns what it says.
+// A container (nix/vmtest) has no udev: the one of the machine around it looks at the
+// devices.
+func byUdev(t *testing.T, in, name string, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 2*time.Minute) // A cleanup calls it too.
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	const machine = "/run/host/proc/1/ns/mnt"
 	if _, err := os.Stat(machine); err == nil {
-		settle = exec.Command("nsenter", "--mount="+machine, "udevadm", "settle")
-		settle.Env = append(os.Environ(), "PATH="+os.Getenv("PATH")+":/usr/bin")
+		cmd = exec.CommandContext(ctx, "nsenter", append([]string{"--mount=" + machine, name}, args...)...)
+		cmd.Env = append(os.Environ(), "PATH="+os.Getenv("PATH")+":/usr/bin:/bin")
 	}
-	if out, err := settle.CombinedOutput(); err != nil {
-		t.Fatalf("%s: %v: %s", settle, err, out)
+	cmd.Stdin = strings.NewReader(in)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v: %s", cmd, err, out)
 	}
+	return string(out)
 }
 
 // tellThePause is knowsThePause for a mapping that is unmapped next: it leaves no
