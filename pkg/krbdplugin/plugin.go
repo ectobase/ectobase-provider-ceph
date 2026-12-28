@@ -411,6 +411,11 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 		// another one.
 		return nil, eristatus.Conflict("attachment %s was staged with volume %s", att, rec.VolumeID)
 	}
+	if stored == nil {
+		if err := n.dropOver(vol, req.GetEpoch()); err != nil {
+			return nil, status.Errorf(codes.Internal, "staging %s: forgetting what is over of volume %s: %v", att, vol, err)
+		}
+	}
 	before, known := n.tracker.Snapshot(vol)
 	if err := n.tracker.Acquire(vol, att, req.GetEpoch(), mode); err != nil {
 		return nil, err
@@ -625,7 +630,7 @@ func (n *Plugin) holderOf(att string) (string, int64, error) {
 	if s := n.stagings[att]; s != nil {
 		return s.req.GetVolumeId(), s.req.GetEpoch(), nil
 	}
-	if r := n.records[att]; r != nil {
+	if r := n.records[att]; r != nil && !r.Never {
 		return r.VolumeID, r.Epoch, nil
 	}
 	return "", 0, status.Errorf(codes.NotFound, "attachment %s not found", att)

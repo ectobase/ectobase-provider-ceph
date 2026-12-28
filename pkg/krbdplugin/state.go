@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/ectobase/ectobase/eri/subject"
 )
@@ -16,8 +18,9 @@ import (
 const (
 	// stateFile is the node's state, in the state directory.
 	stateFile = "node.json"
-	// stateVersion 6: of one boot of the host.
-	stateVersion = 6
+	// stateVersion 7: the fence watermark of a subject says up to which epoch the node
+	// forgot attachments (dropOver), and one that was never staged has a record.
+	stateVersion = 7
 )
 
 // nodeState is what the node persists. It is of one boot of the host: with the boot
@@ -34,8 +37,8 @@ type nodeState struct {
 	Subjects map[string]subject.SubjectState `json:"subjects,omitempty"`
 	// Stagings are the live and the pending stagings, by attachment id.
 	Stagings map[string]stagingState `json:"stagings,omitempty"`
-	// Records are the attachments staged in this boot. Like the tracker's
-	// tombstones they are not pruned before it ends.
+	// Records are the attachments of this boot, and like the tracker's tombstones
+	// they go only for a later epoch of their volume (dropOver).
 	Records map[string]*record `json:"records,omitempty"`
 }
 
@@ -61,10 +64,13 @@ type stagingState struct {
 
 // record is what an attachment's end on this host is worth (unstage.go). It
 // outlives the staging and a restart of the plugin. No record in a complete state:
-// the attachment was not staged in this boot.
+// the attachment was not staged in this boot, or it is forgotten (Plugin.forgot).
 type record struct {
 	VolumeID string `json:"volumeID"`
 	Epoch    int64  `json:"epoch"`
+	// Never: it was unstaged without a Stage before. The record is there for its epoch
+	// (dropOver), and Ended and Drained are set.
+	Never bool `json:"never,omitempty"`
 	// Generation is the host generation, of this boot, that it was last staged under.
 	Generation string `json:"generation,omitempty"`
 	// Clients are the kernel clients of every mapping the attachment had
@@ -195,4 +201,53 @@ func saveState(dir string, st *nodeState) error {
 		return err
 	}
 	return syncDir(dir)
+}
+
+// dropOver forgets what ended here of volume vol below epoch, which a new attachment of
+// it is staged at. Else the state would grow with every disk that comes back.
+//
+// Nobody asks for it any more: a backend publishes an epoch only once every holder below
+// it is released, which took what the plugin said of it, or fenced. Only a migration's
+// source is left beside its target, and that is on another host.
+//
+// What stays is one number, the highest epoch forgotten: the tracker's fence watermark,
+// which nothing else raises on a node. It refuses each Stage up to it, as the
+// tombstones did, and tells what is forgotten from what never was here (forgot). So
+// it stays below every live holder. The caller holds the volume's lock, and saves the
+// state.
+func (n *Plugin) dropOver(vol string, epoch int64) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	st, ok := n.tracker.Snapshot(vol)
+	if !ok {
+		return nil
+	}
+	for _, h := range st.Holders {
+		epoch = min(epoch, h.Epoch)
+	}
+	over := map[string]bool{}
+	for att, r := range n.records {
+		// With a staging its device may still be here.
+		if r.VolumeID == vol && r.Ended && r.Drained && r.Epoch > 0 && r.Epoch < epoch && n.stagings[att] == nil {
+			over[att] = true
+			st.FencedUpTo = max(st.FencedUpTo, r.Epoch)
+		}
+	}
+	if len(over) == 0 {
+		return nil
+	}
+	st.ReleasedIDs = slices.DeleteFunc(st.ReleasedIDs, func(att string) bool { return over[att] })
+	st.ReleasedTargets = slices.DeleteFunc(st.ReleasedTargets, func(e int64) bool { return e <= st.FencedUpTo })
+	if err := n.tracker.Restore(vol, st); err != nil {
+		return err
+	}
+	maps.DeleteFunc(n.records, func(att string, _ *record) bool { return over[att] })
+	return nil
+}
+
+// forgot reports whether an attachment of volume vol at epoch that has no record may
+// have been here in this boot (dropOver). The caller holds n.mu.
+func (n *Plugin) forgot(vol string, epoch int64) bool {
+	st, ok := n.tracker.Snapshot(vol)
+	return ok && epoch <= st.FencedUpTo
 }

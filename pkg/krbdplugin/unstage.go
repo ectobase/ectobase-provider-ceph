@@ -61,10 +61,12 @@ import (
 //     goes by the generation's name. UNSURE, and not settled, with the reason
 //     GENERATION_OVER;
 //   - the plugin lost its state of this boot: UNSURE, and not settled, whether a
-//     device is left or not.
+//     device is left or not;
+//   - a later epoch of the volume was staged here since: the plugin may have forgotten
+//     the attachment (dropOver). UNSURE, and not settled. Nobody needs its word then.
 //
 // The reason says that nothing is missing but what a crash would have cost. After a
-// failed flush, one whose end nobody knows, or a lost state, it is not given, and no
+// failed flush, one whose end nobody knows, or a lost or forgotten state, it is not given, and no
 // later cut or restart of the plugin changes that: the backend then waits for an
 // operator. If the host restarts before anybody asked, it is a crash like any other.
 //
@@ -122,6 +124,14 @@ func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageR
 	case err != nil:
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 	}
+	n.mu.Lock()
+	if rec == nil && n.forgot(vol, req.GetEpoch()) && subject.OfBoot(req.GetHost().GetGeneration(), n.bootID) {
+		// Not "never staged", which may be wrong. A backend that published a later epoch
+		// needs no word of this one.
+		rec = &record{Unsettled: true}
+		rec.doubt()
+	}
+	n.mu.Unlock()
 	// Whoever unmapped it, and however: a client that lives has not let go.
 	none, err := n.noClientLeft(att)
 	if err != nil {
@@ -135,12 +145,15 @@ func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageR
 }
 
 // letGo ends attachment att of volume vol on this host, and returns its record:
-// nil if it was not staged in this boot. The caller holds the attachment's and the volume's
-// locks.
+// nil if it was not staged in this boot, or if that is forgotten. The caller holds the
+// attachment's and the volume's locks.
 func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	n.mu.Lock()
-	rec, s := n.records[att], n.stagings[att]
+	rec, s, forgot := n.records[att], n.stagings[att], n.forgot(vol, epoch)
 	n.mu.Unlock()
+	if rec != nil && rec.Never {
+		rec = nil
+	}
 	d := &dmState{Name: dmName(att), UUID: dmUUID(att)}
 	if s != nil && s.dm != nil {
 		d = s.dm
@@ -158,10 +171,16 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 		if !here && vol == "" {
 			return nil, nil
 		}
-		if !here && !n.incomplete {
-			return nil, n.update(func() { n.tracker.Tombstone(vol, att) })
+		if !here && forgot {
+			return nil, nil // Its epoch is refused already.
 		}
-		// The state was lost. Whether a flush failed before, which clients there
+		if !here && !n.incomplete {
+			return nil, n.update(func() {
+				n.tracker.Tombstone(vol, att)
+				n.records[att] = &record{VolumeID: vol, Epoch: epoch, Never: true, Ended: true, Drained: true}
+			})
+		}
+		// The state was lost, or somebody mapped it again. Whether a flush failed before, which clients there
 		// were, and whether they had an answer to everything: nobody knows.
 		n.log.Warn("the plugin has no record of an attachment that it may have staged", "attachment", att, "volume", vol, "device", here)
 		rec = &record{VolumeID: vol, Epoch: epoch, Writable: writer, Unsettled: true}
