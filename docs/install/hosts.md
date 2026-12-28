@@ -103,6 +103,11 @@ partition, or a volume group. Only the device goes, not what is on the disk. The
 
 Else it stays, and so does the disk. [The plugin's log names what holds it](../operate/troubleshoot.md#stuck-device).
 
+**This frees the disk, but does not protect what is on it.** A host that starts a guest's cache, for example, can damage the guest's
+data by itself: Linux writes the cache's metadata when any program on the host asks for its state, as `dmsetup status` does. The
+plugin cannot prevent that. Only a host that does not start such things is safe: with udev the rule sees to that, and with LVM
+on the host the filter below.
+
 !!! warning "Talos 1.15"
 
     Talos starts the guests' volume groups itself, without udev, and makes a device for each partition. A disk can stay in use

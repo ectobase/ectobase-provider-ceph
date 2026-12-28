@@ -451,13 +451,25 @@ func onHost(t *testing.T, table string, args ...string) {
 	ran(t, table, "dmsetup", append(args, "--noudevsync", "--noudevrules")...)
 }
 
-// TestKrbdADeviceThatWritesWhenItGoes: the kernel writes what it has in memory of a cache
-// when that is removed. The host started the guest's before the guest did, and knows
-// nothing of what the guest wrote since. So the device stays.
-func TestKrbdADeviceThatWritesWhenItGoes(t *testing.T) {
-	requireKrbd(t)
-	f := newKrbdFixture(t)
-	clients := f.clients(t)
+// writesTo is how many writes the kernel has made to the disk rbd<id>, whoever asked.
+func writesTo(t *testing.T, id int) string {
+	t.Helper()
+	stat, err := os.ReadFile(fmt.Sprintf("/sys/block/rbd%d/stat", id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Fields(string(stat))[4]
+}
+
+// startCache has the host start a new cache on f's disk, its metadata from 1 MiB on. stop
+// removes it.
+func (f *krbdFixture) startCache(t *testing.T) (cache string, stop func()) {
+	t.Helper()
+	empty := f.cached(t, make([]byte, 64<<10), 1<<20) // For the kernel to make new metadata.
+	if err := empty.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = empty.Close()
 	var parts, numbers []string
 	for i, part := range []string{"meta", "fast", "slow"} {
 		name := part + f.att()
@@ -469,27 +481,69 @@ func TestKrbdADeviceThatWritesWhenItGoes(t *testing.T) {
 		parts = append(parts, name)
 		numbers = append(numbers, fmt.Sprintf("%d:%d", unix.Major(info.Dev), unix.Minor(info.Dev)))
 	}
-	cache := "cache" + f.att()
+	cache = "cache" + f.att()
 	onHost(t, fmt.Sprintf("0 8192 cache %s 64 1 writeback smq 0\n", strings.Join(numbers, " ")), "create", cache)
-	remove := sync.OnceFunc(func() {
+	return cache, func() {
 		for _, name := range append([]string{cache}, parts...) {
 			if info, err := f.n.dm.Info(name); err == nil && info.Exists {
 				onHost(t, "", "remove", name)
 			}
 		}
-	})
-	defer remove()
+	}
+}
 
-	guest := f.cached(t, pattern(7), 1<<20) // Over the cache's metadata.
-	if err := guest.Sync(); err != nil {
-		t.Fatal(err)
+// TestKrbdADeviceThatWritesWhenItGoes: the kernel writes what it has in memory of a cache
+// when that is removed. The host started the guest's before the guest did, and knows
+// nothing of what the guest wrote since. So Unstage leaves it, and writes nothing.
+//
+// The host's cache may write at any time, for others: a "dmsetup status" is enough. So a
+// write during an Unstage says nothing yet, but one of Unstage's own comes every time.
+// Unstage does not wait here, so that it is over in milliseconds.
+func TestKrbdADeviceThatWritesWhenItGoes(t *testing.T) {
+	requireKrbd(t)
+	f := newKrbdFixture(t)
+	clients := f.clients(t)
+	disk := oneMapping(t, f.n, f.att()).ID
+	const tries = 10
+	for try := 1; ; try++ {
+		cache, stop := f.startCache(t)
+		defer stop()
+		// A cache looks once a second whether it has to write. The pause grows, to get out of
+		// step with one who asks at intervals.
+		time.Sleep(2*time.Second + time.Duration(try)*130*time.Millisecond)
+		guest := f.cached(t, pattern(byte(try)), 1<<20) // Over the cache's metadata.
+		if err := guest.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		_ = guest.Close()
+		intact := func() bool { return bytes.Equal(readImage(t, f.vol, 1<<20), pattern(byte(try))) }
+
+		grace := f.n.opts.busyGrace
+		f.n.opts.busyGrace = 0
+		// The counts are around the reads, so that they miss no write in between.
+		before := writesTo(t, disk)
+		clean := intact()
+		f.unavailableFor(t, fmt.Sprintf("%q, which is of type cache", cache))
+		f.n.opts.busyGrace = grace
+		still := intact()
+		after := writesTo(t, disk)
+		if !clean || after != before {
+			if try == tries {
+				t.Fatalf("there was a write around each of %d Unstages", tries)
+			}
+			t.Logf("intact before the Unstage: %v; %s writes before it, %s after: again", clean, before, after)
+			stop()
+			continue
+		}
+		if !still {
+			t.Fatal("what the guest wrote is gone, without a write")
+		}
+		stop()
+		if intact() {
+			t.Fatal("the removal of a cache writes nothing here: the test shows nothing")
+		}
+		break
 	}
-	_ = guest.Close()
-	f.unavailableFor(t, fmt.Sprintf("%q, which is of type cache", cache))
-	if !bytes.Equal(readImage(t, f.vol, 1<<20), pattern(7)) {
-		t.Fatal("Unstage changed what the guest wrote")
-	}
-	remove()
 	f.says(t, flushed, true, clients, "once the host removed it")
 	f.gone(t)
 }

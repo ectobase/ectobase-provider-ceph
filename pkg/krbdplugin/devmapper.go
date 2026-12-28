@@ -399,6 +399,7 @@ func (m *ioctlMapper) Table(name string, inactive bool) (dmTarget, bool, error) 
 }
 
 func (m *ioctlMapper) Types(name string) ([]string, error) {
+	// The table, never the status: for that a cache writes its metadata.
 	r, err := m.call(dmTableStatus, name, "", dmStatusTableFlag, nil, 0)
 	if errors.Is(err, syscall.ENXIO) {
 		return nil, nil
