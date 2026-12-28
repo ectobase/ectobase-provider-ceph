@@ -904,11 +904,13 @@ type auditor struct {
 	opened chan struct{}
 }
 
-func (r *Runtime) startAuditor() *auditor {
+// startAuditor sets r.auditor before anything runs: an audit wakes it by that (report).
+func (r *Runtime) startAuditor() {
 	ctx, cancel := context.WithCancel(context.Background())
 	a := &auditor{cancel: cancel, opened: make(chan struct{}, 1)}
+	r.auditor = a
 	if r.cfg.FenceAuditInterval < 0 {
-		return a
+		return
 	}
 	a.wg.Go(func() { r.endBlocksUntil(ctx) })
 	a.wg.Go(func() {
@@ -951,7 +953,6 @@ func (r *Runtime) startAuditor() *auditor {
 			}
 		}
 	})
-	return a
 }
 
 func (a *auditor) stop() {

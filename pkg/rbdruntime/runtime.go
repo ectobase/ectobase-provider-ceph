@@ -127,7 +127,7 @@ func New(cfg Config) (*Runtime, error) {
 	}
 	r.reaper = r.startReaper()
 	r.ender = newBlockEnder(r)
-	r.auditor = r.startAuditor()
+	r.startAuditor()
 	return r, nil
 }
 
