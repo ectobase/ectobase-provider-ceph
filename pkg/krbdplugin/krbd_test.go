@@ -136,25 +136,6 @@ func openDev(t testing.TB, path string, readOnly bool) *blockio.Device {
 	return d
 }
 
-// liveCephKeys returns the lines of /proc/keys of "ceph" keys not
-// invalidated. The ceph key type has no describe: /proc/keys shows no
-// description of a ceph key, so its type tells it.
-func liveCephKeys(t testing.TB) []string {
-	t.Helper()
-	b, err := os.ReadFile("/proc/keys")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		// id flags usage timeout perm uid gid type [description]
-		if f := strings.Fields(l); len(f) > 7 && f[7] == "ceph" && !strings.ContainsRune(f[1], 'i') {
-			out = append(out, l)
-		}
-	}
-	return out
-}
-
 func pattern(seed byte) []byte {
 	return bytes.Repeat([]byte{seed, 'e', 'c', 't', 'o'}, 64<<10/5+1)[:64<<10]
 }
@@ -188,7 +169,7 @@ func TestKrbdStage(t *testing.T) {
 		t.Fatalf("reading back: %v", err)
 	}
 	// The key is in no keyring and in no sysfs file.
-	if keys := liveCephKeys(t); len(keys) > 0 {
+	if keys := cephtest.LiveCephKeys(t); len(keys) > 0 {
 		t.Fatalf("a key stayed in a keyring:\n%s", strings.Join(keys, "\n"))
 	}
 	conn, _ := rbdconn.Parse(req.GetConnection())
@@ -247,7 +228,7 @@ func TestKrbdConcurrentStagesLeaveNoKey(t *testing.T) {
 			t.Errorf("staging %s: %v", reqs[i].GetAttachmentId(), err)
 		}
 	}
-	if keys := liveCephKeys(t); len(keys) > 0 {
+	if keys := cephtest.LiveCephKeys(t); len(keys) > 0 {
 		t.Fatalf("a key stayed in a keyring:\n%s", strings.Join(keys, "\n"))
 	}
 }
@@ -402,7 +383,7 @@ func TestKrbdOldKernelRefusesAES256K(t *testing.T) {
 		t.Fatalf("Stage with an aes256k key: %v; want FailedPrecondition naming --attachment-key-type=aes", err)
 	}
 	t.Logf("Stage with an aes256k key: %v", err)
-	if keys := liveCephKeys(t); len(keys) > 0 {
+	if keys := cephtest.LiveCephKeys(t); len(keys) > 0 {
 		t.Fatalf("a key stayed in a keyring:\n%s", strings.Join(keys, "\n"))
 	}
 }

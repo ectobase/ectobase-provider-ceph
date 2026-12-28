@@ -98,9 +98,7 @@ func TestKrbdKilledWhileItUnmaps(t *testing.T) {
 			says("unmaps")
 			// udev reads the mapping once the dm device is off it. Such a read, waiting
 			// for the paused OSDs, would hold the unmap up before it gives anything back.
-			if out, err := exec.Command("udevadm", "settle").CombinedOutput(); err != nil {
-				t.Fatalf("udevadm settle: %v: %s", err, out)
-			}
+			settleUdev(t)
 			answer := pauseOSDs(t)
 			if knows {
 				// Else one of its last requests is the one that tells it, and Ceph may have
@@ -166,6 +164,21 @@ func TestKrbdKilledWhileItUnmaps(t *testing.T) {
 				t.Errorf("the blocklist is %v, was %v", again, before)
 			}
 		})
+	}
+}
+
+// settleUdev waits until udev has looked at every device. A container (nix/vmtest)
+// has no udev: the one of the machine around it looks at the devices.
+func settleUdev(t *testing.T) {
+	t.Helper()
+	settle := exec.Command("udevadm", "settle")
+	const machine = "/run/host/proc/1/ns/mnt"
+	if _, err := os.Stat(machine); err == nil {
+		settle = exec.Command("nsenter", "--mount="+machine, "udevadm", "settle")
+		settle.Env = append(os.Environ(), "PATH="+os.Getenv("PATH")+":/usr/bin")
+	}
+	if out, err := settle.CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v: %s", settle, err, out)
 	}
 }
 

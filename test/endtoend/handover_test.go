@@ -655,7 +655,7 @@ func TestHandoverRing(t *testing.T) {
 	if dms, _ := filepath.Glob("/dev/mapper/ectobase-*"); len(dms) != 0 {
 		t.Fatalf("dm devices stay: %v", dms)
 	}
-	if keys := liveCephKeys(t); len(keys) > 0 {
+	if keys := cephtest.LiveCephKeys(t); len(keys) > 0 {
 		t.Fatalf("a ceph key stays:\n%s", strings.Join(keys, "\n"))
 	}
 }
@@ -703,23 +703,6 @@ func TestHandoverAborted(t *testing.T) {
 	if status.Code(err) == codes.OK {
 		t.Fatal("a Promote of the aborted target succeeded")
 	}
-}
-
-// liveCephKeys returns the lines of /proc/keys of "ceph" keys not
-// invalidated (a ceph key shows no description).
-func liveCephKeys(t *testing.T) []string {
-	t.Helper()
-	b, err := os.ReadFile("/proc/keys")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, l := range strings.Split(string(b), "\n") {
-		if f := strings.Fields(l); len(f) > 7 && f[7] == "ceph" && !strings.ContainsRune(f[1], 'i') {
-			out = append(out, l)
-		}
-	}
-	return out
 }
 
 // TestHandoverDestinationDies: the target dies after its
