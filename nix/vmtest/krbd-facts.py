@@ -1,7 +1,7 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# krbd facts the krbdplugin relies on (spec §11; the krbd plan's Decisions),
+# krbd facts the krbdplugin relies on (spec §11; the krbd plan's Decisions; make test-vm-facts),
 # each logged with a "FACT" prefix. A record, not a test: it fails only when
 # a step it needs fails.
 hosts = [hostA, hostB]

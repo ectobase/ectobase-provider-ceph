@@ -3,6 +3,10 @@
 #
 # What block-ends.py and fence-forced.py share (flake.nix puts it before them): kernel
 # clients on hostA that never stop writing, and the provider's own steps (TestBlockStep).
+#
+# As containers hostA and hostB have one kernel. Each mapping has a client of its own all the
+# same (noshare), with its own user, address and connections, also of one image on both hosts.
+# So a mapping is looked up by its user, never by its image.
 import os
 import re
 import time
@@ -61,9 +65,10 @@ def data(vol):
 def mapped(host, vol, options=""):
     """The device of vol on host, mapped with the user and the address of vol."""
     user, key = vol["user"], adm.succeed(f"ceph auth print-key client.{vol['user']}").strip()
+    vol["key"] = key
     add = f"{MONS} name={user},key=client.{user},noshare,ms_mode=prefer-crc,osd_idle_ttl=3600,_pool_ns={vol['ns']},ip={vol['ip']}{options} rbd {vol['image']} -"
     host.succeed(f"keyctl session m sh -c 'printf %s {key} | base64 -d | keyctl padd ceph client.{user} @s && echo \"{add}\" > /sys/bus/rbd/add_single_major'")
-    dev = "/dev/rbd" + host.succeed(f"grep -l 'name={user},' /sys/bus/rbd/devices/*/config_info").strip().split("/")[5]
+    vol["dev"] = dev = "/dev/rbd" + host.succeed(f"grep -l 'name={user},' /sys/bus/rbd/devices/*/config_info").strip().split("/")[5]
     host.wait_until_succeeds(f"test -b {dev}", timeout=10)
     return dev
 
@@ -146,3 +151,17 @@ def refused(vol, seconds, when):
     assert late(vol, seconds, when) == 0
     t = tries(vol)
     assert t["failed"] > 0 and t["succeeded"] == 0, f"{when}: {t}"
+
+
+def let_go(vols, others=()):
+    """After the last check: the clients of vols on hostA end, and those of others on hostB.
+    A client whose user is gone waits for Ceph for ever, and the kernel of containers outlives the
+    test. So each gets its user back, and is blocked: its kernel hears that its writes are refused."""
+    for vol in vols:
+        adm.succeed(f"ceph osd blocklist add {vol['ip']}:0/0 2>/dev/null")
+        put(adm, "/tmp/user", f"[client.{vol['user']}]\n\tkey = {vol['key']}\n\tcaps mon = \"allow r\"\n\tcaps osd = \"allow r\"\n")
+        adm.succeed("ceph auth import -i /tmp/user 2>/dev/null")
+        hostA.succeed(f"touch {vol['stop']}")
+    for host, vol in [(hostA, v) for v in vols] + [(hostB, v) for v in others]:
+        number = vol["dev"].removeprefix("/dev/rbd")
+        until(lambda: host.execute(f"sh -c 'echo {number} > /sys/bus/rbd/remove_single_major' 2>/dev/null")[0] == 0, f"{vol['user']} lets go of its disk", 180)

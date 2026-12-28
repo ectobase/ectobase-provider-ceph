@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # The Go tests that need krbd and root (make test-vm), run as root on
-# hostA against the VM cluster. make test-vm builds the test binaries into
+# hostA against the cluster of the machine ceph. make test-vm builds the test binaries into
 # $ECTOBASE_VMTEST_BIN and passes the dev shell's PATH as
 # $ECTOBASE_VMTEST_PATH (the registry and qemu-img of the end-to-end tests).
 import os
@@ -12,7 +12,7 @@ bindir = os.environ["ECTOBASE_VMTEST_BIN"]
 path = os.environ.get("ECTOBASE_VMTEST_PATH", "")
 run = os.environ.get("ECTOBASE_VMTEST_RUN", "")
 env = ("ECTOBASE_KRBD_TEST=1 ECTOBASE_CEPH_TEST_CONF=/etc/ceph/ceph.conf "
-       f"ECTOBASE_HANDOVER_TIMES={os.environ.get('ECTOBASE_HANDOVER_TIMES', '')} "
+       f"ECTOBASE_HANDOVER_TIMES={os.environ.get('ECTOBASE_VMTEST_HANDOVER_TIMES', '')} "
        f"ECTOBASE_CEPH_TEST_KEYRING=/etc/ceph/ceph.client.admin.keyring PATH={path}:$PATH")
 failed = []
 for test in sorted(os.listdir(bindir)):

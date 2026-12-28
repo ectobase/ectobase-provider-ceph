@@ -70,3 +70,4 @@ said = hostA.succeed("dmesg | grep libceph | tail -8 || true")
 fact("the client's kernel since", said)
 assert "authorization to osd failed: -13" in said, "the client did not even try: this shows nothing"
 fact("all as it should be")
+let_go([early, vol, blind])

@@ -76,12 +76,8 @@ test-simulator: image ## Run the provider and the volume plugin in core's simula
 	ECTOBASE_SIM_BINARY=$(LOCALBIN)/ectoctl-sim ECTOBASE_CEPH_TEST_IMAGE=$(CEPH_TEST_IMAGE) \
 		$(GO) test -tags $(GOTAGS),simtest -timeout $(TEST_TIMEOUT) -count=1 -v -run '^TestSim(Client|ulator)$$' ./pkg/krbdplugin $(testargs)
 
-# The NixOS VM tests: the test binaries are built here, in the dev shell,
-# and run as root in VMs (nix/vmtest) that share this host's /nix/store.
-# The driver keeps its VLAN's vde socket (vdeN.ctl) and the VMs' state in
-# XDG_RUNTIME_DIR: a private one per run keeps concurrent runs apart, and
-# short, under the socket path's 108 bytes. It goes when the run ends,
-# failed or not.
+# The tests with several machines (nix/vmtest), run by core's vmtest from the dev shell. The test binaries
+# are built here. The machines are VMs, or containers in a VM with VMTEST_MACHINES=containers.
 VMTEST_BIN ?= $(CURDIR)/bin/vmtest
 VMTEST_RUN ?=
 
@@ -92,14 +88,6 @@ VMTEST_RUN ?=
 # test/endtoend runs the dual hold across hosts.
 KRBD_CONFORMANCE_SKIP := TestConformance/(a_superseded_holder|dual-hold|Promote_is_a_no-op|Promote_below_the_active_epoch|a_promoted_holder_is_re-acquired|Unstage_always_succeeds)
 
-# vmtest-driver runs flake check $(1)'s test driver, with the binaries of
-# $(VMTEST_BIN).
-define vmtest-driver
-	rt=$$(mktemp -d /tmp/vmt.XXXXXX) && trap 'rm -rf "$$rt"' EXIT && trap 'exit 130' INT TERM && \
-	cd $(VMTEST_BIN) && XDG_RUNTIME_DIR="$$rt" ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' \
-		"$$(nix build --no-link --print-out-paths .#checks.$$(nix eval --raw --impure --expr builtins.currentSystem).$(1).driver)/bin/nixos-test-driver"
-endef
-
 .PHONY: test-vm
 test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
@@ -108,7 +96,7 @@ test-vm: ## Run the tests that need root and krbd in NixOS VMs (needs /dev/kvm, 
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/krbdplugin.test ./pkg/krbdplugin
 	echo '$(KRBD_CONFORMANCE_SKIP)' > $(VMTEST_BIN)/krbdplugin.test.skip
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
-	$(call vmtest-driver,vm-krbd)
+	ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" ECTOBASE_VMTEST_RUN='$(VMTEST_RUN)' ECTOBASE_VMTEST_HANDOVER_TIMES='$(ECTOBASE_HANDOVER_TIMES)' vmtest vm-krbd
 
 .PHONY: test-vm-6.12
 test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --attachment-key-type=aes, in NixOS VMs (needs /dev/kvm, no root)
@@ -117,13 +105,13 @@ test-vm-6.12: ## Map on Linux 6.12, whose krbd cannot use aes256k keys, with --a
 	echo 'TestKrbdOldKernelRefusesAES256K|TestKrbdFenceOfAClientThatNobodySees' > $(VMTEST_BIN)/krbdplugin.test.run
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/endtoend.test ./test/endtoend
 	echo 'TestImportPublishStageRead|TestHandoverRing' > $(VMTEST_BIN)/endtoend.test.run
-	$(call vmtest-driver,vm-krbd-6-12)
+	ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" vmtest vm-krbd-6-12
 
 .PHONY: test-vm-block-ends
 test-vm-block-ends: ## Show in NixOS VMs that a cut off client writes nothing, also after its block has ended by itself (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/rbdruntime.test ./pkg/rbdruntime
-	$(call vmtest-driver,vm-block-ends)
+	ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" vmtest vm-block-ends
 
 # Binaries of its own, so that it can run beside the one above.
 .PHONY: test-vm-fence-forced
@@ -131,7 +119,11 @@ test-vm-fence-forced: VMTEST_BIN := $(CURDIR)/bin/vmtest-fence-forced
 test-vm-fence-forced: ## Show in NixOS VMs what a Fence that is ended by force lets through, and one that ends by itself does not (needs /dev/kvm, no root)
 	rm -rf $(VMTEST_BIN) && mkdir -p $(VMTEST_BIN)
 	$(GO) test -c -tags $(GOTAGS) -o $(VMTEST_BIN)/rbdruntime.test ./pkg/rbdruntime
-	$(call vmtest-driver,vm-fence-forced)
+	ECTOBASE_VMTEST_BIN=$(VMTEST_BIN) ECTOBASE_VMTEST_PATH="$$PATH" vmtest vm-fence-forced
+
+.PHONY: test-vm-facts
+test-vm-facts: ## Print in NixOS VMs what the volumeplugin relies on in the kernel and udev (needs /dev/kvm, no root)
+	vmtest vm-krbd-facts
 
 # The package whose vendor directory nix/vendor-hash pins.
 VENDOR_PACKAGE := ectobase-ceph-volumeplugin
