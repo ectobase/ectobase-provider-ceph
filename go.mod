@@ -4,8 +4,8 @@ go 1.27.4
 
 require (
 	github.com/ceph/go-ceph v0.42.1
-	github.com/ectobase/ectobase v0.0.0-20261227191345-5296fcdd3893
-	github.com/ectobase/ectobase/eri v0.0.0-20261227191345-5296fcdd3893
+	github.com/ectobase/ectobase v0.0.0-20261228024134-7df20da0d853
+	github.com/ectobase/ectobase/eri v0.0.0-20261228024134-7df20da0d853
 	github.com/go-logr/logr v1.4.4
 	github.com/ironcore-dev/ironcore v0.9.0
 	github.com/prometheus/client_golang v1.24.0
@@ -60,6 +60,7 @@ require (
 	github.com/google/cel-go v0.30.0 // indirect
 	github.com/google/gnostic-models v0.7.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
+	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus v1.1.0 // indirect
 	github.com/grpc-ecosystem/go-grpc-middleware/v2 v2.3.3 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0 // indirect
