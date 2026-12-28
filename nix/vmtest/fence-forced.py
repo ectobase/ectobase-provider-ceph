@@ -30,7 +30,8 @@ def listed(vol):
 
 def next_holder(vol):
     """The next epoch's holder has mapped vol on hostB, with the lock, as the node plugin does."""
-    vol["next"] = mapped(hostB, step("next", VOL=vol["ns"], HOST=THERE), ",exclusive")
+    vol["holder"] = step("next", VOL=vol["ns"], HOST=THERE)
+    vol["next"] = mapped(hostB, vol["holder"], ",exclusive")
 
 
 def next_writes(vol):
@@ -90,7 +91,9 @@ step("fence", VOL=kept["ns"])
 assert not listed(kept), "a late Fence set the block again"
 until(lambda: min(secrets()) >= worthless, "the tickets of the forced ones are worthless", 5 * TTL)
 
-# With its network back, none of them writes any more.
+# With its network back, none of them writes any more. The next holders have just written to every
+# object, so their clients are connected: what a kernel that both hosts share says from here on
+# about a refused ticket is about hostA's.
 for vol in (after, before):
     next_writes(vol)
 hostA.succeed("dmesg -C")
@@ -103,3 +106,4 @@ said = hostA.succeed("dmesg | grep libceph | tail -8 || true")
 fact("the clients' kernel since", said)
 assert "authorization to osd failed: -13" in said, "the clients did not even try: this shows nothing"
 fact("all as it should be")
+let_go([kept, after, before], [after["holder"], before["holder"]])

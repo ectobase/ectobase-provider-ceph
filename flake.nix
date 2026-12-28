@@ -30,7 +30,7 @@
           runtimeInputs = with pkgs; [ ceph coreutils gnugrep ];
           text = builtins.readFile ./hack/ceph-test/ceph-test-bootstrap.sh;
         };
-        vmtest = import ./nix/vmtest { inherit pkgs; };
+        vmtest = import ./nix/vmtest { inherit pkgs; inherit (ectobase.lib) vmtest; };
         k8sSchemas = pkgs.callPackage ./nix/k8s-schemas.nix { };
         # What core's simulator runs of Kubernetes (make test-simulator).
         simKubernetes = pkgs.runCommand "ectoctl-sim-kubernetes" { } ''
@@ -39,7 +39,8 @@
         '';
       in
       {
-        # The NixOS VM tests (nix/vmtest); make test-vm runs the driver.
+        # The tests with several machines (nix/vmtest). The targets test-vm* of the Makefile build what
+        # they need and run them with vmtest.
         checks.vm-krbd = vmtest.mkTest {
           name = "krbd";
           testScript = builtins.readFile ./nix/vmtest/gotests.py;
@@ -48,12 +49,14 @@
         # keys (make test-vm-6.12).
         checks.vm-krbd-6-12 = vmtest.mkTest {
           name = "krbd-6-12";
-          kernelPackages = pkgs.linuxPackages_6_12;
+          hostModule.boot.kernelPackages = pkgs.linuxPackages_6_12;
+          needsVMs = "its host has a kernel of its own, Linux 6.12";
           testScript = builtins.readFile ./nix/vmtest/krbd-6-12.py;
         };
         checks.vm-krbd-facts = vmtest.mkTest {
           name = "krbd-facts";
           hosts = [ "hostA" "hostB" ];
+          needsVMs = "it shows what udev does with the device of a disk, and a container has no udev";
           testScript = builtins.readFile ./nix/vmtest/krbd-facts.py;
         };
         # Tickets that live a minute instead of an hour (make test-vm-block-ends).
@@ -146,6 +149,7 @@
             kubeconform
             # ectoctl of the core above, built when it is first called.
             (writeShellScriptBin "ectoctl" ''exec nix run "path:${ectobase}#ectoctl" -- "$@"'')
+            (ectobase.lib.vmtest.program { inherit pkgs; }) # make test-vm
           ];
           # go-ceph links librados and librbd through cgo.
           buildInputs = [ ceph.dev ceph.lib ];

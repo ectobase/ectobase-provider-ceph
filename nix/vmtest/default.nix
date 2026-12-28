@@ -1,26 +1,14 @@
 # Copyright ectobase contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# The NixOS VM test harness: a single-node Ceph cluster ("ceph", the test
-# container's bootstrap script as a service) and host nodes on one VLAN,
-# for the tests that need root and krbd. The developer's host needs
-# /dev/kvm only: the VMs run as the user's processes.
+# The machines of the tests that need root and krbd: a single-node Ceph cluster ("ceph", with the
+# bootstrap script of the test container) and hosts ("hostA", "hostB") on one network. What a test is,
+# and how it runs, is core's (lib.vmtest, https://ectobase.dev/contribute/vm-tests/).
 #
-# mkTest { name; hosts ? [ "hostA" ]; kernelPackages ? null; osds ? 1;
-# extraConf ? ""; testScript; }
-# returns pkgs.testers.runNixOSTest's result; kernelPackages, when set,
-# is the hosts' kernel (pkgs.linuxPackages_6_12, say), else NixOS's
-# default; extraConf is more of the Ceph daemons' [global]. `make test-vm`
-# runs its `.driver` outside the Nix sandbox: the VMs then see the host's
-# whole /nix/store, so the Go test binaries the dev shell builds (and the
-# dev shell's tools, by PATH) run in them; copy_from_host hands the binaries
-# over.
-#
-# The script's prelude (prelude.py) defines ceph_ready() and helpers.
-# ectobase-provider-cloud-hypervisor keeps a copy of this harness, with its
-# own host additions (nix/vmtest there): a flake cannot take a sibling
-# checkout as an input.
-{ pkgs }:
+# mkTest { name; hosts ? [ "hostA" ]; hostModule ? {}; osds ? 1; extraConf ? ""; needsVMs ? null; testScript; }
+# is a test with these hosts. hostModule is more of their configuration, extraConf more of the Ceph
+# daemons' [global]. The script's prelude (prelude.py) defines ceph_ready() and helpers.
+{ pkgs, vmtest }:
 let
   lib = pkgs.lib;
   cephBootstrap = pkgs.writeShellApplication {
@@ -28,14 +16,11 @@ let
     runtimeInputs = with pkgs; [ ceph coreutils gnugrep ];
     text = builtins.readFile ../../hack/ceph-test/ceph-test-bootstrap.sh;
   };
-  common = {
-    networking.firewall.enable = false;
-    virtualisation.cores = 2;
-    documentation.enable = false;
-  };
-  cephNode = { osds, extraConf }: { config, ... }: common // {
+  cephNode = { osds, extraConf }: { config, ... }: {
     virtualisation.memorySize = 2048 + 1024 * osds;
     virtualisation.diskSize = 8192;
+    # For ss -K.
+    boot.kernelModules = [ "tcp_diag" ];
     environment.systemPackages = [ pkgs.ceph ];
     systemd.services.ceph-test = {
       wantedBy = [ "multi-user.target" ];
@@ -52,20 +37,20 @@ let
       serviceConfig.ExecStart = "${cephBootstrap}/bin/ceph-test-bootstrap";
     };
   };
-  hostNode = kernelPackages: { ... }: common // {
-    boot.kernelPackages = lib.mkIf (kernelPackages != null) kernelPackages;
+  hostNode = {
     virtualisation.memorySize = 2048;
     virtualisation.diskSize = 2048;
-    # rbd, and device-mapper for a migration target's staging.
-    boot.kernelModules = [ "rbd" "dm_mod" ];
+    # rbd; device-mapper for the volumeplugin's devices; the others to break and to drop connections.
+    boot.kernelModules = [ "rbd" "dm_mod" "tcp_diag" "nf_tables" ];
     environment.systemPackages = with pkgs; [ ceph keyutils util-linux jq strace lvm2 nftables ];
   };
 in
 {
-  mkTest = { name, hosts ? [ "hostA" ], kernelPackages ? null, osds ? 1, extraConf ? "", testScript }:
-    pkgs.testers.runNixOSTest {
-      inherit name;
-      nodes = { ceph = cephNode { inherit osds extraConf; }; } // lib.genAttrs hosts (_: hostNode kernelPackages);
+  mkTest = { name, hosts ? [ "hostA" ], hostModule ? { }, osds ? 1, extraConf ? "", needsVMs ? null, testScript }:
+    vmtest.mkTest {
+      inherit pkgs name needsVMs;
+      machines = { ceph = cephNode { inherit osds extraConf; }; }
+        // lib.genAttrs hosts (_: { imports = [ hostNode hostModule ]; });
       testScript = builtins.readFile ./prelude.py + "\n" + testScript;
     };
 }
