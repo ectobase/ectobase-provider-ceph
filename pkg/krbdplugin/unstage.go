@@ -40,7 +40,8 @@ import (
 //     way: that is what makes the statement settled;
 //  6. on record: how it went. From here on the outcome is final;
 //  7. the device is removed, and the mapping unmapped: Ceph's exclusive lock is
-//     given back, and the kernel client is gone;
+//     given back, and the kernel client is gone. Somebody may have opened the device
+//     since 1: an error table answers whoever reads it;
 //  8. the statement is signed, with the certificate as it is now.
 //
 // What stands in the way decides the outcome:
@@ -63,6 +64,12 @@ import (
 // failed flush, one whose end nobody knows, or a lost state, it is not given, and no
 // later cut or restart of the plugin changes that: the backend then waits for an
 // operator. If the host restarts before anybody asked, it is a crash like any other.
+//
+// Others on the host read the device too: a helper that udev starts, a monitoring
+// tool. A read of a suspended device waits, and its reader has the device open. So
+// nothing waits for the close of a suspended device: it runs again first (run), or
+// gets the error table. That one only after 6, when nothing of the guest is left to
+// write (removeDM).
 //
 // A device no guest could write, a read-only one or a target's before its
 // Promote, has only 1, 7 and 8, and is FLUSHED in any case.
@@ -167,6 +174,12 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 			change()
 		})
 	}
+	if !rec.Ended || !rec.Drained {
+		// A call before this one got no further than a suspend.
+		if err := n.run(d, rec); err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case rec.Writable && !rec.Drained && !writer:
 		// Unmapped by hand, by force maybe.
@@ -202,10 +215,32 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	return rec, nil
 }
 
+// run lets the dm device d of the record rec run again if it is suspended, on the
+// table it has. Whoever has it open may write from then on, so the record says first
+// that the device is not drained.
+func (n *Plugin) run(d *dmState, rec *record) error {
+	info, err := n.verifyDM(d)
+	if err != nil || !info.Suspended {
+		return err
+	}
+	if rec.Drained {
+		if err := n.update(func() { rec.Flush, rec.Drained = "", false }); err != nil {
+			return err
+		}
+	}
+	if info.Active && info.Inactive {
+		// The next table of a Promote that died. Nobody checked it since.
+		if err := n.dm.Clear(d.Name); err != nil {
+			return err
+		}
+	}
+	return n.dm.Resume(d.Name)
+}
+
 // drain flushes the dm device d of a staging that a guest may have written, and
-// waits until every request of it is answered (steps 1 to 6 above). save saves
-// the record with a change. ending: the attachment ends; else its device is only
-// made anew.
+// waits until every request of it is answered (steps 1 to 6 above). d runs. save
+// saves the record with a change. ending: the attachment ends; else its device is
+// only made anew.
 func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending bool, save func(change func()) error) error {
 	flush := func() error {
 		return n.await(flushKey(att), n.opts.drainTimeout, func() error { return n.k.Flush(n.dm.Path(d.Name)) })
@@ -233,16 +268,6 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 		err := n.probe(att, ms, func() error { return save(func() {}) })
 		if refused = errors.Is(err, errRefused); err != nil && !refused {
 			return errors.Join(err, save(func() {}))
-		}
-	}
-	// A call before this one got no further than the suspend.
-	info, err := n.verifyDM(d)
-	if err != nil {
-		return err
-	}
-	if info.Suspended {
-		if err := n.dm.Resume(d.Name); err != nil {
-			return err
 		}
 	}
 	if err := save(func() { rec.Flush, rec.Unsure, rec.CutOff = flushStarted, rec.Unsure || refused, rec.CutOff || refused }); err != nil {
@@ -327,22 +352,7 @@ func (n *Plugin) removeDevices(att string, d *dmState) error {
 		return err
 	}
 	if info.Exists {
-		if err := n.waitClosed(d.Name); err != nil {
-			return err
-		}
-		if err := n.dm.Remove(d.Name); errors.Is(err, errBusy) {
-			// Somebody looked at it, and may now wait for the suspended device: an
-			// error table answers.
-			if err = n.errorTable(d, info); err == nil {
-				err = n.waitClosed(d.Name)
-			}
-			if err == nil {
-				err = n.dm.Remove(d.Name)
-			}
-			if err != nil {
-				return err
-			}
-		} else if err != nil {
+		if err := n.removeDM(att, d); err != nil {
 			return err
 		}
 		if err := n.dm.RemoveNode(d.Name, info.Dev); err != nil {
@@ -359,6 +369,40 @@ func (n *Plugin) removeDevices(att string, d *dmState) error {
 		return err
 	}
 	return n.k.DropKey(n.heldKey(att))
+}
+
+// removeDM removes the dm device d of attachment att: errBusy while somebody has it
+// open. If the attachment ended, and its device is drained, whoever reads the
+// suspended device gets errors, and can close it.
+//
+// Any other device keeps its table. One of a staging may be the hypervisor's again.
+// And if it runs, a request may be under way: it is answered as it is, and another
+// table would wait for it with no end.
+func (n *Plugin) removeDM(att string, d *dmState) error {
+	n.mu.Lock()
+	rec := n.records[att]
+	over := rec != nil && rec.Ended && rec.Drained
+	n.mu.Unlock()
+	for deadline := time.Now().Add(n.opts.busyGrace); ; time.Sleep(10 * time.Millisecond) {
+		if err := n.dm.Remove(d.Name); !errors.Is(err, errBusy) {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errBusy
+		}
+		if !over {
+			continue
+		}
+		info, err := n.verifyDM(d)
+		if err != nil {
+			return err
+		}
+		if info.Suspended {
+			if err := n.errorTable(d, info); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // unmapAll removes the mappings of attachment att's users.
@@ -379,7 +423,8 @@ func (n *Plugin) unmapAll(att string) error {
 	return nil
 }
 
-// errorTable gives the dm device d, suspended or not, an error table.
+// errorTable gives the dm device d an error table: every request of it that waits, and
+// each later one, fails. If d is not suspended, that waits for the requests under way.
 func (n *Plugin) errorTable(d *dmState, info dmInfo) error {
 	length := d.Sectors
 	if live, ok, err := n.dm.Table(d.Name, false); err != nil {

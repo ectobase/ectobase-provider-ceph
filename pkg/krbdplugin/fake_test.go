@@ -385,6 +385,8 @@ type fakeDM struct {
 	next uint32
 	// calls records the calls, "<verb> <name>", in order.
 	calls []string
+	// failRemove is what a Remove fails with.
+	failRemove error
 }
 
 type fakeDMDev struct {
@@ -393,6 +395,9 @@ type fakeDMDev struct {
 	live, inactive *dmTarget
 	suspended      bool
 	open           bool
+	// readers are processes that read the device while it is suspended. Each has it
+	// open until its read is answered.
+	readers int
 	// undrained: a request of the device stays without an answer.
 	undrained bool
 	// hang, if set, is what a suspend waits for.
@@ -425,9 +430,9 @@ func (m *fakeDM) Info(name string) (dmInfo, error) {
 	if d == nil {
 		return dmInfo{}, nil
 	}
-	open := 0
+	open := d.readers
 	if d.open {
-		open = 1
+		open++
 	}
 	return dmInfo{Exists: true, Name: name, UUID: d.uuid, Dev: d.dev, Suspended: d.suspended, Active: d.live != nil, Inactive: d.inactive != nil, OpenCount: open}, nil
 }
@@ -511,7 +516,7 @@ func (m *fakeDM) Resume(name string) error {
 	if d.live == nil {
 		return syscall.EINVAL
 	}
-	d.suspended = false
+	d.suspended, d.readers = false, 0
 	return nil
 }
 
@@ -540,7 +545,10 @@ func (m *fakeDM) Remove(name string) error {
 		return nil
 	}
 	m.record("remove", name)
-	if d.open {
+	if m.failRemove != nil {
+		return m.failRemove
+	}
+	if d.open || d.readers > 0 {
 		return errBusy
 	}
 	delete(m.devs, name)
@@ -570,6 +578,23 @@ func (m *fakeDM) setOpen(name string, open bool) {
 	if d := m.devs[name]; d != nil {
 		d.open = open
 	}
+}
+
+// read has a process read dm device name. Unless that is suspended, the read is
+// answered before read returns.
+func (m *fakeDM) read(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d := m.devs[name]; d != nil && d.suspended {
+		d.readers++
+	}
+}
+
+// did reports whether the call verb was made for dm device name.
+func (m *fakeDM) did(verb, name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Contains(m.calls, verb+" "+name)
 }
 
 // setUndrained leaves a request of dm device name without an answer.
