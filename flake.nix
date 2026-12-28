@@ -6,7 +6,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    # Core, for the theme and the build of the documentation. make bump-core moves it with go.mod.
+    # Core, for the documentation and for what the tests share (lib). make bump-core moves it with go.mod.
     ectobase = {
       url = "github:ectobase/ectobase/7df20da0d8530f09db2d84f84b631f04c8c71946";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -154,6 +154,8 @@
           CGO_LDFLAGS = "-L${ceph.lib}/lib -Wl,-rpath,${ceph.lib}/lib";
           # hack/test-chart.sh validates against these.
           ECTOBASE_K8S_SCHEMAS = k8sSchemas;
+          # The volumeprovider's tests run central.
+          KUBEBUILDER_ASSETS = ectobase.lib.envtest { inherit pkgs; };
           ECTOBASE_SIM_KUBERNETES_BINARIES = simKubernetes;
         };
       });
