@@ -97,9 +97,13 @@ jobs:
         run: hack/ci.sh run "$GROUP"
       - name: Say what passed only when run again
         if: always()
-        run: if [ -e "$RUNNER_TEMP/logs/flaky.md" ]; then cat "$RUNNER_TEMP/logs/flaky.md" >>"$GITHUB_STEP_SUMMARY"; fi
+        run: |
+          if [ -e "$RUNNER_TEMP/logs/flaky.md" ]; then
+            cat "$RUNNER_TEMP/logs/flaky.md" >>"$GITHUB_STEP_SUMMARY"
+            echo KEEP_LOGS=true >>"$GITHUB_ENV"
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
+        if: failure() || env.KEEP_LOGS == 'true'
         with:
           name: logs-${{ matrix.name }}
           path: ${{ runner.temp }}/logs
