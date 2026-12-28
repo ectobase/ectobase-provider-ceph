@@ -32,7 +32,14 @@ run_unit() {
 
 run_simulator() { make test-simulator; }
 
-run_vm() { make test-vm; }
+run_vm() {
+  sudo bash hack/diag.sh &
+  local rc=0
+  make test-vm || rc=$?
+  sudo pkill -f hack/diag.sh
+  sudo journalctl -u multipathd -u udisks2 --no-pager | tail -80
+  return $rc
+}
 
 # test-vm-facts prints what the kernel does. It checks little, but it has to keep running.
 run_vm_kernel() {
