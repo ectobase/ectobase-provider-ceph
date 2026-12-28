@@ -90,15 +90,16 @@ What the rule covers depends on the host:
 | Host | A guest's RAID | A guest's volume group |
 |---|---|---|
 | with systemd's udev, as most distributions | should not be started, as `mdadm` does not learn from udev what is on a disk. Not tested | not started. We test this with LVM on NixOS |
-| Talos | should not be started: Talos leaves this to udev | **may be started**: Talos does this itself, without udev |
+| Talos | should not be started, as Talos leaves this to udev. Not tested | **started**: Talos does this itself, without udev |
 | without udev | the rule does nothing. It depends on what else runs on the host | the same |
 
-!!! warning "Talos is not tested"
+!!! warning "Not on Talos 1.15 yet"
 
-    What is said here of Talos is from the source of version 1.15.0. There Talos starts each volume group that it finds, and its
-    `lvm.conf` cannot be changed. It also makes a device for each partition on a device-mapper disk, and the plugin's devices are such
-    disks. Either can keep the host from letting go of a disk. So try it before you rely on it: make a VM with a partitioned
-    disk, delete it, and see that its disk comes free.
+    There the host does not let go of a disk with a partition table, so of nearly every VM's disk. Talos makes a device for each
+    partition on top of the plugin's device, and brings them back after they are removed. We tried this with 1.15.0. By its source,
+    1.14 does not do it, but we have not tried that.
+
+    Talos also starts each volume group that it finds, within a moment. Its `lvm.conf` cannot be changed.
 
 **If you use LVM on the host yourself**, exclude the disks in `/etc/lvm/lvm.conf` too. The rule does not stop commands like
 `vgchange -ay`, which look at every disk:
