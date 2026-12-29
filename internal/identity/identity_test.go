@@ -19,8 +19,10 @@ import (
 
 func TestServer(t *testing.T) {
 	s := &identity.Server{
-		Services:     []string{"svc.A"},
-		Capabilities: map[string]string{identity.CapabilityVolumeDrivers: "ceph-rbd"},
+		Services: []string{"svc.A"},
+		Capabilities: func() map[string]string {
+			return map[string]string{identity.CapabilityVolumeDrivers: "ceph-rbd"}
+		},
 	}
 	info, err := s.GetInfo(t.Context(), &identityv1alpha1.GetInfoRequest{})
 	if err != nil {
@@ -33,7 +35,7 @@ func TestServer(t *testing.T) {
 		t.Fatalf("GetInfo services/capabilities = %v / %v", info.GetServices(), info.GetCapabilities())
 	}
 	info.Capabilities["x"] = "y"
-	if _, ok := s.Capabilities["x"]; ok {
+	if _, ok := s.Capabilities()["x"]; ok {
 		t.Fatal("GetInfo shares its capability map with the caller")
 	}
 

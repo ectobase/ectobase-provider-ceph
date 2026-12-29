@@ -31,9 +31,9 @@ func (r *Runtime) connection(id string) *rbdconn.Connection {
 // the volume until AuthorizeHost (binding.go). Repeated, it checks the
 // volume, its image and the fence integrity again.
 func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.PublishRequest) (*volumeruntimev1alpha1.PublishResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	att, id := req.GetAttachmentId(), req.GetVolumeId()
@@ -120,9 +120,9 @@ func (r *Runtime) Publish(ctx context.Context, req *volumeruntimev1alpha1.Publis
 // to its end is released or fenced. One that was only prepared ends at once, and a
 // target of it that a Promote began to give write access is cut off.
 func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.UnpublishRequest) (*volumeruntimev1alpha1.UnpublishResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	att, id := req.GetAttachmentId(), req.GetVolumeId()
@@ -142,7 +142,7 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 		withLock = r.store.withLock
 	}
 	resp := &volumeruntimev1alpha1.UnpublishResponse{}
-	err := withLock(ctx, id, func(l *locked) error {
+	err = withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		switch {
 		case rec != nil:
@@ -258,9 +258,9 @@ func (r *Runtime) Unpublish(ctx context.Context, req *volumeruntimev1alpha1.Unpu
 // its host makes the device writable only after a Promote that was OK, and that
 // is on record before the answer.
 func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.PromoteRequest) (*volumeruntimev1alpha1.PromoteResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	att, id := req.GetAttachmentId(), req.GetVolumeId()
@@ -272,7 +272,7 @@ func (r *Runtime) Promote(ctx context.Context, req *volumeruntimev1alpha1.Promot
 	}
 	unfinished := false
 	resp := &volumeruntimev1alpha1.PromoteResponse{}
-	err := r.store.withLock(ctx, id, func(l *locked) error {
+	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
 			return errNoVolume

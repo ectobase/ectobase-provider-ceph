@@ -65,9 +65,9 @@ type assessor struct {
 // The backend is asked anew by every call: a host is never reported Ready
 // from what was true before.
 func (r *Runtime) AssessHosts(ctx context.Context, req *volumeruntimev1alpha1.AssessHostsRequest) (*volumeruntimev1alpha1.AssessHostsResponse, error) {
-	_, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	_, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	a := r.assess()
@@ -144,9 +144,9 @@ func (r *Runtime) assess() *assessment {
 		return s.inflight
 	}
 	a := &assessment{done: make(chan struct{})}
-	_, end, ok := r.calls.enter(context.Background())
-	if !ok {
-		a.err, a.integrity = errClosed, s.last
+	_, end, err := r.calls.enter(context.Background())
+	if err != nil {
+		a.err, a.integrity = err, s.last
 		close(a.done)
 		return a
 	}

@@ -344,6 +344,23 @@ func (c *Cluster) StopMon(name string) error {
 	return nil
 }
 
+// Pause stops every daemon of the cluster where it is, until Resume: connections are
+// taken, and nothing answers.
+func (c *Cluster) Pause() error { return c.docker("pause") }
+
+// Resume ends a Pause.
+func (c *Cluster) Resume() error { return c.docker("unpause") }
+
+func (c *Cluster) docker(command string) error {
+	if c.container == "" {
+		return fmt.Errorf("cephtest: the cluster of %s is not ours to %s", ConfEnv, command)
+	}
+	if out, err := exec.Command("docker", command, c.container).CombinedOutput(); err != nil {
+		return fmt.Errorf("cephtest: docker %s: %w: %s", command, err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
 // containerKind names the test clusters' containers:
 // ectobase-cephtest-<pid>-<port>.
 const containerKind = "ectobase-cephtest"

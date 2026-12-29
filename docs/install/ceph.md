@@ -113,7 +113,7 @@ The providers of one Ceph cluster share one record of everything that they block
 pool, and the first provider that starts claims that for the cluster. So:
 
 1. Choose the pool of the record, for example `ectobase`.
-2. Give every VolumePool the flag `fence-record-pool: ectobase`. A provider with another one refuses to start, and names
+2. Give every VolumePool the flag `fence-record-pool: ectobase`. A provider with another one never gets ready, and its log names
    the right one.
 3. Let every other provider's user reach the record too:
 

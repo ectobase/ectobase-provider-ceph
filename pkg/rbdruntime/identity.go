@@ -20,29 +20,33 @@ import (
 // identity is the Runtime's Identity (spec §3): the ceph-rbd driver, the
 // oci-disk source, delegation, the writer handoff when advertised, and a Probe that
 // does an OSD operation: a blocklisted connection is not ready (and is
-// replaced).
+// replaced), nor is a Runtime that is not connected yet.
 func (r *Runtime) identity() *identity.Server {
-	caps := map[string]string{
-		identity.CapabilityVolumeDrivers: rbdconn.Driver,
-		identity.CapabilityVolumeSources: identity.SourceOCIDisk,
-		capability.Delegation:            "true",
-	}
-	if r.writerHandoff {
-		// Experimental (Config.ExperimentalWriterHandoff).
-		caps[capability.VolumeWriterHandoff] = "true"
-	}
 	return &identity.Server{
-		Services:     []string{volumeruntimev1alpha1.VolumeRuntime_ServiceDesc.ServiceName},
-		Capabilities: caps,
+		Services: []string{volumeruntimev1alpha1.VolumeRuntime_ServiceDesc.ServiceName},
+		Capabilities: func() map[string]string {
+			caps := map[string]string{
+				identity.CapabilityVolumeDrivers: rbdconn.Driver,
+				identity.CapabilityVolumeSources: identity.SourceOCIDisk,
+				capability.Delegation:            "true",
+			}
+			// Experimental (Config.ExperimentalWriterHandoff). The cluster's versions decide
+			// it, which nobody knows before the first connection. Core asks only an endpoint
+			// that is ready.
+			if r.calls.open() && r.writerHandoff {
+				caps[capability.VolumeWriterHandoff] = "true"
+			}
+			return caps
+		},
 		Ready: func(ctx context.Context) error {
-			_, end, ok := r.calls.enter(ctx)
-			if !ok {
-				return errClosed
+			_, end, err := r.calls.enter(ctx)
+			if err != nil {
+				return err
 			}
 			defer end()
 			// An OSD operation, not a monitor command: a blocklisted
 			// connection still talks to the monitors.
-			err := r.cluster.probe()
+			err = r.cluster.probe()
 			r.recoverFrom(err)
 			return err
 		},

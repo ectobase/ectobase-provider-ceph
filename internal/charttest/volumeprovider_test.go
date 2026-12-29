@@ -200,3 +200,24 @@ func TestTheChartRegistersThePools(t *testing.T) {
 		t.Errorf("a release in the providers' namespace: %s", out)
 	}
 }
+
+// The provider reads its ceph.conf and keyring again for every try to connect. A Secret
+// that was corrected has to reach it without a restart, as it is alive all the while.
+func TestACorrectedCephSecretReachesTheProvider(t *testing.T) {
+	volumes, paths := pod(t, charttest.Find(t, pool(t), "Deployment", serviceAccount), "volumeprovider")
+	if paths["ceph"] != "/etc/ceph" {
+		t.Fatalf("the mounts that follow their volume: %v; want ceph at /etc/ceph", paths)
+	}
+	sources, _, _ := unstructured.NestedSlice(volumes["ceph"], "projected", "sources")
+	files := map[string]string{}
+	for _, s := range sources {
+		name, _, _ := unstructured.NestedString(s.(map[string]any), "secret", "name")
+		items, _, _ := unstructured.NestedSlice(s.(map[string]any), "secret", "items")
+		for _, i := range items {
+			files[i.(map[string]any)["path"].(string)] = name + "/" + i.(map[string]any)["key"].(string)
+		}
+	}
+	if len(files) != 2 || files["ceph.conf"] != "c/ceph.conf" || files["keyring"] != "k/keyring" {
+		t.Errorf("/etc/ceph has %v", files)
+	}
+}

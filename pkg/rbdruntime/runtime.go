@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -23,7 +24,9 @@ import (
 type Runtime struct {
 	volumeruntimev1alpha1.UnimplementedVolumeRuntimeServer
 
-	cfg       Config
+	cfg Config
+	// What needs Ceph is there once a call gets in (calls.enter), and not before:
+	// cluster, store, reaper, auditor, ender and writerHandoff.
 	cluster   *cluster
 	store     *store
 	imports   *imports
@@ -64,8 +67,59 @@ type Runtime struct {
 	cephCheck     cephCheck
 }
 
-// New connects to Ceph and returns a Runtime. Close it.
+// connectRetry is how long Open waits after a failed try to connect.
+const connectRetry = 5 * time.Second
+
+// Open returns a Runtime at once, and connects to Ceph in the background, again and again
+// until it is connected. Until then every call is Unavailable (errAway), and the Runtime is
+// alive but not ready. Close it. An error is about the Config or the state directory.
+//
+// A try reads the ceph.conf and the keyring anew. So whatever keeps it from Ceph, also a
+// wrong key or the home of another fence record, ends without a restart.
+func Open(cfg Config) (*Runtime, error) {
+	r, err := prepare(cfg)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		for {
+			err := r.connect()
+			if err == nil {
+				r.log.Info("connected to Ceph")
+				return
+			}
+			select {
+			case <-r.calls.closing:
+				return
+			default:
+			}
+			r.log.Error("connecting to Ceph; no call is served before that", "error", err, "conf", r.cfg.ConfPath, "pool", r.cfg.Pool, "retryAfter", connectRetry)
+			select {
+			case <-r.calls.closing:
+				return
+			case <-time.After(connectRetry):
+			}
+		}
+	}()
+	return r, nil
+}
+
+// New is Open, but it returns once the Runtime is connected, or with the error of the
+// first try.
 func New(cfg Config) (*Runtime, error) {
+	r, err := prepare(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.connect(); err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+// prepare returns a Runtime that is not connected.
+func prepare(cfg Config) (*Runtime, error) {
 	if err := cfg.complete(); err != nil {
 		return nil, err
 	}
@@ -83,29 +137,37 @@ func New(cfg Config) (*Runtime, error) {
 			return nil, fmt.Errorf("removing a leftover import scratch file: %w", err)
 		}
 	}
-	c, err := dialCluster(cfg)
-	if err != nil {
-		return nil, err
-	}
-	// The cluster's fence record: a provider configured with another
-	// home than the one claimed refuses to start (home.go).
-	if err := c.claimHome(cfg.FenceRecordPool); err != nil {
-		c.close()
-		return nil, err
-	}
-	r := &Runtime{
+	return &Runtime{
 		cfg:     cfg,
-		cluster: c,
-		store:   &store{c: c, timeout: cfg.LockTimeout},
 		imports: newImports(cfg.MaxConcurrentImports),
 		log:     cfg.Log,
 		calls:   calls{closing: make(chan struct{})},
 
 		sessionCache: sessionCache{maxAge: sessionsMaxAge},
+	}, nil
+}
+
+// connect is one try to connect r to Ceph. If it succeeds, r serves calls from then on.
+// Only one runs at a time.
+func (r *Runtime) connect() (err error) {
+	cfg := r.cfg
+	c, err := dialCluster(cfg)
+	if err != nil {
+		return err
 	}
+	defer func() {
+		if err != nil {
+			c.close()
+		}
+	}()
+	// The cluster's fence record: a provider configured with another
+	// home than the one claimed serves nothing (home.go).
+	if err := c.claimHome(cfg.FenceRecordPool); err != nil {
+		return err
+	}
+	r.cluster, r.store = c, &store{c: c, timeout: cfg.LockTimeout}
 	if err := r.startClientRange(); err != nil {
-		c.close()
-		return nil, err
+		return err
 	}
 	// Logs the blocklist expiry of the imports' users at startup; a
 	// failure is retried at the first revocation.
@@ -116,8 +178,7 @@ func New(cfg Config) (*Runtime, error) {
 		ok, versions, err := c.writerHandoffQualified()
 		switch {
 		case err != nil:
-			c.close()
-			return nil, fmt.Errorf("reading the cluster's versions for the writer handoff: %w", err)
+			return fmt.Errorf("reading the cluster's versions for the writer handoff: %w", err)
 		case !ok:
 			r.log.Warn("not advertising the writer handoff: the cluster runs a Ceph release it was not qualified on", "versions", versions, "qualified", QualifiedCephReleases)
 		default:
@@ -125,10 +186,11 @@ func New(cfg Config) (*Runtime, error) {
 			r.log.Warn("advertising the writer handoff (experimental): volumes of the pool may migrate live", "versions", versions)
 		}
 	}
-	r.reaper = r.startReaper()
-	r.ender = newBlockEnder(r)
-	r.startAuditor()
-	return r, nil
+	return r.calls.letIn(func() {
+		r.reaper = r.startReaper()
+		r.ender = newBlockEnder(r)
+		r.startAuditor()
+	})
 }
 
 // Register installs the VolumeRuntime and Identity services on s.
@@ -143,30 +205,59 @@ func (r *Runtime) Register(s *grpc.Server) {
 // idempotent.
 func (r *Runtime) Close() {
 	r.closeOnce.Do(func() {
-		r.calls.close()
+		connected := r.calls.close()
 		r.imports.close()
+		if !connected {
+			// A try to connect that still runs hangs up by itself (calls.letIn).
+			return
+		}
 		r.reaper.stop()
 		r.auditor.stop()
 		r.cluster.close()
 	})
 }
 
-// calls are the RPCs in flight. Close fences them off before it shuts
-// down the cluster connection they use.
+// calls are the RPCs in flight. None is before the connection to Ceph that they use, and
+// Close fences them off before it shuts that down.
 type calls struct {
-	mu      sync.Mutex
-	closed  bool
-	closing chan struct{}
-	wg      sync.WaitGroup
+	mu sync.Mutex
+	// connected: letIn let the calls in.
+	connected bool
+	closed    bool
+	closing   chan struct{}
+	wg        sync.WaitGroup
 }
 
-// enter admits a call, unless the Runtime is closing, and returns its
-// context, cancelled when Close starts, and the func that ends the call.
-func (c *calls) enter(ctx context.Context) (context.Context, func(), bool) {
+// open reports whether calls were let in.
+func (c *calls) open() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.connected
+}
+
+// letIn runs start and lets calls in, unless the Runtime was closed meanwhile.
+func (c *calls) letIn(start func()) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, nil, false
+		return errClosed
+	}
+	start()
+	c.connected = true
+	return nil
+}
+
+// enter admits a call, unless the Runtime is not connected yet (errAway) or is closing
+// (errClosed), and returns its context, cancelled when Close starts, and the func that
+// ends the call.
+func (c *calls) enter(ctx context.Context) (context.Context, func(), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	switch {
+	case c.closed:
+		return nil, nil, errClosed
+	case !c.connected:
+		return nil, nil, errAway
 	}
 	c.wg.Add(1)
 	ctx, cancel := context.WithCancel(ctx)
@@ -177,19 +268,26 @@ func (c *calls) enter(ctx context.Context) (context.Context, func(), bool) {
 		case <-ctx.Done():
 		}
 	}()
-	return ctx, func() { cancel(); c.wg.Done() }, true
+	return ctx, func() { cancel(); c.wg.Done() }, nil
 }
 
-// errClosed answers a call after Close.
-var errClosed = status.Error(codes.Unavailable, "the volume runtime is shut down")
+// errClosed answers a call after Close, errAway one before the first connection to Ceph.
+// The caller repeats both.
+var (
+	errClosed = status.Error(codes.Unavailable, "the volume runtime is shut down")
+	errAway   = status.Error(codes.Unavailable, "the provider has no connection to Ceph yet; retry")
+)
 
-// close refuses new calls, cancels those in flight and waits for them.
-func (c *calls) close() {
+// close refuses new calls, cancels those in flight and waits for them. It reports whether
+// calls were ever let in.
+func (c *calls) close() (connected bool) {
 	c.mu.Lock()
 	c.closed = true
+	connected = c.connected
 	close(c.closing)
 	c.mu.Unlock()
 	c.wg.Wait()
+	return connected
 }
 
 // imports are the imports running or queued in this process, by volume

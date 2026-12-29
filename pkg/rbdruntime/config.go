@@ -202,7 +202,7 @@ type Config struct {
 	// FenceRecordPool is the RADOS pool of the cluster's one fence record,
 	// shared by every VolumePool's provider of the cluster (home.go): the
 	// first provider claims it, and a provider configured with another
-	// refuses to start. Default Pool.
+	// serves nothing. Default Pool.
 	FenceRecordPool string
 	// LockTimeout: see DefaultLockTimeout.
 	LockTimeout time.Duration

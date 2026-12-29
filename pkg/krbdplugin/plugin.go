@@ -220,9 +220,11 @@ func (n *Plugin) Register(s *grpc.Server) {
 
 func (n *Plugin) identity() *identity.Server {
 	return &identity.Server{
-		Services:     []string{volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName},
-		Capabilities: map[string]string{identity.CapabilityVolumeDrivers: rbdconn.Driver},
-		Ready:        n.ready,
+		Services: []string{volumepluginv1alpha1.VolumePlugin_ServiceDesc.ServiceName},
+		Capabilities: func() map[string]string {
+			return map[string]string{identity.CapabilityVolumeDrivers: rbdconn.Driver}
+		},
+		Ready: n.ready,
 	}
 }
 

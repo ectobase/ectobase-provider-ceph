@@ -25,7 +25,7 @@ import (
 // creates the entity, or answers 0 when it exists with the same caps, or
 // EINVAL when it exists with others (AuthMonitor). The monitors serialize
 // it: of two providers that claim different pools, one wins, and the other
-// refuses to start. Pool ids are never reused, so a pool deleted and
+// serves nothing. Pool ids are never reused, so a pool deleted and
 // created again under the same name is not the home.
 //
 // The entity has no key anyone uses and its only cap names a command that
@@ -53,8 +53,8 @@ func (h fenceHome) caps() string {
 }
 
 // errFenceHome: the fence record's home is not the one this provider was
-// configured with, or its claim is gone. The provider refuses to start,
-// and every fence call fails, rather than keep a record of its own over
+// configured with, or its claim is gone. The provider serves nothing,
+// and a fence call of one that already does fails, rather than keep a record of its own over
 // the cluster's one blocklist.
 var errFenceHome = fmt.Errorf("%w: the cluster's fence record", errFenceNotKept)
 

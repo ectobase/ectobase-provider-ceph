@@ -65,9 +65,9 @@ func volumeInfo(id string, rec *record) *volumeruntimev1alpha1.VolumeInfo {
 
 // CreateVolume is asynchronous and idempotent (core spec §4).
 func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.CreateVolumeRequest) (*volumeruntimev1alpha1.CreateVolumeResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	id, size := req.GetVolumeId(), req.GetSizeBytes()
@@ -141,9 +141,9 @@ func (r *Runtime) CreateVolume(ctx context.Context, req *volumeruntimev1alpha1.C
 // on the blocklist and break its lock, and krbd has no watch for minutes after its host's
 // link was away.
 func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.ExpandVolumeRequest) (*volumeruntimev1alpha1.ExpandVolumeResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	id, size := req.GetVolumeId(), req.GetSizeBytes()
@@ -151,7 +151,7 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 		return nil, err
 	}
 	var info *volumeruntimev1alpha1.VolumeInfo
-	err := r.store.withLock(ctx, id, func(l *locked) error {
+	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
 			return errNoVolume
@@ -208,9 +208,9 @@ func (r *Runtime) ExpandVolume(ctx context.Context, req *volumeruntimev1alpha1.E
 // drops the record and the namespace. A DELETING volume can be neither
 // published nor created again.
 func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.DeleteVolumeRequest) (*volumeruntimev1alpha1.DeleteVolumeResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	id := req.GetVolumeId()
@@ -218,7 +218,7 @@ func (r *Runtime) DeleteVolume(ctx context.Context, req *volumeruntimev1alpha1.D
 		return nil, err
 	}
 	r.imports.stop(id)
-	err := r.store.withLock(ctx, id, func(l *locked) error {
+	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec != nil && rec.Phase == phaseDeleting {
 			// A retry: the deletion is recorded again (idempotent), had

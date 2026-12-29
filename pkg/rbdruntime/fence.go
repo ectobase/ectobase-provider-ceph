@@ -38,9 +38,9 @@ import (
 // The volume's record judges the call first (subject.Record.Fence): one that it
 // refuses, or that changes nothing, cuts nothing off.
 func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceRequest) (*volumeruntimev1alpha1.FenceResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	id, upTo := req.GetVolumeId(), req.GetUpToEpoch()
@@ -48,7 +48,7 @@ func (r *Runtime) Fence(ctx context.Context, req *volumeruntimev1alpha1.FenceReq
 		return nil, err
 	}
 	var fenced []string
-	err := r.store.withLock(ctx, id, func(l *locked) error {
+	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
 			return errNoVolume

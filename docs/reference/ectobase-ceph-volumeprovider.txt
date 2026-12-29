@@ -80,7 +80,7 @@ Flags:
   -fence-record-pool string
         RADOS pool of the Ceph cluster's one fence record, shared by every
         VolumePool's provider of the cluster; the first provider claims it, and one
-        configured with another refuses to start. Empty: --ceph-pool.
+        configured with another serves nothing. Empty: --ceph-pool.
   -fence-session-grace duration
         How long the provider waits, while a fence incident is open, before it looks
         again whether a credential that was used before is in use: its client may be

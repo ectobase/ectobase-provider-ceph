@@ -27,9 +27,9 @@ import (
 
 // Delegate records a cell's range of a volume's epochs.
 func (r *Runtime) Delegate(ctx context.Context, req *volumeruntimev1alpha1.DelegateRequest) (*volumeruntimev1alpha1.DelegateResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	id, d := req.GetVolumeId(), req.GetDelegation()
@@ -43,7 +43,7 @@ func (r *Runtime) Delegate(ctx context.Context, req *volumeruntimev1alpha1.Deleg
 	if err := validID("attachment_id", fmt.Sprintf("%s.%d", d.GetBaseAttachmentId(), d.GetUpToEpoch())); err != nil {
 		return nil, err
 	}
-	err := r.store.withLock(ctx, id, func(l *locked) error {
+	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
 			return errNoVolume

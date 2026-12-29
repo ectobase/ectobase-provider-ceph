@@ -32,12 +32,12 @@ kubectl --context cell-a -n ectobase-system logs deploy/ceph-hosts-volumeplugin-
 | `helm` ends with `forbidden` | you may not read what the chart checks | [the rights that it needs](../install/helm.md#central) |
 | `helm` says that an Issuer or a Secret is missing | the certificate for the cells or for a host is not there | install central with `certManager.enabled`, or fill the Secret first |
 | `checking the pool's registration in central` | the VolumePool is missing, or names another ServiceAccount | look at the Job `<release>-register-<name>`. `helm upgrade` runs it again |
-| the pod does not start, `connecting to Ceph` | wrong `ceph.conf` or keyring, or no way to the monitors | check the Secrets and the network. Ceph has to be there at the start |
-| it refuses its `fence-record-pool` and names another | the record of this Ceph cluster is in that pool | set [the pool that it names](../install/ceph.md#several-pools) |
+| the pod is not Ready from its start, `connecting to Ceph` | wrong `ceph.conf` or keyring, or no way to the monitors | check the Secrets and the network. The provider tries again by itself, also with a Secret that you corrected (about a minute later) |
+| the same, and it names another `fence-record-pool` | the record of this Ceph cluster is in that pool | set [the pool that it names](../install/ceph.md#several-pools) |
 | the pod is not Ready, but runs | Ceph does not answer | look at Ceph. The provider goes on by itself |
 | `blocklisted` errors of the provider itself | somebody put the provider on the blocklist | nothing. It connects anew as another client |
 | hosts are not Ready: `ProviderUnavailable` | the provider reaches no monitors, or cannot read the fence record | the same |
-| hosts are not Ready: `ClientAddresses` | monitors have both IPv4 and IPv6 addresses, or something real has an address in `client-range` | the message says which. A provider without any volume yet does not even start. See [the monitors](../install/ceph.md#monitors) |
+| hosts are not Ready: `ClientAddresses` | monitors have both IPv4 and IPv6 addresses, or something real has an address in `client-range` | the message says which. A provider without any volume yet does not even get Ready. See [the monitors](../install/ceph.md#monitors) |
 | hosts are not Ready: `FenceObligationLimit` | too many Fences of the cell cannot finish | [A cell that reached its limit](#limit) |
 | central has no news of the provider, but its pod is Ready | the provider does not reach central: `the connection ended` or `the API does not answer` in its log | check the way to central. The cells are served all the same |
 

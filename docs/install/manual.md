@@ -46,7 +46,7 @@ It needs `qemu-img` with the driver `rbd`, and `prlimit` from util-linux. In cen
     Never let the provider do this itself, or anybody in `ectobase-providers`.
 
 6. Start it with a kubeconfig of the ServiceAccount (`--kubeconfig`) and the [flags](../reference/commands.md) that the usage
-   names. Ceph has to be reachable at the start. Central need not be.
+   names. Neither Ceph nor central has to be reachable at the start: the provider is ready once Ceph is.
 
 `qemu-img` reads images that users bring. Run the provider as a user of its own, or in a sandbox, for example with `DynamicUser=` and
 `ProtectSystem=` of systemd.

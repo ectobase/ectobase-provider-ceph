@@ -123,9 +123,9 @@ func (c *testCAs) sign(cell string, st *corev1alpha1.ReleaseStatement) (*corev1a
 
 // recordRead reads volume id's record, nil if there is none.
 func recordRead(rt *Runtime, id string) (*record, error) {
-	_, end, ok := rt.calls.enter(context.Background())
-	if !ok {
-		return nil, errClosed
+	_, end, err := rt.calls.enter(context.Background())
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	ns, oid := recordRef(id)

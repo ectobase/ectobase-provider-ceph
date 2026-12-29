@@ -89,7 +89,7 @@ func dial(cfg Config) (*session, error) {
 		return nil, err
 	}
 	err = conn.ReadConfigFile(cfg.ConfPath)
-	for _, o := range [][2]string{{"keyring", cfg.KeyringPath}, {"rados_mon_op_timeout", "30"}, {"rados_osd_op_timeout", "30"}} {
+	for _, o := range [][2]string{{"keyring", cfg.KeyringPath}, {"client_mount_timeout", "30"}, {"rados_mon_op_timeout", "30"}, {"rados_osd_op_timeout", "30"}} {
 		if err == nil {
 			err = conn.SetConfigOption(o[0], o[1])
 		}

@@ -112,9 +112,10 @@ func start(ctx context.Context, c *config) int {
 		return 1
 	}
 	c.ceph.BlocksHeld = setHeld
-	rt, err := rbdruntime.New(c.ceph)
+	// It does not wait for Ceph: the probes and the cells are served at once.
+	rt, err := rbdruntime.Open(c.ceph)
 	if err != nil {
-		log.Error(err, "connecting to Ceph", "conf", c.ceph.ConfPath, "pool", c.ceph.Pool)
+		log.Error(err, "setting up the VolumeRuntime")
 		return 1
 	}
 	defer rt.Close()

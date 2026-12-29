@@ -393,8 +393,8 @@ func (r *Runtime) tidy(ctx context.Context, l *locked, id string) error {
 // tidyLater runs tidy after the call that asks for it has answered. One that
 // fails, or that dies with the provider, is the reaper's (reapAll).
 func (r *Runtime) tidyLater(id string) {
-	ctx, end, ok := r.calls.enter(context.Background())
-	if !ok {
+	ctx, end, err := r.calls.enter(context.Background())
+	if err != nil {
 		return
 	}
 	go func() {

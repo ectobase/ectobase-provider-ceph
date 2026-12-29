@@ -75,7 +75,7 @@ func newFlagSet() (*flag.FlagSet, func() (*config, error)) {
 	fs.StringVar(&c.ceph.KeyringPath, "ceph-keyring", "", "Keyring of --ceph-user (required).")
 	fs.StringVar(&c.ceph.User, "ceph-user", "admin", "cephx user the provider acts as, without \"client.\" (its rights: https://ceph.ectobase.dev/install/ceph/#user).")
 	fs.StringVar(&c.ceph.Pool, "ceph-pool", "", "RADOS pool of the VolumePool's volumes, with the rbd application (required).")
-	fs.StringVar(&c.ceph.FenceRecordPool, "fence-record-pool", "", "RADOS pool of the Ceph cluster's one fence record, shared by every VolumePool's provider of the cluster; the first provider claims it, and one configured with another refuses to start. Empty: --ceph-pool.")
+	fs.StringVar(&c.ceph.FenceRecordPool, "fence-record-pool", "", "RADOS pool of the Ceph cluster's one fence record, shared by every VolumePool's provider of the cluster; the first provider claims it, and one configured with another serves nothing. Empty: --ceph-pool.")
 	fs.StringVar(&c.ceph.StateDir, "state-dir", "/var/lib/ectobase-ceph", "Scratch space for imports: needs room for the largest qcow2 layer.")
 	fs.StringVar(&c.ceph.QemuImg, "qemu-img", "qemu-img", "qemu-img binary with the rbd driver.")
 	fs.DurationVar(&c.ceph.LockTimeout, "lock-timeout", rbdruntime.DefaultLockTimeout, "How long a call waits for a volume's record lock.")

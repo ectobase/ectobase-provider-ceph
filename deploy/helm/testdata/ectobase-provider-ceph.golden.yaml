@@ -710,8 +710,8 @@ spec:
             - "--state-dir=/var/lib/ectobase-ceph"
           # Readiness: the in-process VolumeRuntime's Identity Probe, an OSD
           # operation the server bounds to 2 s (not ready when Ceph is slow
-          # or out of reach). Liveness (--live): GetInfo, which never
-          # reaches Ceph, so a degraded cluster does not restart the pod.
+          # or out of reach, also at the start). Liveness (--live): GetInfo, which
+          # never reaches Ceph, so a cluster that is away does not restart the pod.
           readinessProbe:
             exec:
               command: [ectobase-ceph-volumeprovider, probe, "--endpoint=unix:///run/ectobase/ceph-volume-runtime.sock"]
@@ -738,13 +738,10 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
-            - name: ceph-conf
-              mountPath: /etc/ceph/ceph.conf
-              subPath: ceph.conf
-              readOnly: true
-            - name: keyring
-              mountPath: /etc/ceph/keyring
-              subPath: keyring
+            # No subPath: the provider reads both again until it is connected, and has to
+            # see a Secret that was corrected.
+            - name: ceph
+              mountPath: /etc/ceph
               readOnly: true
             - name: state
               mountPath: /var/lib/ectobase-ceph
@@ -759,13 +756,16 @@ spec:
               mountPath: /etc/ectobase/cell-certificate
               readOnly: true
       volumes:
-        - name: ceph-conf
-          secret:
-            secretName: ceph-conf
-        - name: keyring
-          secret:
-            secretName: ceph-keyring
+        - name: ceph
+          projected:
             defaultMode: 0440
+            sources:
+              - secret:
+                  name: ceph-conf
+                  items: [{key: ceph.conf, path: ceph.conf}]
+              - secret:
+                  name: ceph-keyring
+                  items: [{key: keyring, path: keyring}]
         - name: state
           emptyDir: {}
         - name: run

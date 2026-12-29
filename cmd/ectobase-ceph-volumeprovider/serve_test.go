@@ -92,9 +92,17 @@ func TestStartNeedsTheCertificate(t *testing.T) {
 	}
 }
 
-// TestStartWithoutCentral: the provider serves while central cannot be reached.
-func TestStartWithoutCentral(t *testing.T) {
-	c := cephtest.Shared(t)
+// started is a provider that runs (start) while central cannot be reached.
+type started struct {
+	cfg      *config
+	endpoint string
+	ended    chan int
+	stop     context.CancelFunc
+}
+
+// startWithoutCentral starts a provider of c's pool with the files conf and keyring.
+func startWithoutCentral(t *testing.T, c *cephtest.Cluster, conf, keyring string) *started {
+	t.Helper()
 	dir, err := os.MkdirTemp("/tmp", "vpl-")
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +123,7 @@ func TestStartWithoutCentral(t *testing.T) {
 	}
 	file(providercell.KnownCellsKey, content)
 	endpoint := "unix://" + filepath.Join(dir, "rt.sock")
-	args := []string{"--kubeconfig=" + kubeconfig, "--pool=vpool-a", "--provisioner=p", "--capacity=1Ti", "--ceph-conf=" + c.ConfPath, "--ceph-keyring=" + c.KeyringPath,
+	args := []string{"--kubeconfig=" + kubeconfig, "--pool=vpool-a", "--provisioner=p", "--capacity=1Ti", "--ceph-conf=" + conf, "--ceph-keyring=" + keyring,
 		"--ceph-pool=" + c.Pool, "--state-dir=" + t.TempDir(), "--runtime-endpoint=" + endpoint}
 
 	eritest.NewCell(t).IssuePlugin(t, "any", dir) // no cell answers that would ask whose it is
@@ -124,27 +132,56 @@ func TestStartWithoutCentral(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, stop := context.WithCancel(t.Context())
-	defer stop()
-	ended := make(chan int, 1)
-	go func() { ended <- start(ctx, with) }()
-	for run([]string{"probe", "--endpoint=" + endpoint}) != 0 {
-		select {
-		case code := <-ended:
-			t.Fatalf("exit %d while central is unreachable", code)
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
-	// It goes on: the check of central failed once by now, or fails now.
-	if _, err := registeredPool(t.Context(), with.options.Config, "vpool-a"); err == nil {
-		t.Fatal("central answered")
-	}
+	t.Cleanup(stop)
+	p := &started{cfg: with, endpoint: endpoint, ended: make(chan int, 1), stop: stop}
+	go func() { p.ended <- start(ctx, with) }()
+	return p
+}
+
+// runs fails the test if the provider has ended.
+func (p *started) runs(t *testing.T) {
+	t.Helper()
 	select {
-	case code := <-ended:
-		t.Fatalf("exit %d while central is unreachable", code)
+	case code := <-p.ended:
+		t.Fatalf("the provider ended with exit %d", code)
 	default:
 	}
-	stop()
-	if code := <-ended; code != 0 {
+}
+
+// probes is whether the chart's probe with args succeeds.
+func (p *started) probes(args ...string) bool {
+	return run(append([]string{"probe", "--endpoint=" + p.endpoint}, args...)) == 0
+}
+
+// within waits until ok, at most for limit, while the provider runs.
+func (p *started) within(t *testing.T, limit time.Duration, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(limit); !ok(); time.Sleep(100 * time.Millisecond) {
+		p.runs(t)
+		if time.Now().After(deadline) {
+			t.Fatalf("not %s within %v", what, limit)
+		}
+	}
+}
+
+// ends stops the provider, which ends well.
+func (p *started) ends(t *testing.T) {
+	t.Helper()
+	p.stop()
+	if code := <-p.ended; code != 0 {
 		t.Fatalf("exit %d at its end, want 0", code)
 	}
+}
+
+// TestStartWithoutCentral: the provider serves while central cannot be reached.
+func TestStartWithoutCentral(t *testing.T) {
+	c := cephtest.Shared(t)
+	p := startWithoutCentral(t, c, c.ConfPath, c.KeyringPath)
+	p.within(t, time.Minute, "ready", func() bool { return p.probes() })
+	// It goes on: the check of central failed once by now, or fails now.
+	if _, err := registeredPool(t.Context(), p.cfg.options.Config, "vpool-a"); err == nil {
+		t.Fatal("central answered")
+	}
+	p.runs(t)
+	p.ends(t)
 }

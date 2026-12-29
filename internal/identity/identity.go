@@ -8,7 +8,6 @@ package identity
 import (
 	"context"
 	"crypto/rand"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -41,8 +40,8 @@ type Server struct {
 
 	// Services are the fully-qualified ERI services of the endpoint.
 	Services []string
-	// Capabilities are reported by GetInfo.
-	Capabilities map[string]string
+	// Capabilities, when set, are reported by GetInfo. It never reaches the backend.
+	Capabilities func() map[string]string
 	// Ready, when set, decides Probe: an error means not ready. It may
 	// ignore its context (librados' OSD operations do): one call runs at a
 	// time, and the probes that come while it runs wait for that call.
@@ -67,11 +66,15 @@ type readyCall struct {
 }
 
 func (s *Server) GetInfo(context.Context, *identityv1alpha1.GetInfoRequest) (*identityv1alpha1.GetInfoResponse, error) {
+	var capabilities map[string]string
+	if s.Capabilities != nil {
+		capabilities = s.Capabilities()
+	}
 	return &identityv1alpha1.GetInfoResponse{
 		Provider:        version.Provider,
 		Version:         version.Version,
 		Services:        slices.Clone(s.Services),
-		Capabilities:    maps.Clone(s.Capabilities),
+		Capabilities:    capabilities,
 		ContractVersion: ContractVersion,
 		InstanceId:      instanceID,
 	}, nil

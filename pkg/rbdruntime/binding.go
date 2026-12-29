@@ -163,9 +163,9 @@ func (r *Runtime) hostNetworks(addrs []string) []string {
 // Only a refusal that was decided is one: while Ceph cannot be reached the
 // call is Unavailable, which leaves an authorization given before as it is.
 func (r *Runtime) AuthorizeHost(ctx context.Context, req *volumeruntimev1alpha1.AuthorizeHostRequest) (*volumeruntimev1alpha1.AuthorizeHostResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	att, id := req.GetAttachmentId(), req.GetVolumeId()

@@ -188,8 +188,8 @@ spec:
           {{- end }}
           # Readiness: the in-process VolumeRuntime's Identity Probe, an OSD
           # operation the server bounds to 2 s (not ready when Ceph is slow
-          # or out of reach). Liveness (--live): GetInfo, which never
-          # reaches Ceph, so a degraded cluster does not restart the pod.
+          # or out of reach, also at the start). Liveness (--live): GetInfo, which
+          # never reaches Ceph, so a cluster that is away does not restart the pod.
           readinessProbe:
             exec:
               command: [ectobase-ceph-volumeprovider, probe, {{ printf "--endpoint=%s" (get $flags "runtime-endpoint") | quote }}]
@@ -212,13 +212,10 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
-            - name: ceph-conf
-              mountPath: /etc/ceph/ceph.conf
-              subPath: ceph.conf
-              readOnly: true
-            - name: keyring
-              mountPath: /etc/ceph/keyring
-              subPath: keyring
+            # No subPath: the provider reads both again until it is connected, and has to
+            # see a Secret that was corrected.
+            - name: ceph
+              mountPath: /etc/ceph
               readOnly: true
             - name: state
               mountPath: {{ get $flags "state-dir" }}
@@ -228,13 +225,16 @@ spec:
               mountPath: /tmp
             {{- include "ectobase.cellMounts" $ | nindent 12 }}
       volumes:
-        - name: ceph-conf
-          secret:
-            secretName: {{ required "volumePools[].cephConfSecret is required" .cephConfSecret }}
-        - name: keyring
-          secret:
-            secretName: {{ required "volumePools[].keyringSecret is required" .keyringSecret }}
+        - name: ceph
+          projected:
             defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ required "volumePools[].cephConfSecret is required" .cephConfSecret }}
+                  items: [{key: ceph.conf, path: ceph.conf}]
+              - secret:
+                  name: {{ required "volumePools[].keyringSecret is required" .keyringSecret }}
+                  items: [{key: keyring, path: keyring}]
         - name: state
           {{- toYaml $.Values.volumeprovider.stateVolume | nindent 10 }}
         - name: run

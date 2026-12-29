@@ -41,9 +41,9 @@ const (
 //
 // While the cluster's fence record is lost it fails: nobody knows what is left.
 func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.UnfenceRequest) (*volumeruntimev1alpha1.UnfenceResponse, error) {
-	ctx, end, ok := r.calls.enter(ctx)
-	if !ok {
-		return nil, errClosed
+	ctx, end, err := r.calls.enter(ctx)
+	if err != nil {
+		return nil, err
 	}
 	defer end()
 	id := req.GetVolumeId()
@@ -51,7 +51,7 @@ func (r *Runtime) Unfence(ctx context.Context, req *volumeruntimev1alpha1.Unfenc
 		return nil, err
 	}
 	resp := &volumeruntimev1alpha1.UnfenceResponse{Block: blockLifted}
-	err := r.store.withLock(ctx, id, func(l *locked) error {
+	err = r.store.withLock(ctx, id, func(l *locked) error {
 		rec := l.rec
 		if rec == nil {
 			return errNoVolume
