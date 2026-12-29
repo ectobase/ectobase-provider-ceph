@@ -10,17 +10,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1798546741,
-        "narHash": "sha256-Rdy4zhTL4Gjevd3fzYzBrH6eB9MTZc5hb4mf6R8rs8c=",
+        "lastModified": 1798549948,
+        "narHash": "sha256-eXqbfIEB2gVIA1DMn28Af0p/HzqvyFFvEmNoGqyDzqo=",
         "owner": "ectobase",
         "repo": "ectobase",
-        "rev": "ec6527b8c2e05d026826554ca0480fc5aedfbb25",
+        "rev": "2ef29413ecfbbe4d1338d5e2ce3fb913facd450f",
         "type": "github"
       },
       "original": {
         "owner": "ectobase",
         "repo": "ectobase",
-        "rev": "ec6527b8c2e05d026826554ca0480fc5aedfbb25",
+        "rev": "2ef29413ecfbbe4d1338d5e2ce3fb913facd450f",
         "type": "github"
       }
     },
