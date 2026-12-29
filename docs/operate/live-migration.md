@@ -64,5 +64,9 @@ At no time can both write.
 A larger `handover-deadline` makes a Fence less likely and the pause longer. It never decides who may write: the new host waits
 for the old one or for its Fence in any case.
 
+With many disks the guest stands still longer. If one of the two hosts needs more than 100 ms for a disk, the log of its volumeplugin has
+`how long the call took`, with the time of each step, and how often the kernel said that the device is in use (`busy`). `Unstage` is the old
+host letting go, `Promote` the new one taking over. With `--log-level=debug` the log has every call.
+
 ectobase's page [Live migration](https://ectobase.dev/operate/live-migration/) has the rest: how to start one, and what
 its messages mean.

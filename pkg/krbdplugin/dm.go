@@ -132,7 +132,7 @@ func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Conne
 		n.mu.Unlock()
 		if t.Promoted || writable {
 			// A Promote that died after its record is finished here too.
-			if err := n.promoteTarget(ctx, stored); err != nil {
+			if err := n.promoteTarget(ctx, stored, nil); err != nil {
 				return nil, status.Errorf(codes.Unavailable, "staging %s: %v", att, err)
 			}
 			n.settleLater(att)
@@ -156,7 +156,7 @@ func (n *Plugin) stageTarget(ctx context.Context, att string, conn rbdconn.Conne
 	// No staging: a dm device of the attachment, or a mapping of its user,
 	// is a lost state's, of an unknown key; it goes first.
 	t := &dmState{Name: dmName(att), UUID: dmUUID(att), Target: true}
-	if err := n.removeDevices(att, t); err != nil {
+	if err := n.removeDevices(att, t, nil); err != nil {
 		if ferr := forget(); ferr != nil {
 			n.log.Warn("saving the node state after a failed Stage", "attachment", att, "error", ferr)
 		}
@@ -293,11 +293,13 @@ func (n *Plugin) spec(s *staging, readOnly bool) (mapSpec, error) {
 // promoteTarget hands a target staging's device over to a read-write,
 // exclusive mapping (see the top of this file). The caller holds the
 // attachment's and the volume's locks.
-func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
+func (n *Plugin) promoteTarget(ctx context.Context, s *staging, st *steps) error {
 	t := s.dm
 	att := s.req.GetAttachmentId()
 	if t.Promoted {
-		return n.checkPromoted(s)
+		err := n.checkPromoted(s)
+		st.done("look")
+		return err
 	}
 	if s.pending {
 		return fmt.Errorf("the staging of %s is pending (a Stage did not finish): stage it again first", att)
@@ -310,6 +312,7 @@ func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
 	if err != nil {
 		return err
 	}
+	st.done("look")
 	m, ok := find(ms, rw)
 	if !ok {
 		id, err := n.mapFor(ctx, att, rw)
@@ -317,6 +320,7 @@ func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
 			return err
 		}
 		m.ID = id
+		st.done("map")
 		n.log.Info("mapped the target read-write and exclusive", "attachment", att, "device", n.k.Device(id))
 	}
 	if err := faults.Hit("krbdplugin.promote.mapped"); err != nil {
@@ -328,6 +332,7 @@ func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
 	if m.Size/512 < t.Sectors {
 		return fmt.Errorf("%w: the read-write mapping %s has %d sectors, fewer than the staging's %d", errUnverified, n.k.Device(m.ID), m.Size/512, t.Sectors)
 	}
+	st.done("look")
 	// Before the device takes a write: that the guest may have written, and the
 	// tracker's promotion.
 	var perr error
@@ -342,16 +347,18 @@ func (n *Plugin) promoteTarget(ctx context.Context, s *staging) error {
 	} else if err != nil {
 		return err
 	}
+	st.done("save")
 	if err := faults.Hit("krbdplugin.promote.recorded"); err != nil {
 		return err
 	}
-	if err := n.swap(s, m); err != nil {
+	if err := n.swap(s, m, st); err != nil {
 		return err
 	}
 	// Saved by settleLater: a Promote again finds the device as it is.
 	n.mu.Lock()
 	t.Promoted, s.device = true, m.ID
 	n.mu.Unlock()
+	st.done("look")
 	n.log.Info("promoted the migration target: its device is over the exclusive read-write mapping", "attachment", att, "device", n.dm.Path(t.Name), "mapping", n.k.Device(m.ID))
 	return nil
 }
@@ -404,7 +411,7 @@ func (n *Plugin) settle(att string) error {
 // of the attachment's image): nothing else is ever swapped out. The
 // inactive table is checked (and loaded) to be exactly the wanted one
 // before the resume.
-func (n *Plugin) swap(s *staging, rw mapping) error {
+func (n *Plugin) swap(s *staging, rw mapping, st *steps) error {
 	t := s.dm
 	want := linearOver(rw.Dev, t.Sectors)
 	info, err := n.verifyDM(t)
@@ -439,11 +446,13 @@ func (n *Plugin) swap(s *staging, rw mapping) error {
 	if err := n.isStagedTable(s, live); err != nil {
 		return err
 	}
+	st.done("look")
 	if !info.Suspended {
 		if err := n.dm.Suspend(t.Name, n.opts.drainTimeout); err != nil {
 			return err
 		}
 	}
+	st.done("suspend")
 	if err := faults.Hit("krbdplugin.promote.suspended"); err != nil {
 		return err
 	}
@@ -461,6 +470,7 @@ func (n *Plugin) swap(s *staging, rw mapping) error {
 			return err
 		}
 	}
+	st.done("load")
 	if err := faults.Hit("krbdplugin.promote.loaded"); err != nil {
 		return err
 	}
@@ -483,9 +493,11 @@ func (n *Plugin) swap(s *staging, rw mapping) error {
 	if _, err := n.verifyDM(t); err != nil {
 		return err
 	}
+	st.done("look")
 	if err := n.dm.Resume(t.Name); err != nil {
 		return err
 	}
+	st.done("resume")
 	if err := faults.Hit("krbdplugin.promote.resumed"); err != nil {
 		return err
 	}

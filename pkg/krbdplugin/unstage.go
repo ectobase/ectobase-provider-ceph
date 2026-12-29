@@ -92,11 +92,13 @@ const probeGrace = 100 * time.Millisecond
 
 // Unstage lets go of an attachment for good, and says how it ended. It succeeds
 // for unknown attachments, and removes a device of one, a lost state's.
-func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageRequest) (*volumepluginv1alpha1.UnstageResponse, error) {
+func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageRequest) (_ *volumepluginv1alpha1.UnstageResponse, err error) {
 	att := req.GetAttachmentId()
 	if !rbdconn.ValidID(att) {
 		return nil, status.Errorf(codes.InvalidArgument, "attachment_id %q is not a valid id", att)
 	}
+	st := newSteps()
+	defer func() { st.log(n.log, "Unstage", att, err) }()
 	unlock, err := n.locks.lock(ctx, "attachment/"+att)
 	if err != nil {
 		return nil, err
@@ -116,7 +118,8 @@ func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageR
 		}
 		defer unlock()
 	}
-	switch rec, err = n.letGo(att, vol, req.GetEpoch()); {
+	st.done("locks")
+	switch rec, err = n.letGo(att, vol, req.GetEpoch(), st); {
 	case errors.Is(err, errBusy):
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: its device is still open: %v", att, err)
 	case errors.Is(err, errUnverified):
@@ -137,17 +140,19 @@ func (n *Plugin) Unstage(ctx context.Context, req *volumepluginv1alpha1.UnstageR
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: %v", att, err)
 	}
+	st.done("check")
 	signed, err := n.sign(req, vol, rec, none)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "unstaging %s: its device is gone, but the release statement is not signed: %v", att, err)
 	}
+	st.done("sign")
 	return &volumepluginv1alpha1.UnstageResponse{Statement: signed}, nil
 }
 
 // letGo ends attachment att of volume vol on this host, and returns its record:
 // nil if it was not staged in this boot, or if that is forgotten. The caller holds the
 // attachment's and the volume's locks.
-func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
+func (n *Plugin) letGo(att, vol string, epoch int64, st *steps) (*record, error) {
 	n.mu.Lock()
 	rec, s, forgot := n.records[att], n.stagings[att], n.forgot(vol, epoch)
 	n.mu.Unlock()
@@ -166,6 +171,7 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	if err != nil {
 		return nil, err
 	}
+	st.done("look")
 	here, writer := info.Exists || len(ms) > 0, slices.ContainsFunc(ms, func(m mapping) bool { return !m.ReadOnly })
 	if rec == nil {
 		if !here && vol == "" {
@@ -175,10 +181,12 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 			return nil, nil // Its epoch is refused already.
 		}
 		if !here && !n.incomplete {
-			return nil, n.update(func() {
+			err := n.update(func() {
 				n.tracker.Tombstone(vol, att)
 				n.records[att] = &record{VolumeID: vol, Epoch: epoch, Never: true, Ended: true, Drained: true}
 			})
+			st.done("save")
+			return nil, err
 		}
 		// The state was lost, or somebody mapped it again. Whether a flush failed before, which clients there
 		// were, and whether they had an answer to everything: nobody knows.
@@ -201,6 +209,7 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 		if err := n.run(d, rec); err != nil {
 			return nil, err
 		}
+		st.done("look")
 	}
 	switch {
 	case rec.Writable && !rec.Drained && !writer:
@@ -209,21 +218,23 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 		if err := ended(func() { rec.doubt(); rec.Unsettled, rec.Drained = true, true }); err != nil {
 			return nil, err
 		}
+		st.done("save")
 	case rec.Writable && !rec.Drained && info.Exists:
-		if err := n.drain(att, d, rec, ms, true, ended); err != nil {
+		if err := n.drain(att, d, rec, ms, true, ended, st); err != nil {
 			return nil, err
 		}
 	case !rec.Ended || !rec.Drained:
 		// Nothing to flush: it is read-only, a target before its Promote, a mapping
 		// whose Stage never answered, or drained already.
-		if err := n.waitClosed(att, d, true); err != nil {
+		if err := n.waitClosed(att, d, true, st); err != nil {
 			return nil, err
 		}
 		if err := ended(func() { rec.Drained = true }); err != nil {
 			return nil, err
 		}
+		st.done("save")
 	}
-	if err := n.removeDevices(att, d); err != nil {
+	if err := n.removeDevices(att, d, st); err != nil {
 		return nil, err
 	}
 	// Not saved now: a plugin that starts with the staging still in its state
@@ -231,6 +242,7 @@ func (n *Plugin) letGo(att, vol string, epoch int64) (*record, error) {
 	n.mu.Lock()
 	delete(n.stagings, att)
 	n.mu.Unlock()
+	st.done("save")
 	if here {
 		n.log.Info("let go of the attachment", "attachment", att, "volume", vol, "clients", rec.Clients, "unsure", rec.Unsure, "unsettled", rec.Unsettled)
 	}
@@ -263,7 +275,7 @@ func (n *Plugin) run(d *dmState, rec *record) error {
 // waits until every request of it is answered (steps 1 to 6 above). d runs. save
 // saves the record with a change. ending: the attachment ends; else its device is
 // only made anew.
-func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending bool, save func(change func()) error) error {
+func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending bool, save func(change func()) error, st *steps) error {
 	flush := func() error {
 		return n.await(flushKey(att), n.opts.drainTimeout, func() error { return n.k.Flush(n.dm.Path(d.Name)) })
 	}
@@ -281,8 +293,9 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 				return err
 			}
 		}
+		st.done("flush")
 	}
-	if err := n.waitClosed(att, d, ending); err != nil {
+	if err := n.waitClosed(att, d, ending, st); err != nil {
 		return err
 	}
 	refused := false
@@ -291,10 +304,12 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 		if refused = errors.Is(err, errRefused); err != nil && !refused {
 			return errors.Join(err, save(func() {}))
 		}
+		st.done("probe")
 	}
 	if err := save(func() { rec.Flush, rec.Unsure, rec.CutOff = flushStarted, rec.Unsure || refused, rec.CutOff || refused }); err != nil {
 		return err
 	}
+	st.done("save")
 	if err := faults.Hit("krbdplugin.unstage.started"); err != nil {
 		return err
 	}
@@ -313,17 +328,23 @@ func (n *Plugin) drain(att string, d *dmState, rec *record, ms []mapping, ending
 			rec.doubt()
 		}
 	}
+	st.done("flush")
 	undrained := n.dm.Suspend(d.Name, n.opts.drainTimeout)
 	if undrained != nil && (!refused || !errors.Is(undrained, errUndrained)) {
 		return errors.Join(undrained, save(flushed))
 	}
+	st.done("suspend")
 	if err := faults.Hit("krbdplugin.unstage.suspended"); err != nil {
 		return err
 	}
-	return save(func() {
+	if err := save(func() {
 		flushed()
 		rec.Drained, rec.Unsettled = true, rec.Unsettled || undrained != nil
-	})
+	}); err != nil {
+		return err
+	}
+	st.done("save")
+	return nil
 }
 
 // flushKey is the await key of attachment att's flush.
@@ -355,15 +376,17 @@ func (n *Plugin) probe(att string, ms []mapping, slow func() error) error {
 // are removed. The host may put them there again when somebody closes d: so again and
 // again, until d is closed. Not while d is suspended: whoever reads such a device waits,
 // and has it open.
-func (n *Plugin) waitClosed(att string, d *dmState, ending bool) error {
+func (n *Plugin) waitClosed(att string, d *dmState, ending bool, st *steps) error {
 	for deadline := time.Now().Add(n.opts.busyGrace); ; time.Sleep(10 * time.Millisecond) {
 		info, err := n.verifyDM(d)
 		if err != nil {
 			return err
 		}
 		if info.OpenCount == 0 {
+			st.done("close")
 			return nil
 		}
+		st.inUse("close")
 		dev := dmDevice(info.Dev)
 		hs, err := n.blocks.holders(dev)
 		if err != nil {
@@ -379,6 +402,7 @@ func (n *Plugin) waitClosed(att string, d *dmState, ending bool) error {
 			stays = n.foreign(dev, att, d)
 			// At once, before the host puts them there again.
 			if info, err := n.dm.Info(d.Name); err != nil || info.OpenCount == 0 {
+				st.done("close")
 				return err
 			}
 		}
@@ -391,28 +415,30 @@ func (n *Plugin) waitClosed(att string, d *dmState, ending bool) error {
 // removeDevices removes the dm device d, every mapping of attachment att's users
 // and its held key; errBusy while one is open. The clients are on record before
 // they are gone.
-func (n *Plugin) removeDevices(att string, d *dmState) error {
+func (n *Plugin) removeDevices(att string, d *dmState, st *steps) error {
 	info, err := n.verifyDM(d)
 	if err != nil {
 		return err
 	}
 	if info.Exists {
-		if err := n.removeDM(att, d); err != nil {
+		if err := n.removeDM(att, d, st); err != nil {
 			return err
 		}
 		if err := n.dm.RemoveNode(d.Name, info.Dev); err != nil {
 			return err
 		}
 	}
+	st.done("remove")
 	if err := faults.Hit("krbdplugin.unstage.removed"); err != nil {
 		return err
 	}
 	// The client gives its lock back. Ceph answered before, and may not now.
 	if err := n.await("unmap/"+att, 2*n.opts.busyGrace+n.opts.drainTimeout, func() error {
-		return n.inCall(att, func() error { return n.unmapAll(att) })
+		return n.inCall(att, func() error { return n.unmapAll(att, st) })
 	}); err != nil {
 		return err
 	}
+	st.done("unmap")
 	return n.k.DropKey(n.heldKey(att))
 }
 
@@ -423,7 +449,7 @@ func (n *Plugin) removeDevices(att string, d *dmState) error {
 // Any other device keeps its table. One of a staging may be the hypervisor's again.
 // And if it runs, a request may be under way: it is answered as it is, and another
 // table would wait for it with no end.
-func (n *Plugin) removeDM(att string, d *dmState) error {
+func (n *Plugin) removeDM(att string, d *dmState, st *steps) error {
 	n.mu.Lock()
 	rec := n.records[att]
 	over := rec != nil && rec.Ended && rec.Drained
@@ -433,6 +459,7 @@ func (n *Plugin) removeDM(att string, d *dmState) error {
 		if err := n.dm.Remove(d.Name); !errors.Is(err, errBusy) {
 			return err
 		}
+		st.inUse("remove")
 		info, err := n.verifyDM(d)
 		if err != nil {
 			return err
@@ -454,7 +481,7 @@ func (n *Plugin) removeDM(att string, d *dmState) error {
 }
 
 // unmapAll removes the mappings of attachment att's users.
-func (n *Plugin) unmapAll(att string) error {
+func (n *Plugin) unmapAll(att string, st *steps) error {
 	ms, err := n.mappingsOf(att)
 	if err != nil {
 		return err
@@ -463,7 +490,7 @@ func (n *Plugin) unmapAll(att string) error {
 		return err
 	}
 	for _, m := range ms {
-		if err := n.unmap(att, m.ID); err != nil {
+		if err := n.unmap(att, m.ID, st); err != nil {
 			return fmt.Errorf("unmapping %s: %w", n.k.Device(m.ID), err)
 		}
 		n.log.Info("unmapped", "attachment", att, "device", n.k.Device(m.ID), "client", m.ClientAddr, "readOnly", m.ReadOnly)
@@ -473,7 +500,7 @@ func (n *Plugin) unmapAll(att string) error {
 
 // unmap removes the mapping id of attachment att, and before it, if the attachment ended,
 // what the host put on it.
-func (n *Plugin) unmap(att string, id int) error {
+func (n *Plugin) unmap(att string, id int, st *steps) error {
 	n.mu.Lock()
 	rec := n.records[att]
 	over := rec != nil && rec.Ended
@@ -481,6 +508,7 @@ func (n *Plugin) unmap(att string, id int) error {
 	dev := filepath.Base(n.k.Device(id))
 	var stays []string
 	err := n.k.Unmap(id, func() {
+		st.inUse("unmap")
 		if over {
 			stays = n.foreign(dev, att, &dmState{Name: dmName(att), UUID: dmUUID(att)})
 		}

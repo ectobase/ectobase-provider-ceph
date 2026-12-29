@@ -552,7 +552,7 @@ func (f *krbdFixture) ofThisBoot() {
 func rebootKrbd(t *testing.T, n *Plugin, att string) {
 	t.Helper()
 	d := &dmState{Name: dmName(att), UUID: dmUUID(att)}
-	if err := n.removeDevices(att, d); err != nil {
+	if err := n.removeDevices(att, d, nil); err != nil {
 		t.Fatal(err)
 	}
 }

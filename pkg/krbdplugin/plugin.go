@@ -476,7 +476,7 @@ func (n *Plugin) Stage(ctx context.Context, req *volumepluginv1alpha1.StageReque
 	// it goes before the record does, so that a mapping beside a pending
 	// record is always of the record's key, and a crash in between does
 	// not leave the next Stage one of another key to adopt.
-	if err := n.removeDevices(att, d); err != nil {
+	if err := n.removeDevices(att, d, nil); err != nil {
 		if ferr := forget(); ferr != nil {
 			n.log.Warn("saving the node state after a failed Stage", "attachment", att, "error", ferr)
 		}
@@ -515,7 +515,7 @@ func (n *Plugin) recordOf(req *volumepluginv1alpha1.StageRequest) *record {
 // dropFailed removes what a new staging's failed Stage made, and forgets the
 // staging. If that fails too, it stays, and a Stage or an Unstage goes on.
 func (n *Plugin) dropFailed(att string, d *dmState, forget func() error) {
-	if err := n.removeDevices(att, d); err != nil {
+	if err := n.removeDevices(att, d, nil); err != nil {
 		n.log.Warn("removing what a failed Stage made; the staging stays", "attachment", att, "error", err)
 	} else if err := forget(); err != nil {
 		n.log.Warn("saving the node state after a failed Stage; the staging stays", "attachment", att, "error", err)
@@ -545,11 +545,11 @@ func (n *Plugin) remake(att string, s *staging, bare *volumepluginv1alpha1.Stage
 		if err != nil {
 			return err
 		}
-		if err := n.drain(att, d, rec, ms, false, n.update); err != nil {
+		if err := n.drain(att, d, rec, ms, false, n.update, nil); err != nil {
 			return err
 		}
 	}
-	if err := n.removeDevices(att, d); err != nil {
+	if err := n.removeDevices(att, d, nil); err != nil {
 		if errors.Is(err, errBusy) {
 			// Somebody opened it meanwhile, the hypervisor maybe, and keeps it.
 			if rerr := n.run(d, rec); rerr != nil {
@@ -582,8 +582,10 @@ func (n *Plugin) lockAttachment(ctx context.Context, att, vol string) (unlock fu
 // read-write migration target, the swap of its device onto an
 // exclusive read-write mapping (dm.go), first; a plain staging's is
 // bookkeeping only.
-func (n *Plugin) Promote(ctx context.Context, req *volumepluginv1alpha1.PromoteRequest) (*volumepluginv1alpha1.PromoteResponse, error) {
+func (n *Plugin) Promote(ctx context.Context, req *volumepluginv1alpha1.PromoteRequest) (_ *volumepluginv1alpha1.PromoteResponse, err error) {
 	att := req.GetAttachmentId()
+	st := newSteps()
+	defer func() { st.log(n.log, "Promote", att, err) }()
 	unlock, err := n.lockAttachment(ctx, att, req.GetVolumeId())
 	if err != nil {
 		return nil, err
@@ -604,12 +606,13 @@ func (n *Plugin) Promote(ctx context.Context, req *volumepluginv1alpha1.PromoteR
 	n.mu.Lock()
 	s := n.stagings[att]
 	n.mu.Unlock()
+	st.done("locks")
 	if s.isTarget() {
 		// The epoch rules first: a stale or fenced Promote maps nothing.
 		if err := n.tracker.Use(vol, att, epoch); err != nil {
 			return nil, err
 		}
-		if err := n.promoteTarget(ctx, s); err != nil {
+		if err := n.promoteTarget(ctx, s, st); err != nil {
 			return nil, targetErr(att, err)
 		}
 		n.settleLater(att)
@@ -621,6 +624,7 @@ func (n *Plugin) Promote(ctx context.Context, req *volumepluginv1alpha1.PromoteR
 	} else if err != nil {
 		return nil, status.Errorf(codes.Internal, "promoting %s: saving the node state: %v", att, err)
 	}
+	st.done("save")
 	return &volumepluginv1alpha1.PromoteResponse{}, nil
 }
 

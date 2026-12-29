@@ -227,7 +227,7 @@ func TestADeviceThatComesWhileTheVMRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.n.dm = lateMap{f.k.dm, sync.OnceFunc(func() { f.k.putOn(t, "dm-101", "p1", "part1-x", own) })}
-	if err := f.n.waitClosed(f.att(), &dmState{Name: dmName(f.att()), UUID: info.UUID}, true); !errors.Is(err, errBusy) {
+	if err := f.n.waitClosed(f.att(), &dmState{Name: dmName(f.att()), UUID: info.UUID}, true, nil); !errors.Is(err, errBusy) {
 		t.Fatalf("%v, want errBusy", err)
 	}
 	f.stays(t, "p1")
